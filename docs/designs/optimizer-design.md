@@ -1,6 +1,7 @@
-# 语义查询成本–效用优化器原型方案 v2（2026-12-03）
+# 语义查询成本–效用优化器设计
 
-> **性质**：严格基于 `D` 集（`dev_queries` 与 `D` 实体）实证支撑的原型技术方案文档；对应实验证据见 [E10 实验报告](../experiments/2026-12-03-e10-baseline-freeze-and-prototype-v2.md)，全部无人值守决策与探索记录见 [E10 决策日志](../experiments/2026-12-03-e10-decision-log.md)。
+> **定位**：本项目的**在线成本–效用优化器核心设计文档**（当前实证基线为 E10 Prototype v2，下一步直接实施 §3.3 的**修复 1：HT 加权成本 Ridge 回归**与**修复 2：两阶段自适应代理门控**）。
+> **关联文档**：[系统总领架构设计](system-architecture-overview.md) · [系统运行流程](system-execution-workflow.md) · [E10 实验报告](../experiments/2026-12-03-e10-baseline-freeze-and-prototype-v2.md) · [E10 决策日志](../experiments/2026-12-03-e10-decision-log.md)
 > **隔离与基点**：全程零读取、零评估旧 `V-record` / `V-query` 与已封存新保留集（`runs/e10-prototype-v2/sealed_fresh_holdout_manifest.json`，内容哈希 `b5beffd360dadedf`）；所有新代码仅引用仓库内耐久路径 `runs/archive/scratch-2026-12-02/` 与 `runs/e10-prototype-v2/`。
 > **陈述口径约定**：全文显式区分 **【观测事实】**（E10 实测/重算）、**【文档声明】**（既有设计/论文记录）与 **【Agent 判断】**（边界界定与方案建议）。
 
