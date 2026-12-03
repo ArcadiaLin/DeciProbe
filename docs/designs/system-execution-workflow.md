@@ -1,7 +1,7 @@
 # 语义查询成本–效用优化系统：方法运行流程与在线选型过程
 
 > **定位**：简明说明本系统方法从输入到输出的完整运行过程——**使用者要提供什么**、**系统在什么空间里选**、**怎么为某条查询静态导出适配方案**、以及**在线如何探针选择并执行最终方案**。
-> **关联详述**：[系统总领架构设计](system-architecture-overview.md) · [优化器设计](optimizer-design.md) · [物理算子规范与双口径矩阵](operators/README.md) · [E10 实验报告](../experiments/2026-12-03-e10-baseline-freeze-and-prototype-v2.md)
+> **关联详述**：[系统总领架构设计](system-architecture-overview.md) · [模型与成本目录](model-cost-catalog.md) · [优化器设计](optimizer-design.md) · [物理算子规范与双口径矩阵](operators/README.md) · [E10 实验报告](../experiments/2026-12-03-e10-baseline-freeze-and-prototype-v2.md)
 
 ---
 
@@ -45,7 +45,7 @@ flowchart TD
 | 输入类别 | 必填字段 | 作用与举例 |
 |---|---|---|
 | **1. 查询与语义契约 $(Q, \mathcal{S})$** | 逻辑算子（Filter / Join）、自然语言谓词 $P$、允许可见列投影、可选结构前提声明 | 如：`Join(products p1, products p2)`，可见列 `details_json`，可选声明“等价关系”或“1D 全序比较”（未声明则不启用强前提算子） |
-| **2. 模型与原语目录 $\mathcal{M}$** | 可用模型列表、各模型支持的原语集合 $\mathcal{I}_m$、冻结 B0 协议、**统一成本单价**（美元 `$` / 实测 GPU 秒 / 价格表 $\boldsymbol{\kappa}$） | **单模型控变量**只需传入 $\lvert\mathcal{M}\rvert=1$（如仅 `gemini-decision-1`）；**多模型联合优化**传入多个模型（如 `Qwen3.5-9B + Tacit-9B + Qwen3.8-27B + BGE + CloudDM`），闭源与本地按统一美元或延迟口径计价 |
+| **2. 模型与原语目录 $\mathcal{M}$** | 可用模型列表、各模型支持的原语集合 $\mathcal{I}_m$、冻结 B0 协议、**统一成本单价**（美元 `$` / 实测 GPU 秒 / 价格表 $\boldsymbol{\kappa}$，见 [模型与成本目录](model-cost-catalog.md)） | **单模型控变量**只需传入 $\lvert\mathcal{M}\rvert=1$（如仅 `gemini-decision-1` 或 `T-Decision-1-9B`）；**多模型联合优化**传入多个模型（如 `T-Decision-1-2B + T-Decision-1-9B + Qwen3.8-27B + BGE + CloudDM`），闭源与本地按统一美元或延迟口径计价 |
 | **3. 业务收益与成本 SLA** | 收益与错误代价 $\boldsymbol{\ell} = (R_{\mathrm{TP}}, L_{\mathrm{FP}}, L_{\mathrm{FN}})$（$R_{\mathrm{TP}} > 0$）；**硬预算 $B$**（主模式）或**成本折价 $\lambda$**；可选**最低召回底线 $r_{\min}$** | 例如：`balanced (1,1,1)` / `high_precision (1,5,1)` / `high_recall (1,1,5)`；预算 `B = $0.50`（或 `0.50× B0`）；稀疏防全拒绝可设 `r_min = 0.60` |
 | **4. 数据表与静态元数据** | 输入记录表（自动零成本扫描行数 $N$、每条记录/锚点的字符长度 $x_i, x_{L,i}$、实体聚簇键 `cluster_id`） | 无需任何模型调用即可获知规模 $N$ 与静态长度，直接用于小表预剪枝和成本回归 |
 
@@ -55,7 +55,7 @@ flowchart TD
 {
   "query": {"op": "join", "predicate": "same release year", "cols": ["details_json"], "structure": "equivalence"},
   "models": [
-    {"id": "gemini-decision-1", "primitives": ["noul", "choice", "score", "shared_kb", "multiq"], "unit_cost_usd_per_1m_tok": 0.15}
+    {"id": "gemini-decision-1", "primitives": ["noul", "choice", "score", "shared_kb", "multiq"], "unit_cost_usd_per_1m_tok": 0.10}
   ],
   "sla": {"R_TP": 1.0, "L_FP": 1.0, "L_FN": 1.0, "budget_usd": 0.35, "min_recall": 0.60, "safety_margin": 0.02}
 }

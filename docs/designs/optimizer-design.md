@@ -1,7 +1,7 @@
 # 语义查询成本–效用优化器设计
 
 > **定位**：本项目的**在线成本–效用优化器核心设计文档**（当前实证基线为 E10 Prototype v2，下一步直接实施 §3.3 的**修复 1：HT 加权成本 Ridge 回归**与**修复 2：两阶段自适应代理门控**）。
-> **关联文档**：[系统总领架构设计](system-architecture-overview.md) · [系统运行流程](system-execution-workflow.md) · [E10 实验报告](../experiments/2026-12-03-e10-baseline-freeze-and-prototype-v2.md) · [E10 决策日志](../experiments/2026-12-03-e10-decision-log.md)
+> **关联文档**：[系统总领架构设计](system-architecture-overview.md) · [模型与成本目录](model-cost-catalog.md) · [系统运行流程](system-execution-workflow.md) · [E10 实验报告](../experiments/2026-12-03-e10-baseline-freeze-and-prototype-v2.md) · [E10 决策日志](../experiments/2026-12-03-e10-decision-log.md)
 > **隔离与基点**：全程零读取、零评估旧 `V-record` / `V-query` 与已封存新保留集（`runs/e10-prototype-v2/sealed_fresh_holdout_manifest.json`，内容哈希 `b5beffd360dadedf`）；所有新代码仅引用仓库内耐久路径 `runs/archive/scratch-2026-12-02/` 与 `runs/e10-prototype-v2/`。
 > **陈述口径约定**：全文显式区分 **【观测事实】**（E10 实测/重算）、**【文档声明】**（既有设计/论文记录）与 **【Agent 判断】**（边界界定与方案建议）。
 
@@ -13,7 +13,7 @@
 
 | 要素类别 | 具体内容 | 本方案中的角色 |
 |---|---|---|
-| **外部给定条件** | 候选模型池（本地 `Qwen3.5-9B`、`Tacit-9B`、`Qwen3.8-27B` 非思考模式、`BGE-reranker-v2-m3`、`Qwen3-Embedding-8B`；云端 `gemini-decision-1`）、硬件部署拓扑（SGLang/vLLM/PyTorch 批大小与并发度）、各模型冻结 B0 协议 | 只读环境约束；模型本身能力上限不归功于优化器 |
+| **外部给定条件** | 候选模型池（本地在役 `T-Decision-1-2B`、`T-Decision-1-9B`、`Qwen3.5-9B`、`Qwen3.8-27B` 非思考模式、`BGE-reranker-v2-m3`、`Qwen3-Embedding-8B`；云端 `gemini-decision-1`；E10 历史实验曾用已退役的 `Tacit-9B`，完整目录与单价见 [模型与成本目录](model-cost-catalog.md)）、硬件部署拓扑（SGLang/vLLM/PyTorch 批大小与并发度）、各模型冻结 B0 协议 | 只读环境约束；模型本身能力上限不归功于优化器 |
 | **可观测 / 可估计统计量** | 已知执行前输入长度 $x_i$ 与打包锚点长度 $x_{L,i}$；探针阶段观测到的真阳性/假阳性/假阴性联合指示、同一样本成对效用差 $\Delta_i(\pi, \pi')$、实际输入/缓存 token 与墙钟秒数、代理分数 $s_i$ | 统计获取（probing）与回归预测的对象；全部获取开销计入总成本 |
 | **优化器决策变量** | 物理计划 $\pi \in \Pi$（算子族 × 模型）、**校准与阈值模式** $m \in \{\text{raw\_tau}, \text{platt\_tau}, \text{emp\_tau}\}$、**空计划** $\{\text{All-Reject}, \text{All-Accept}\}$、探针策略与序贯停止规模 $n_p$、候选淘汰集合 $\Pi_t$ | 优化器直接控制的动作空间 |
 | **目标函数与约束** | **主目标（预算约束）**：$\max_{\pi, m} \widehat{U}_{\boldsymbol{\ell}}(\pi, m)\;\text{s.t.}\;\widehat{C}_{\text{tot}}(\pi) \le (1-\delta_B)B$，显式要求 $R_{\mathrm{TP}} > 0$；**对照 1（净效用）**：$\max (\widehat{U}_{\boldsymbol{\ell}} - \lambda \widehat{C}_{\text{tot}}/C_{\mathrm{B0}})$；**对照 2（最小召回约束）**：叠加 $\mathrm{LCB}_\alpha(\widehat{\mathrm{Recall}}) \ge r_{\min}$ | 最终查询结果效用与资源硬约束；绝不以局部 AUC/准确率替代 |
@@ -32,7 +32,9 @@ $$u_{\boldsymbol{\ell}}(y_i, \hat{y}_i) = R_{\mathrm{TP}}\mathbb{I}[y_i=1, \hat{
 | 模型 | 推荐冻结协议 | `prompt_structure.md` 契合度 | `D-confirm` 10 题均值 AUC / F1 / ECE | 协议敏感标记 | 根因说明 |
 |---|---|---|---:|---|---|
 | `Qwen3.5-9B`（本地 SGLang） | **`L3_famB_g5_YN`**（自然段 `[Condition]` + 单字符 `Y/N`，无 `<answer>`） | 保持条件→数据前缀顺序；省略显式 `[B]/[O]` 标签（建议在 `prompt_structure.md` 修订中将轻量自然头列为 9B 合法实例） | `0.8721` / `0.5567` / `0.0894` (`316.9 tok`) | 否（`D-explore` 与 `D-confirm` 一致） | 冗余合成方括号标签导致 9B 方向性比较退化（`L1/L2` 在 `Q064` 仅 `0.43–0.45`，`L3` 恢复至 `0.803`） |
-| `Tacit-9B`（本地蒸馏 DM） | **`D4_spec_9seg_qpred`**（`state=[B][D]`，`question=[R][E][U][P]`） | **100% 契合** `prompt_structure.md §3.2` L74 跨谓词共享规范 | `0.9485` / `0.6143` / `0.1141` (`393.0 tok`) | 否 | 将谓词 `[P]` 放入 `question` 契合预训练分布，比 `[P]` 放 `state`（`D1/D3` `0.87`）高 `+0.075` AUC，且支持跨谓词 `state` 复用 |
+| `T-Decision-1-2B`（现役轻量开源 DM） | **`D2_famB_g5`**（轻量自然头，经 `tdecision_adapter` `noul`） | 保持 `[D]→[P]` 与 `noul` 契约，省略 `[B]/[E]` | `0.9339` / `0.6001` / `0.1470` (`308.5 tok`) | **是（`protocol_sensitive=True`）** | 仅 `2B` 参数即显著超越 `Qwen3.5-9B`（`+0.062` AUC），速度约为 9B DM 的 `3.25×`；裸校准偏自信，**必须配合 `B0-Cal`** |
+| `T-Decision-1-9B`（现役主力开源 DM） | **`D1_famA_9seg`**（`state=[P][B][D]`，`instructions=[R][E][U]`） | **100% 契合** `prompt_structure.md §3.2` | **`0.9784`** / `0.7240` / `0.1038` (`358.2 tok`) | 否（4 套模板极差仅 `0.0036`） | 同算力全面显著支配已退役的 `Tacit-9B`（`+0.030` AUC、`+0.110` F1、`+0.032` Platt 效用）；Platt 后在 4 组效用目标下全员第一；**注：双向注意力禁用 RadixCache** |
+| ~~`Tacit-9B`~~（E10 历史 DM，已退役） | `D4_spec_9seg_qpred`（`state=[B][D]`，`question=[R][E][U][P]`） | **100% 契合** `prompt_structure.md §3.2` L74 | `0.9485` / `0.6143` / `0.1141` (`393.0 tok`) | 否 | 已被 `T-Decision-1-9B` 严格支配并移除权重；仅保留用于解读 E10 历史基线 |
 | `Qwen3.8-27B`（本地非思考） | **`L1_famA_XML_TF`**（`§3.1` 逐字 `<answer>TRUE/FALSE</answer>`） | **100% 契合** `prompt_structure.md §3.1` | `0.9685` / `0.7484` / `0.0454` (`369.9 tok`) | 否 | 27B 强对齐 XML 输出格式，原生校准极佳（`ECE=0.045`），显著优于 `L3_YN`（`0.923 / 0.486`） |
 | `gemini-decision-1`（云端 DM） | **`D2_famB_g5`**（`input=[P][D]`，精简 `[R][U]`） | 保持 `[P]→[D]` 与 `noul` 契约，省略 `[B]/[E]` | `0.9680` / `0.6935` / `0.0897` (`401.7 tok`) | **是（`protocol_sensitive=True`）** | `D-explore` 三变体在 95% CI 内打平按规范选 `D1`；`D-confirm` 上 `D2` 显著反超 `D1`（`0.9680 vs 0.9610`）且 token 少 9%，按规则取合并 D 胜者并显式标敏感 |
 

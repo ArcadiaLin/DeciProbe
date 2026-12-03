@@ -9,7 +9,7 @@
 ## 一、全局默认约束（所有算子自动继承）
 
 1. **逐模型冻结的统一 B0 协议（最高优先）**：
-   - 必须严格遵循 [提示词基本结构规范](../prompt_structure.md) 的模块稳定性顺序与 [三维语义查询优化框架](../three-dimensional-semantic-query-optimization.md) 的语义契约 $\mathcal{S}$，**且按模型逐一冻结唯一的 `B0` 提示词与读出协议**（当前冻结基准见 `experiments/e10-prototype-v2/frozen_b0_protocol.json`：`Qwen3.5-9B → L3_famB_g5_YN`、`Tacit-9B → D4_spec_9seg_qpred`、`Qwen3.8-27B 非思考 → L1_famA_XML_TF`、`gemini-decision-1 → D2_famB_g5`）。
+   - 必须严格遵循 [提示词基本结构规范](../prompt_structure.md) 的模块稳定性顺序与 [三维语义查询优化框架](../three-dimensional-semantic-query-optimization.md) 的语义契约 $\mathcal{S}$，**且按模型逐一冻结唯一的 `B0` 提示词与读出协议**（在役模型全表见 [模型与成本目录](../model-cost-catalog.md)：`T-Decision-1-2B → D2_famB_g5`、`T-Decision-1-9B → D1_famA_9seg`、`Qwen3.5-9B → L3_famB_g5_YN`、`Qwen3.8-27B 非思考 → L1_famA_XML_TF`、`gemini-decision-1 → D2_famB_g5`；E10 历史基线 `Tacit-9B → D4_spec_9seg_qpred` 已退役移除，仅在 §三矩阵中保留 E10 实测记录）。
    - **严禁**同一模型跨算子文档更换 `B0` 提示词或读出格式（E09/E10 已证实跨模板可造成高达 `0.30–0.49` 的 `AUC/F1` 伪差异，且不同模型的敏感方向完全相反）。
    - **金标来源隔离**：`Qwen3.8-27B` 思考模式为 E2 参考标签来源，**严禁**作为常规 `B0` 参与对金标的准确率/效用评估；若探索思考模式，仅允许小规模报告成本与对非思考模式的一致率。
 2. **双对照口径：显式分离“控模型”与“放开模型选择”**：
@@ -17,7 +17,7 @@
    - **设定 B（放开异构模型池：打开行 E）**：允许优化器联合决策 `(模型 × 算子 × 校准与阈值 × 空计划)`，在统一预算/效用目标下评估端到端增益。
    - **一等基准对照**：除逐项/逐对 `B0` 外，必须同时包含**查询内 1D Platt 校准 `B0-Cal`**（校准样本费用全额计入成本）与**零成本空计划 `NULL`**（`All-Reject` / `All-Accept`），防止极稀疏查询因 `B0` 与算子双双塌缩为全拒绝而制造“假无损”。
    - **公平对照（Fair Control）**：凡涉及共享输入、前缀缓存或批处理的算子，必须在同模型下设立对应公平对照（如 DM 单 `input` 多 `noul`：`Shared-2B`/`Shared-kB`、`DM-MultiQ`；LLM `1Tok-Cold`、`Sym-Half`、`LOTUS` 单侧双阈值级联），**将工程缓存/批处理收益与算子结构收益严格剥离**。
-3. **跨模型覆盖原则**：默认考察四类可用模型结构——**DM**（云端 `gemini-decision-1`、本地 `/srv/models/decision` `Tacit-9B`）、**LLM**（`Qwen3.5-9B`、`Qwen3.8-27B` 非思考模式）、**Reranker**（`Qwen3-Reranker-8B` / `bge-reranker-v2-m3`）、**Embedding**（`Qwen3-Embedding-8B` / `bge-m3`）。原生支持则给完整对齐模板；原生不支持则直述结构边界与合法辅助角色，不强行套用。
+3. **跨模型覆盖原则**：默认考察四类可用模型结构——**DM**（云端 `gemini-decision-1`、本地开源 `/srv/models/t-tech/T-Decision-1-{2B,9B}`，替代已退役的 `Tacit-9B`）、**LLM**（`Qwen3.5-9B`、`Qwen3.8-27B` 非思考模式）、**Reranker**（`bge-reranker-v2-m3`）、**Embedding**（`Qwen3-Embedding-8B`）；完整能力与成本对照见 [模型与成本目录](../model-cost-catalog.md)。原生支持则给完整对齐模板；原生不支持则直述结构边界与合法辅助角色，不强行套用。
 4. **统计、效用目标与成本核算口径**：
    - **效用与约束目标**：以预算约束下的**正收益效用**为主目标（显式 $R_{\mathrm{TP}} > 0$，扫描如 `balanced (1,1,1)`、`high_precision (1,5,1)`、`high_recall (1,1,5)`、`high_tp_reward (3,1,1)`，最优阈值 $\tau^* = L_{\mathrm{FP}}/(R_{\mathrm{TP}}+L_{\mathrm{FP}}+L_{\mathrm{FN}})$），辅以净效用对照（$U - \lambda C$）与可选**最小召回率硬约束**（$\mathrm{LCB}_\alpha(\widehat{\mathrm{Recall}}) \ge r_{\min}$）。
    - **配对统计与违约诚实记账**：必须在**同一样本**上按**基础实体聚簇 Bootstrap** 报告相对 `B0-Cal` 的效用差 $\Delta U$ 与 95% CI（严禁使用忽略样本相关性的独立 Beta 后验）；优化器评测**严禁剔除超预算试验**，须同时单列**预算违约率**与**全试验惩罚遗憾**。

@@ -11,6 +11,7 @@
 |---|---|---|---|
 | **系统总纲（本文）** | [system-architecture-overview.md](system-architecture-overview.md) | 端到端系统架构、输入契约、受限复合计划空间、演进路线与红线 | **现行系统总入口** |
 | **系统运行流程** | [system-execution-workflow.md](system-execution-workflow.md) | 面向使用者的外部输入、候选导出、在线选型闭环与端到端场景走查 | **现行方法运行过程** |
+| **模型与成本目录** | [model-cost-catalog.md](model-cost-catalog.md) | 全研究模型池、开源 DM 选型切换（`T-Decision-1-2B/9B`）、物理吞吐、统一美元与 $\boldsymbol{\kappa}$ 成本对照 | **现行模型与成本权威** |
 | **优化器设计** | [optimizer-design.md](optimizer-design.md) | 优化器数学定义、逐模型冻结 B0、声明边界与下一步修复 1/2 计划 | **现行优化器设计** |
 | **算子规范与验证矩阵** | [operators/README.md](operators/README.md) | 单算子文档契约、E10 实验约束、**不控模型 / 单模型控制**双口径矩阵 | **现行算子权威**（取代早期 [00-operator-selection-and-hyperparameters.md](operators/00-operator-selection-and-hyperparameters.md)） |
 | **提示词与计费规范** | [prompt_structure.md](prompt_structure.md) | 9 模块前缀布局（`R/E/U/G → P/B/D/O → A`）与可比 Token/缓存核算 | **现行规范** |
@@ -99,14 +100,14 @@ flowchart TD
 
 $$\mathcal{M} = \left\{\, \big(m,\; \mathcal{I}_m,\; \mathrm{B0}_m,\; \mathrm{price}_m\big) \,\right\}$$
 
-- **当 $\lvert\mathcal{M}\rvert = 1$（单模型受控模式）**：例如仅传入 `gemini-decision-1` 或仅传入 `Tacit-9B`，编译器自动关闭跨模型路由/级联轴（矩阵行 E），优化器只在该模型支持的原生原语与单模型算子中择优。
+- **当 $\lvert\mathcal{M}\rvert = 1$（单模型受控模式）**：例如仅传入 `gemini-decision-1` 或仅传入 `T-Decision-1-9B`，编译器自动关闭跨模型路由/级联轴（矩阵行 E），优化器只在该模型支持的原生原语与单模型算子中择优。
 - **当 $\lvert\mathcal{M}\rvert > 1$（开放多模型池）**：编译器自动开启异构路由与多模型级联（行 E，如 `OP-19 / OP-20 / 混合 OP-06`），并将各模型各自的冻结 B0 协议纳入同一候选池统一比较。
 
 > **研究验证的双口径原则**：在系统架构上两者由 $\mathcal{M}$ 统一；在**论文与算子归因实验**中，仍需分别报告**单模型受控对照（行 E 关闭）**与**多模型开放对照（行 E 打开）**（见 [operators/README.md §三](operators/README.md#三机制--原语枚举矩阵双口径分列)），以严格分离“机制优化收益”与“换模收益”。
 
 ### 3.2 闭源 API 与本地模型的统一成本核算法
 
-不同模型（如闭源云端 `gemini-decision-1` 与本地 GPU 部署的 `Qwen3.5-9B` / `Tacit-9B` / `Qwen3.8-27B` / `BGE`）不能直接用原始 Token 数混比。系统采用**两层解耦记账**：
+不同模型（如闭源云端 `gemini-decision-1` 与本地 GPU 部署的 `T-Decision-1-2B / 9B`、`Qwen3.5-9B`、`Qwen3.8-27B`、`BGE`、`Qwen3-Embedding-8B`）不能直接用原始 Token 数混比（全模型实测吞吐、美元单价与 $\boldsymbol{\kappa}$ 完整对照见 [模型与成本目录](model-cost-catalog.md)）。系统采用**两层解耦记账**：
 
 1. **底层物理资源账本（客观实测、不可丢弃）**：每次执行统一记录 `(calls, input_tokens, cached_tokens, output_tokens, gpu_wall_sec, cpu_wall_sec)`。
 2. **上层可比统一代价（由外部配置选定一种通用货币 / Numeraire）**：
