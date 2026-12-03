@@ -1,0 +1,65 @@
+{
+  "created_utc": "2026-12-02T18:26:31Z",
+  "seed": 20261203,
+  "queries_used": [
+    "Q000",
+    "Q007",
+    "Q014",
+    "Q044",
+    "Q047",
+    "Q063",
+    "Q064",
+    "Q068",
+    "Q071",
+    "Q083"
+  ],
+  "selection_rule": "Highest mean AUC on D-explore; 95% paired cluster-bootstrap CI ties broken by (1) prompt_structure.md compliance, (2) fewer input tokens; confirmed once on D-confirm.",
+  "models": {
+    "qwen35_9b": {
+      "frozen_variant": "L3_famB_g5_YN",
+      "selected_on_explore": "L3_famB_g5_YN",
+      "confirmed_within_ci": true,
+      "protocol_sensitive": false,
+      "explore_mean_auc": 0.8501528137194597,
+      "confirm_mean_auc": 0.8721152696146948,
+      "confirm_mean_f1": 0.5567074528390737,
+      "confirm_mean_tokens": 321.35246666666666,
+      "prompt_structure_compliant": false
+    },
+    "tacit_9b": {
+      "frozen_variant": "D4_spec_9seg_qpred",
+      "selected_on_explore": "D4_spec_9seg_qpred",
+      "confirmed_within_ci": true,
+      "protocol_sensitive": false,
+      "explore_mean_auc": 0.9407610989746521,
+      "confirm_mean_auc": 0.9485101772616108,
+      "confirm_mean_f1": 0.6143118224309712,
+      "confirm_mean_tokens": 397.4524666666667,
+      "prompt_structure_compliant": true
+    },
+    "qwen38_27b_nonthink": {
+      "frozen_variant": "L1_famA_XML_TF",
+      "selected_on_explore": "L1_famA_XML_TF",
+      "confirmed_within_ci": true,
+      "protocol_sensitive": false,
+      "explore_mean_auc": 0.956740931362433,
+      "confirm_mean_auc": 0.9684964524959272,
+      "confirm_mean_f1": 0.748355202904037,
+      "confirm_mean_tokens": 374.3521333333333,
+      "prompt_structure_compliant": true
+    },
+    "gemini_dm": {
+      "frozen_variant": "D2_famB_g5",
+      "selected_on_explore": "D1_famA_9seg",
+      "confirmed_within_ci": false,
+      "protocol_sensitive": true,
+      "explore_mean_auc": 0.9568838361213652,
+      "confirm_mean_auc": 0.9679870956238418,
+      "confirm_mean_f1": 0.6935269250283504,
+      "confirm_mean_tokens": 407.75573333333335,
+      "prompt_structure_compliant": false
+    }
+  },
+  "b0_cal_default": "platt_1d_within_query (with calibration label/inference cost accounted explicitly)",
+  "protocol_sha256": "d238e23fa00735f082ce38c693d49e380c73943bd54c03f11e13bab46b217cbc"
+}

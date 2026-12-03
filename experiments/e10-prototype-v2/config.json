@@ -1,0 +1,67 @@
+{
+  "experiment": "e10-prototype-v2",
+  "seed": 20261203,
+  "strict_d_only": true,
+  "paths": {
+    "repo_root": "/home/lzx/projs/textual-view",
+    "archive_scratch": "/home/lzx/projs/textual-view/runs/archive/scratch-2026-12-02",
+    "frozen_splits": "/home/lzx/projs/textual-view/runs/operator-zoo/frozen_splits.json",
+    "e2_dir": "/home/lzx/projs/textual-view/experiments/e02-semceb-oracle",
+    "semceb_raw_dir": "/home/lzx/projs/textual-view/references/datasets/semceb/amazon-reviews",
+    "run_dir": "/home/lzx/projs/textual-view/runs/e10-prototype-v2",
+    "sealed_holdout_manifest": "/home/lzx/projs/textual-view/runs/e10-prototype-v2/sealed_fresh_holdout_manifest.json",
+    "cloud_ledger": "/home/lzx/projs/textual-view/runs/e10-prototype-v2/cloud_usage_ledger.json"
+  },
+  "cloud_budget": {
+    "model": "gemini-decision-1",
+    "hard_cap_live_input_tokens": 30000000,
+    "soft_stop_live_input_tokens": 24000000,
+    "concurrency": 10
+  },
+  "local_models": {
+    "qwen35_9b": {
+      "endpoint": "http://127.0.0.1:30001/v1/completions",
+      "served_model": "qwen3.5-9b",
+      "gpu": 1,
+      "kappa_eq": 1.0
+    },
+    "qwen3_embed_8b": {
+      "endpoint": "http://127.0.0.1:8002/v1/embeddings",
+      "served_model": "qwen3-embedding-8b",
+      "gpu": 0,
+      "kappa_eq": 0.25
+    },
+    "tacit_9b": {
+      "model_dir": "/srv/models/decision",
+      "gpu": 2,
+      "batch_size": 16,
+      "kappa_eq": 1.0
+    },
+    "qwen38_27b_nonthink": {
+      "model_dir": "/srv/models/Qwen3.8-27B",
+      "gpu": 3,
+      "batch_size": 12,
+      "kappa_eq": 3.0
+    },
+    "bge_reranker_v2_m3": {
+      "model_dir": "/srv/models/reranker/BAAI/bge-reranker-v2-m3",
+      "gpu": 2,
+      "batch_size": 64,
+      "kappa_eq": 0.08
+    }
+  },
+  "phase1_queries": [
+    "Q000", "Q007", "Q014", "Q044", "Q047",
+    "Q063", "Q064", "Q068", "Q071", "Q083"
+  ],
+  "phase2_scaled_queries": {
+    "d_explore_queries": ["Q000", "Q047", "Q063", "Q064", "Q071"],
+    "d_confirm_queries": ["Q010", "Q044", "Q023", "Q068", "Q070", "Q072", "Q083"]
+  },
+  "objectives": {
+    "balanced": {"R_TP": 1.0, "L_FP": 1.0, "L_FN": 1.0},
+    "high_precision": {"R_TP": 1.0, "L_FP": 5.0, "L_FN": 1.0},
+    "high_recall": {"R_TP": 1.0, "L_FP": 1.0, "L_FN": 5.0},
+    "high_tp_reward": {"R_TP": 3.0, "L_FP": 1.0, "L_FN": 1.0}
+  }
+}
