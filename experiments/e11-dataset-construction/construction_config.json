@@ -1,0 +1,77 @@
+{
+  "version": "external-validation-v1",
+  "seed": 42,
+  "sampling": "pandas.sample(frac=1.0, replace=False, random_state=seed), then nested head(n)",
+  "filter_sizes": [
+    100,
+    1000
+  ],
+  "join_sizes": [
+    10,
+    100
+  ],
+  "movie": {
+    "source": "reviews_10000.csv",
+    "fields": [
+      "review_text"
+    ]
+  },
+  "enron": {
+    "source": "enron-eval.csv",
+    "fields": [
+      "email_text"
+    ]
+  },
+  "fever": {
+    "source_split": "shared_task_dev.jsonl",
+    "eligible_labels": [
+      "SUPPORTS",
+      "REFUTES"
+    ],
+    "evidence_group": "first source group with complete non-null page/sentence pointers",
+    "fields": [
+      "claim_text",
+      "evidence_text"
+    ],
+    "missing_evidence": "fail; never replace selected claims",
+    "page_identity": "Unicode NFC normalization on both claim pointers and wiki page IDs; preserve both originals"
+  },
+  "biodex": {
+    "article_split": "test",
+    "vocabulary_split": "train",
+    "vocabulary": "100 most frequent reaction terms in train; frequency descending, lexical tie break; then seed shuffle",
+    "vocabulary_size": 100,
+    "article_fields": [
+      "title",
+      "fulltext_processed"
+    ],
+    "reaction_fields": [
+      "name"
+    ],
+    "reference": "source annotation membership within frozen vocabulary; unannotated pairs are source-reference negatives, not certified semantic negatives",
+    "parser_source": {
+      "repository": "https://github.com/KarelDO/BioDEX",
+      "revision": "f6e4f4922531f27da2bff5f4e0eb47da5154ed7c",
+      "path": "data_creation/reaction_extraction/reaction_extraction.ipynb",
+      "sha256": "481bdc57bcb8a85a7898e0d7815be0bb1e755105e2fc43a9468c6e10da18c97b",
+      "rule": "normalize_reactions removes commas inside terms; get_ds_from_split serializes terms with comma-space"
+    }
+  },
+  "rotowire": {
+    "report_sizes": [
+      100,
+      728
+    ],
+    "candidate_domain": "reports joined to players_to_games on game_id and players on name; keep missing Points as unknown",
+    "fields": {
+      "left": [
+        "report"
+      ],
+      "right": [
+        "name"
+      ]
+    },
+    "points_threshold": 20
+  },
+  "scope": "Construct source-backed applicability workloads only. No model calls, new oracle labels, optimizer tuning, or formal performance evaluation."
+}
