@@ -1,0 +1,173 @@
+{
+  "experiment": "e12-cost-v3-closure",
+  "version": "1.0.0",
+  "created_utc": "2026-12-03T16:02:00Z",
+  "goal_start_utc": "2026-12-03T15:59:16Z",
+  "seed": 20261203,
+  "strict_d_only": true,
+  "isolation_guards": {
+    "forbidden_files": [
+      "runs/e10-prototype-v2/sealed_fresh_holdout_manifest.json"
+    ],
+    "forbidden_split_keys": ["val_queries", "V", "V-record", "V-query"],
+    "note": "Old D-confirm has been observed in E10; all reuse here is explicitly labeled development regression."
+  },
+  "budgets": {
+    "wall_clock_cap_sec": 43200,
+    "gpu_cap_a800_hours": 48.0,
+    "gpu_cap_a800_sec": 172800.0,
+    "max_single_backend_troubleshoot_sec": 7200,
+    "cloud_live_input_tokens_soft_cap": 3000000
+  },
+  "paths": {
+    "repo_root": "/home/lzx/projs/textual-view",
+    "e10_dir": "/home/lzx/projs/textual-view/experiments/e10-prototype-v2",
+    "e10_run_dir": "/home/lzx/projs/textual-view/runs/e10-prototype-v2",
+    "archive_scratch": "/home/lzx/projs/textual-view/runs/archive/scratch-2026-12-02",
+    "tdecision_prev_scratch": "/home/lzx/.gemini/antigravity-cli/brain/14251544-d680-4808-9c7b-86bd3f34c4a2/scratch/tdecision_eval",
+    "run_dir": "/home/lzx/projs/textual-view/runs/e12-cost-v3-closure",
+    "torch_py": "/home/lzx/projs/textual-view/experiments/semstats-semceb-sf1000/.venv/bin/python",
+    "e07_py": "/home/lzx/projs/textual-view/experiments/e07-operator-zoo/.venv/bin/python"
+  },
+  "docker_images": {
+    "sglang": "lmsysorg/sglang@sha256:e3a4f06001a29542fc4a8638536d9ffc5eb9c9942b08603c09b19a56eae4a1ae",
+    "vllm": "vllm/vllm-openai@sha256:a230095847e93bd4df9888b33dab956fa9504537b828a23657d2b26fed57b5c9"
+  },
+  "models": {
+    "bge_m3": {
+      "path": "/srv/models/embedding/BAAI/bge-m3",
+      "family": "embedding",
+      "params_b": 0.57,
+      "primitives": ["embed"],
+      "supports_radix_cache": false,
+      "preferred_backend": "pytorch_bf16_or_vllm"
+    },
+    "qwen3_embed_8b": {
+      "path": "/srv/models/embedding/Qwen/Qwen3-Embedding-8B",
+      "family": "embedding",
+      "params_b": 7.6,
+      "primitives": ["embed"],
+      "supports_radix_cache": false,
+      "preferred_backend": "vllm_pooling"
+    },
+    "bge_reranker_v2_m3": {
+      "path": "/srv/models/reranker/BAAI/bge-reranker-v2-m3",
+      "family": "reranker",
+      "params_b": 0.57,
+      "primitives": ["rerank_score"],
+      "supports_radix_cache": false,
+      "preferred_backend": "pytorch_bf16_or_vllm"
+    },
+    "qwen3_reranker_06b": {
+      "path": "/srv/models/Qwen/Qwen3-Reranker-0.6B",
+      "family": "reranker",
+      "params_b": 0.6,
+      "primitives": ["rerank_yesno_logprob"],
+      "supports_radix_cache": true,
+      "preferred_backend": "sglang_0522"
+    },
+    "qwen3_reranker_4b": {
+      "path": "/srv/models/Qwen/Qwen3-Reranker-4B",
+      "family": "reranker",
+      "params_b": 4.0,
+      "primitives": ["rerank_yesno_logprob"],
+      "supports_radix_cache": true,
+      "preferred_backend": "sglang_0522"
+    },
+    "qwen3_reranker_8b": {
+      "path": "/srv/models/Qwen/Qwen3-Reranker-8B",
+      "family": "reranker",
+      "params_b": 8.0,
+      "primitives": ["rerank_yesno_logprob"],
+      "supports_radix_cache": true,
+      "preferred_backend": "sglang_0522"
+    },
+    "t_decision_1_2b": {
+      "path": "/srv/models/t-tech/T-Decision-1-2B",
+      "family": "dm",
+      "params_b": 2.0,
+      "primitives": ["noul", "choice", "score"],
+      "supports_radix_cache": false,
+      "bidirectional_full_attn": true,
+      "requires_fp32_gdn_norm": true,
+      "preferred_backend": "sglang_0522_triton"
+    },
+    "t_decision_1_4b": {
+      "path": "/srv/models/t-tech/T-Decision-1-4B",
+      "family": "dm",
+      "params_b": 4.0,
+      "primitives": ["noul", "choice", "score"],
+      "supports_radix_cache": false,
+      "bidirectional_full_attn": true,
+      "requires_fp32_gdn_norm": true,
+      "preferred_backend": "sglang_0522_triton"
+    },
+    "t_decision_1_9b": {
+      "path": "/srv/models/t-tech/T-Decision-1-9B",
+      "family": "dm",
+      "params_b": 9.0,
+      "primitives": ["noul", "choice", "score"],
+      "supports_radix_cache": false,
+      "bidirectional_full_attn": true,
+      "requires_fp32_gdn_norm": true,
+      "preferred_backend": "sglang_0522_triton"
+    },
+    "qwen35_9b": {
+      "path": "/srv/models/Qwen3.5-9B",
+      "family": "llm",
+      "params_b": 9.0,
+      "primitives": ["1tok_logprob", "generate"],
+      "supports_radix_cache": true,
+      "preferred_backend": "sglang_0522"
+    },
+    "qwen38_27b_nonthink": {
+      "path": "/srv/models/Qwen3.8-27B",
+      "family": "llm",
+      "params_b": 27.0,
+      "primitives": ["1tok_logprob"],
+      "supports_radix_cache": true,
+      "tp": 2,
+      "preferred_backend": "sglang_0522_tp2"
+    },
+    "gemini_dm": {
+      "path": "cloud:gemini-decision-1",
+      "family": "cloud_dm",
+      "params_b": null,
+      "primitives": ["noul", "choice", "score", "shared_kb", "dm_multiq"],
+      "supports_radix_cache": false,
+      "pricing_usd_per_1m_input": 0.10,
+      "pricing_usd_per_1m_output": 0.00
+    }
+  },
+  "pricing_assumptions": {
+    "a800_usd_per_gpu_hour_base": 1.50,
+    "a800_usd_per_gpu_hour_sensitivity": [1.00, 1.50, 2.00, 2.50],
+    "cloud_price_multipliers": [0.5, 1.0, 2.0, 4.0, 8.0]
+  },
+  "parity_thresholds": {
+    "smoke_max_abs_prob_diff": 0.005,
+    "expanded_max_abs_prob_diff": 0.015,
+    "expanded_p95_abs_prob_diff": 0.005,
+    "max_decision_flip_rate": 0.02
+  },
+  "adjudication_rules": {
+    "single_op_pass_ci_lo": -0.01,
+    "single_op_pass_cost_ratio_lt": 0.95,
+    "single_op_quality_win_ci_lo": 0.01,
+    "single_op_quality_win_cost_ratio_le": 1.02
+  },
+  "phase1_queries": [
+    "Q000", "Q007", "Q014", "Q044", "Q047",
+    "Q063", "Q064", "Q068", "Q071", "Q083"
+  ],
+  "cost_regression_workloads": {
+    "join_workload": {"qid": "Q064", "subsplit": "D-confirm", "n_items": 380, "n_entities": 20},
+    "filter_workload": {"qid": "Q047", "subsplit": "D-confirm", "n_items": 250}
+  },
+  "objectives": {
+    "balanced": {"R_TP": 1.0, "L_FP": 1.0, "L_FN": 1.0},
+    "high_precision": {"R_TP": 1.0, "L_FP": 5.0, "L_FN": 1.0},
+    "high_recall": {"R_TP": 1.0, "L_FP": 1.0, "L_FN": 5.0},
+    "high_tp_reward": {"R_TP": 3.0, "L_FP": 1.0, "L_FN": 1.0}
+  }
+}

@@ -1,0 +1,71 @@
+services:
+  sglang-tdecision:
+    # Pin the locally installed SGLang 0.5.22 image (supports Qwen3.5 is_causal=False bidirectional full attention).
+    image: lmsysorg/sglang@sha256:e3a4f06001a29542fc4a8638536d9ffc5eb9c9942b08603c09b19a56eae4a1ae
+    container_name: ${TDECISION_CONTAINER_NAME:-sglang-tdecision-9b}
+
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "200m"
+        max-file: "3"
+
+    runtime: nvidia
+
+    ports:
+      - "127.0.0.1:${TDECISION_PORT:-30010}:30000"
+
+    volumes:
+      - /srv/models/t-tech:/models/t-tech:ro
+
+    ipc: host
+
+    gpus:
+      - driver: nvidia
+        device_ids: ["${TDECISION_GPU_ID:-2}"]
+        capabilities: [gpu]
+
+    command:
+      - python3
+      - -m
+      - sglang.launch_server
+      - --model-path
+      - /models/t-tech/${TDECISION_MODEL_NAME:-T-Decision-1-9B}
+      - --served-model-name
+      - ${TDECISION_SERVED_NAME:-T-Decision-1-9B}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "30000"
+      - --dtype
+      - bfloat16
+      - --context-length
+      - "32768"
+      - --max-prefill-tokens
+      - "49152"
+      # Ampere A800 (SM80) uses triton for is_causal=False; Hopper H100 (SM90) can set fa3.
+      - --attention-backend
+      - "${TDECISION_ATTENTION_BACKEND:-triton}"
+      - --mem-fraction-static
+      - "${TDECISION_MEM_FRACTION:-0.85}"
+      # Required by T-Decision-1 bidirectional full_attention contract:
+      - --disable-radix-cache
+      - --chunked-prefill-size
+      - "-1"
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --cuda-graph-backend-decode
+      - disabled
+      - --enable-metrics
+
+    environment:
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:30000/health"]
+      interval: 15s
+      timeout: 10s
+      start_period: 10m
+      retries: 3
+
+    restart: unless-stopped
