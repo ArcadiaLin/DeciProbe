@@ -1,0 +1,105 @@
+services:
+  sglang-qwen4-35b-a3b:
+    # Pin the locally installed official SGLang Qwen4 day-0 image (0.5.24.dev1+gcd1dc28).
+    image: lmsysorg/sglang@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd
+    container_name: ${QWEN4_CONTAINER_NAME:-sglang-qwen4-35b-a3b}
+
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "500m"
+        max-file: "3"
+
+    runtime: nvidia
+
+    ports:
+      - "${QWEN4_PORT:-30000}:30000"
+
+    volumes:
+      - /srv/models/Qwen/Qwen4-35B-A3B:/models/Qwen4-35B-A3B:ro
+      - ./sm80_qsa_compat:/opt/qwen4-compat:ro
+
+    ipc: host
+
+    gpus:
+      - driver: nvidia
+        device_ids: ["2", "3"]
+        capabilities: [gpu]
+
+    command:
+      - sglang
+      - serve
+
+      # model
+      - --model-path
+      - /models/Qwen4-35B-A3B
+      - --trust-remote-code
+      - --served-model-name
+      - qwen4-35b-a3b
+
+      # network
+      - --host
+      - 0.0.0.0
+      - --port
+      - "30000"
+
+      # 2x A800 80GB PCIe (PIX-connected GPUs 2 & 3)
+      - --tp
+      - "2"
+      - --dtype
+      - bfloat16
+
+      # Offload 38.2 GiB n-gram PLE table to shared pinned host RAM (~34 GiB GPU weights/card):
+      # unlocks ~1.01M KV tokens and 895 Mamba state slots (max_running_requests=96) with zero decode penalty (~200 tok/s c=1).
+      # Switch to --no-ple-offload-embedding if host RAM is constrained (leaves ~175k KV tokens & max_running_requests=55).
+      - --ple-offload-embedding
+
+      # Context ceiling & memory allocation
+      - --context-length
+      - "131072"
+      - --mem-fraction-static
+      - "0.85"
+      - --mamba-ssm-dtype
+      - bfloat16
+      - --mamba-full-memory-ratio
+      - "4.0"
+      - --max-running-requests
+      - "96"
+      # Disable breakable prefill CUDA graphs (saves ~4.6 GiB VRAM & ~125s startup; keeps full decode/verify CUDA graphs up to bs=64).
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --cuda-graph-max-bs-decode
+      - "64"
+
+      # Qwen4 native reasoning & XML tool-call parsers
+      - --reasoning-parser
+      - qwen4
+      - --tool-call-parser
+      - qwen4
+
+      # Prefix/Radix cache accounting & Prometheus metrics
+      - --enable-cache-report
+      - --enable-metrics
+
+      # In-checkpoint MTP speculative decoding (NEXTN 3/1/4)
+      - --speculative-algorithm
+      - NEXTN
+      - --speculative-num-steps
+      - "3"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "4"
+
+    environment:
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - PYTHONPATH=/opt/qwen4-compat
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:30000/health"]
+      interval: 15s
+      timeout: 10s
+      start_period: 15m
+      retries: 3
+
+    restart: unless-stopped

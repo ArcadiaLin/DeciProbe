@@ -73,6 +73,15 @@ tradeoffs; do not limit candidate designs to the model used by the baseline.
   choices from formal experiments; agree on changes to frozen configurations
   before applying them. Record model/version, prompts, inference settings, usage,
   and costs, including representation construction and verification calls.
+- **GPU memory cleanup**: After an experiment or temporary exploration completes,
+  fails, or is cancelled, release GPU memory occupied by this project's workloads.
+  Stop project-owned model-serving containers and GPU processes, including services
+  started in earlier sessions, once no ongoing project experiment needs them.
+  Unless the user explicitly requests that a service remain running, perform this
+  cleanup before reporting completion and verify the release with `nvidia-smi`.
+  Confirm ownership before stopping a workload; do not stop other projects' or
+  users' workloads. Preserve experiment artifacts, logs, and reproducible startup
+  configurations.
 
 ## Working Rhythm
 
