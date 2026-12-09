@@ -9,7 +9,7 @@
 
 | 来源 | 范围 | 可信程度 |
 |---|---|---|
-| agent 本人通读 | [三维框架](../designs/three-dimensional-semantic-query-optimization.md)、[优化层次与原语](../designs/query-optimization-correspondence.md)、[算子规范 README](../designs/operators/README.md)、[选型总纲](../designs/operators/00-operator-selection-and-hyperparameters.md)、[计划选择草案](2026-12-01-utility-cost-plan-selection.md)、[基数原型](2026-11-26-cardinality-prototype.md)、[E08 记录](../experiments/2026-12-01-operator-zoo-independent.md)、[实验总览](../experiments/experiments.md)、[算子提案](2026-11-30-physical-operator-zoo.md)的协议部分；Stretto 正文主体；CADENZA demo 论文全文 | 较高 |
+| agent 本人通读 | [三维框架](../designs/three-dimensional-semantic-query-optimization.md)、[优化层次与原语](../designs/query-optimization-correspondence.md)、[算子规范 README](../designs/operators/README.md)、[选型总纲](../designs/operators/archive/00-operator-selection-and-hyperparameters.md)、[计划选择草案](2026-12-01-utility-cost-plan-selection.md)、[基数原型](2026-11-26-cardinality-prototype.md)、[E08 记录](../experiments/2026-12-01-operator-zoo-independent.md)、[实验总览](../experiments/experiments.md)、[算子提案](2026-11-30-physical-operator-zoo.md)的协议部分；Stretto 正文主体；CADENZA demo 论文全文 | 较高 |
 | 三个子代理全文审计 | 22 篇算子文档（`01`–`22`）及 E07/E08 代码目录 | 中。下文凡涉及具体算子的数字、行号、跨文档不一致，均出自子代理报告，**agent 未逐条复核** |
 | 网络检索摘要 | 相关工作的存在性与概要 | 低。仅 Stretto 与 CADENZA 之后做了精读 |
 

@@ -13,7 +13,7 @@
 | **系统运行流程** | [system-execution-workflow.md](system-execution-workflow.md) | 面向使用者的外部输入、候选导出、在线选型闭环与端到端场景走查 | **现行方法运行过程** |
 | **模型与成本目录** | [model-cost-catalog.md](model-cost-catalog.md) | 全研究模型池、开源 DM 选型切换（`T-Decision-1-2B/9B`）、物理吞吐、统一美元与 $\boldsymbol{\kappa}$ 成本对照 | **现行模型与成本权威** |
 | **优化器设计** | [optimizer-design.md](optimizer-design.md) | 优化器数学定义、逐模型冻结 B0、声明边界与下一步修复 1/2 计划 | **现行优化器设计** |
-| **算子规范与验证矩阵** | [operators/README.md](operators/README.md) | 单算子文档契约、E10 实验约束、**不控模型 / 单模型控制**双口径矩阵 | **现行算子权威**（取代早期 [00-operator-selection-and-hyperparameters.md](operators/00-operator-selection-and-hyperparameters.md)） |
+| **算子规范与验证矩阵** | [operators/README.md](operators/README.md) | 单算子文档契约、E10 实验约束、**不控模型 / 单模型控制**双口径矩阵 | **现行算子权威**（取代早期 [00-operator-selection-and-hyperparameters.md](operators/archive/00-operator-selection-and-hyperparameters.md)） |
 | **提示词与计费规范** | [prompt_structure.md](prompt_structure.md) | 9 模块前缀布局（`R/E/U/G → P/B/D/O → A`）与可比 Token/缓存核算 | **现行规范** |
 | **背景与理论启发** | [three-dimensional-semantic-query-optimization.md](three-dimensional-semantic-query-optimization.md) | 对照传统数据库的三维优化视角、原语对应与期望效用–成本理论来源 | **背景知识启发（已合并精简）** |
 | **最新综合实验报告** | [2026-12-03-e10-baseline-freeze-and-prototype-v2.md](../experiments/2026-12-03-e10-baseline-freeze-and-prototype-v2.md) | E10 逐模型 B0 冻结、算子复测、放大 D 集优化器评测与全部复现证据 | **最新实证基线** |

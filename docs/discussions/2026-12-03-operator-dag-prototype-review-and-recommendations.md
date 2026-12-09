@@ -46,7 +46,7 @@
 2. **单算子有收益**：指定配置在公平对照下是否达到冻结的效用与成本门槛。
 3. **整计划可部署**：在线能否获得所需信息，并支付建设、探针、校准、执行与回退的全部费用。
 
-本文“进入候选池”不等于每个模型均已验证，也不等于组合验证已完成。当前状态应优先参照 [算子 README 双矩阵](../designs/operators/README.md)，不能直接沿用 [00 选型总纲](../designs/operators/00-operator-selection-and-hyperparameters.md) 的旧 Tier 表；后者仍保留 OP-05、OP-21 等较早的核心推荐结论。
+本文“进入候选池”不等于每个模型均已验证，也不等于组合验证已完成。当前状态应优先参照 [算子 README 双矩阵](../designs/operators/README.md)，不能直接沿用 [00 选型总纲](../designs/operators/archive/00-operator-selection-and-hyperparameters.md) 的旧 Tier 表；后者仍保留 OP-05、OP-21 等较早的核心推荐结论。
 
 ### 2.2 建议保留的核心能力
 
@@ -91,7 +91,7 @@
 | OP-20 LenBkt | 长度分桶的额外复杂度未形成可靠留出收益 |
 | OP-22 付费双神经代理或同构双采 | 代理底费与共盲未形成可靠收益 |
 
-这些建议针对当前实现和工作负载。其中 OP-04 的信息碰撞是编码本身的结构限制；其他多数为经验负结果，不能一律写成对未来模型和数据的永久不可能。OP-18 仍可保留其自然长文档与增量执行的重评条件。历史依据见 [00 总纲 §4.4](../designs/operators/00-operator-selection-and-hyperparameters.md)。
+这些建议针对当前实现和工作负载。其中 OP-04 的信息碰撞是编码本身的结构限制；其他多数为经验负结果，不能一律写成对未来模型和数据的永久不可能。OP-18 仍可保留其自然长文档与增量执行的重评条件。历史依据见 [00 总纲 §4.4](../designs/operators/archive/00-operator-selection-and-hyperparameters.md)。
 
 ### 2.5 默认关闭并保留机制档案的候选
 
@@ -109,7 +109,7 @@
 | OP-21 拓扑预算分配 | 多表范围下重点重验；当前不计作已确认核心 |
 | OP-22 CPU 词法增强 | 窄场景候选，暂不增加主池探针负担 |
 
-OP-21 的研究目标与最终结果效用直接相关，但历史多表结果存在零真元组、强模型零召回，以及找到更多 TP 却未胜出指定损失指标的情况。因此应重验其目标函数收益，而非只看枢纽 FP 降幅或个别 TP 恢复。[OP-21 §8](../designs/operators/21-topology-fanout-mixed-allocation.md)。
+OP-21 的研究目标与最终结果效用直接相关，但历史多表结果存在零真元组、强模型零召回，以及找到更多 TP 却未胜出指定损失指标的情况。因此应重验其目标函数收益，而非只看枢纽 FP 降幅或个别 TP 恢复。[OP-21 §8](../designs/operators/archive/21-topology-fanout-mixed-allocation.md)。
 
 ## 3 实测机制与文档名称需要对齐
 
@@ -124,7 +124,7 @@ OP-21 的研究目标与最终结果效用直接相关，但历史多表结果�
 | OP-20 VOI | E10 测量分数型升级策略，原设计为无 logit 两分支经验级联 | 两种策略应分别注册，不能共享全部准入结果 |
 | 摘要版 OP-13a | E10 测量特征压缩，而原 OP-13a 是 CPU 规则编译 | 摘要销毁比较信号不能用来淘汰 CPU 规则编译 |
 
-源码入口：[Phase 3b](../../experiments/e10-prototype-v2/phase3b_extended_retest.py)、[Phase 4 候选构造](../../experiments/e10-prototype-v2/phase4_run_optimizer.py)。设计对照：[OP-03](../designs/operators/03-probabilistic-group-testing-choice.md)、[OP-14](../designs/operators/14-polarity-reversed-reranker.md)、[OP-15](../designs/operators/15-semantic-signature-semijoin.md)、[OP-20](../designs/operators/20-logit-free-asymmetric-cascade.md)、[OP-13](../designs/operators/13-rule-compilation-scale-building.md)。
+源码入口：[Phase 3b](../../experiments/e10-prototype-v2/phase3b_extended_retest.py)、[Phase 4 候选构造](../../experiments/e10-prototype-v2/phase4_run_optimizer.py)。设计对照：[OP-03](../designs/operators/OP-03.md)、[OP-14](../designs/operators/OP-14.md)、[OP-15](../designs/operators/OP-15.md)、[OP-20](../designs/operators/OP-20.md)、[OP-13](../designs/operators/OP-13.md)。
 
 建议在下一轮冻结前建立变体到源码、提示词、读出、模型与实验结果的明确映射；历史数据保留原标签，同时补充准确机制名。无需为统一名称而重写或覆盖原结果。
 
