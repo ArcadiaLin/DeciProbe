@@ -1,0 +1,156 @@
+# E16 协议草案。targets 是包含旧样本的目标总量；服务器清点后记录实际规模与成本上限。
+experiment: e16-bucket-criteria
+version: draft-1
+status: design_only_pending_inventory_and_budget_freeze
+seed: 42
+
+paths:
+  run_dir: runs/e16-bucket-criteria
+  e14_dataset_dir: runs/e14-gold-loss-ladder/dataset
+  e14_predictions_dir: runs/e14-gold-loss-ladder/predictions
+  e15_features: runs/e15-feature-regime-analysis/features_e14.parquet
+  e11_validation_root: runs/e11-dataset-construction/validation-seed42-v1
+  e13_e11_labels_dir: runs/e13-qwen4-oracle/stage1_e11/dataset
+  e13_semceb_labels_dir: runs/e13-qwen4-oracle/stage2_semceb/dataset
+  e12_scaled_tdecision_dir: runs/e12-cost-v3-closure/scaled_tdecision
+  e02_dir: experiments/e02-semceb-oracle
+  feature_code: experiments/e15-feature-regime-analysis/src/features.py
+  forbidden:
+    - runs/e10-prototype-v2/sealed_fresh_holdout_manifest.json
+  excluded_partitions: [sealed_fresh_holdout, old_V]
+
+sampling:
+  replacement: false
+  preserve_existing_e14_group_split: true
+  shared_group_assignment_across_predicates: true
+  new_group_order: sha256_of_seed_family_and_canonical_source_group
+  shortage: use_all_eligible_in_same_split_and_report_shortfall
+  unknown_labels: retain_in_ledger_exclude_from_labeled_utility
+  prediction_key: [query_id, source_candidate_key, rendered_input_hash, model_revision, protocol_hash, engine_hash]
+  manifest_record: [source_revision, predicate_hash, source_candidate_key, group_id, split, label_source, label_status, target_count, actual_count, group_count, input_hash]
+
+sources:
+  e14:
+    selection_split: cal
+    evaluation_split: test
+    group_key: group_id
+    tasks:
+      movie_positive: {selection: 5000, evaluation: 5000, unit: review, policy: existing_full_source}
+      fever_supports: {selection: 6666, evaluation: 6666, unit: claim, policy: existing_paper_dev_test}
+      enron_entity: {selection: 500, evaluation: 500, unit: email, policy: existing_slice}
+      enron_pipeline: {selection: 500, evaluation: 500, unit: email, policy: existing_slice}
+      rotowire_points20: {selection_games: 364, evaluation_games: 364, unit: game, pairs: all_linked_players}
+      esci_exact: {selection_target_pairs: 25000, evaluation_target_pairs: 25000, unit: query_id, locale: us, small_version: 1, selection_source: train, evaluation_source: test, keep_last_group_whole: true}
+  biodex:
+    parent_query: biodex_reaction_sf100
+    unit: article_pmid
+    article_source: official_test
+    vocabulary: existing_e11_train_top100
+    reactions_per_article: 100
+    selection_target_articles: 500
+    evaluation_target_articles: 500
+    nested_total_article_targets: [100, 250, 1000]
+    reference_label: source_annotation_membership
+  e11_complement:
+    movie_negative: {parent: movie_negative_sf1000, source_groups: movie_positive, selection_target: 5000, evaluation_target: 5000, label: is_negative}
+    fever_refutes: {parent: fever_refutes_sf1000, source_groups: fever_supports, selection_target: 6666, evaluation_target: 6666, label: REFUTES}
+    enron_nonnews: {parent: enron_nonnews_sf1000, source_groups: enron_entity, selection: 500, evaluation: 500, label_valid_when: mentions_entity_equals_1}
+  semceb:
+    selection_queries: e10.phase2_scaled_queries.d_explore_queries
+    evaluation_queries: e10.phase2_scaled_queries.d_confirm_queries
+    reference_label: e13_qwen4
+    scope: labeled_candidates_in_allowed_query_manifests_only
+    role: development_regression_separate_from_primary_selection
+
+models:
+  tdec_0p8b: {model_id: T-Decision-1-0.8B, model_dir: null, protocol: null}
+  tdec_2b: {model_id: T-Decision-1-2B, model_dir: /srv/models/t-tech/T-Decision-1-2B, protocol: D2_famB_g5}
+  tdec_4b: {model_id: T-Decision-1-4B, model_dir: /srv/models/t-tech/T-Decision-1-4B, protocol: D4_spec_9seg_qpred}
+  tdec_9b: {model_id: T-Decision-1-9B, model_dir: /srv/models/t-tech/T-Decision-1-9B, protocol: D1_famA_9seg}
+  tdec_27b: {model_id: T-Decision-1-27B, model_dir: null, protocol: null}
+
+backfill:
+  primitive: noul_pointwise
+  reference_engine: sglang-0.5.22-triton
+  missing_cells_only: true
+  run_budget_gpu_card_sec: null
+  freeze_before_formal_calls: [sampling_manifest, per_tier_protocol, model_revision, serving_profile, raw_probability_readout, run_budget_gpu_card_sec]
+  record: [calls, input_tokens, gpu_count, gpu_card_sec, wall_sec, failures]
+
+calibration:
+  method: platt
+  selection: grouped_out_of_fold
+  folds: 5
+  semceb_validation_unit: query
+  single_class_fallback: pooled_same_tier_training_groups_then_raw
+  evaluation: fit_on_selection_only
+  unseen_query: frozen_pooled_selection_calibrator_by_tier
+  prohibited_input: e15_oof_platt_columns
+
+criteria:
+  features:
+    length: [total_char_len]
+    lexical: [bm25, tfidf_cos, keyword_overlap, entity_name_overlap]
+    complexity: [negation_cnt, contrast_cnt, constraint_cnt]
+    embedding: [bge_m3_cos]
+    join_structure: [left_candidate_degree, right_candidate_degree]
+  lexical_variants: [quantile, zero_bucket_then_quantile]
+  two_dim: [[total_char_len, bm25]]
+  n_buckets: [2, 3, 4]
+  ties: keep_together
+  missing: own_bucket
+  min_items_per_bucket: 100
+  min_groups_per_bucket: 20
+
+controls:
+  single_bucket: true
+  random_matched: {repetitions: 200}
+  item_level_sort_by_feature: true
+  paid_probability_bucket_tiers: [tdec_0p8b, tdec_2b]
+
+pool_selection:
+  candidate_subsets: {sizes: [2, 3], enumeration: exhaustive}
+  controls: [all_five_available, each_single_tier]
+  actions: [direct_per_bucket, paid_score_then_optional_upgrade]
+  cost_reference: tdec_9b
+  budget_fractions_of_full_reference: [0.25, 0.5, 1.0, 2.0]
+  primary_objective: U_bal
+  aggregation: mean_per_labeled_candidate_then_equal_task_within_family_then_equal_family_and_budget
+  unavailable_budget: frozen_order_prefix_stop_with_empty_return_for_unscored
+  third_tier_min_primary_gain: 0.005
+  tie_break: [lower_mean_card_sec, lexicographic_tier_ids]
+  validation: freeze_pool_and_policy_before_evaluation
+  invalid_output: empty_return_and_charge
+  family_weights: equal
+  primary_families: [movie, fever, enron, rotowire, esci, biodex]
+  fit_bucket_order_on: selection_only
+metrics:
+  clustering:
+    diagnostic_model: tdec_9b
+    score: calibrated_positive_probability
+    between_bucket_variance_share: true
+    descriptive_quantile: 0.99
+    quota_scan: {k_fraction_of_positives: [0.05, 0.20, 0.50], pilot_per_bucket: 32}
+  operator_choice: {idealized_group_sizes: [4, 8], verdict: descriptive_only}
+  upgrade_routing:
+    paired_contrasts: all_ten_unordered_tier_pairs
+    historical_pair: [tdec_2b, tdec_9b]
+    coverage_fraction: 0.25
+    report: [corrected_loss, introduced_loss, absolute_net_gain, incremental_card_sec, selection_ranked_gain_share]
+  paired_policy_contrasts: [bucket_vs_single_bucket_same_pool, best_three_vs_best_two_same_budget]
+
+objectives:
+  U_bal: {R_TP: 1.0, L_FP: 1.0, L_FN: 1.0}
+  U_hp: {R_TP: 1.0, L_FP: 5.0, L_FN: 1.0}
+  U_hr: {R_TP: 1.0, L_FP: 1.0, L_FN: 5.0}
+  U_htp: {R_TP: 3.0, L_FP: 1.0, L_FN: 1.0}
+decision_rule:
+  beat_random_quantile: 0.975
+  min_between_bucket_variance_share: 0.10
+  min_upgrade_gain_at_coverage: 0.40
+  min_sources: 2
+statistics:
+  n_boot: 1000
+  alpha: 0.05
+  bootstrap: paired_cluster_by_shared_source_group
+  multiple_testing: bh_within_criterion_by_dataset_family
