@@ -16,6 +16,7 @@ REPO_ROOT = EXP_DIR.parents[1]
 if str(EXP_DIR) not in sys.path:
     sys.path.insert(0, str(EXP_DIR))
 
+from src.inventory_and_manifest import build_inventory_and_manifest  # noqa: E402
 from src.prompts import (  # noqa: E402
     DM_PROTOCOL_VARIANTS,
     build_sglang_generate_payload,
@@ -253,6 +254,11 @@ def main() -> None:
         choices=["tdec_0p8b", "tdec_2b", "tdec_4b", "tdec_9b", "tdec_27b"],
     )
 
+    p_inv = sub.add_parser("build-inventory", help="Step 1: Build sample_manifest and inventory.json (zero model calls).")
+    p_inv.add_argument("--force", action="store_true")
+
+    sub.add_parser("freeze-protocol", help="Write frozen protocol.json from inventory and locked 5-tier protocols.")
+
     args = ap.parse_args()
     cfg = load_effective_config(args.config)
 
@@ -265,6 +271,68 @@ def main() -> None:
         cmd_show_prompts(args.variant)
     elif args.cmd == "print-serve-cmd":
         cmd_print_serve(cfg, args.tier)
+    elif args.cmd == "build-inventory":
+        rep = run_preflight(cfg, write_report=True)
+        if not rep["ready"]:
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+            raise SystemExit(1)
+        inv = build_inventory_and_manifest(cfg, force=args.force)
+        summary = {
+            "profile": inv["profile"],
+            "semceb_reference_label": inv["semceb_reference_label"],
+            "pending_protocol_freeze_tiers": inv["pending_protocol_freeze_tiers"],
+            "throughput_model_card_sec_per_1m_tokens": inv["throughput_model_card_sec_per_1m_tokens"],
+            "primary_external_summary": inv["primary_external_summary"],
+            "semceb_regression_summary": inv["semceb_regression_summary"],
+            "grand_totals": inv["grand_totals"],
+        }
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    elif args.cmd == "freeze-protocol":
+        from datetime import datetime, timezone
+        from src.inventory_and_manifest import sha256_file
+
+        run_dir = REPO_ROOT / cfg["paths"]["run_dir"]
+        inv_path = run_dir / "inventory.json"
+        man_path = run_dir / "sample_manifest/manifest.json"
+        if not inv_path.exists() or not man_path.exists():
+            raise SystemExit("Run build-inventory before freeze-protocol.")
+        pending = [t for t, m in cfg["models"].items() if not m.get("protocol")]
+        if pending:
+            raise SystemExit(f"Cannot freeze protocol.json while tiers lack frozen protocol: {pending}")
+        inv = json.loads(inv_path.read_text(encoding="utf-8"))
+        proto_payload = {
+            "frozen_at_utc": datetime.now(timezone.utc).isoformat(),
+            "profile": cfg.get("profile"),
+            "config_path": cfg["_resolved_config_path"],
+            "seed": int(cfg["seed"]),
+            "semceb_reference_label": cfg["sources"]["semceb"]["reference_label"],
+            "serving": cfg["serving"],
+            "models": {
+                t: {
+                    "model_id": m["model_id"],
+                    "model_dir": m["model_dir"],
+                    "protocol": m["protocol"],
+                    "protocol_hash": protocol_hash(m["protocol"]),
+                    "tp": m["tp"],
+                    "concurrency": m["concurrency"],
+                }
+                for t, m in cfg["models"].items()
+            },
+            "sample_manifest_sha256": sha256_file(man_path),
+            "inventory_sha256": sha256_file(inv_path),
+            "throughput_model_card_sec_per_1m_tokens": inv["throughput_model_card_sec_per_1m_tokens"],
+            "grand_totals": inv["grand_totals"],
+            "calibration": cfg["calibration"],
+            "criteria": cfg["criteria"],
+            "pool_selection": cfg["pool_selection"],
+            "objectives": cfg["objectives"],
+            "decision_rule": cfg["decision_rule"],
+            "statistics": cfg["statistics"],
+        }
+        out_path = run_dir / "protocol.json"
+        out_path.write_text(json.dumps(proto_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"[FROZEN] {out_path}")
+        print(json.dumps({"models": {t: m["protocol"] for t, m in proto_payload["models"].items()}, "grand_totals": proto_payload["grand_totals"]}, indent=2))
 
 
 if __name__ == "__main__":

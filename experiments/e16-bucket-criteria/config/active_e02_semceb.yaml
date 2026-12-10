@@ -3,7 +3,7 @@
 # 继承 config/default.yaml 的采样、分桶、模型池选型与统计口径，仅覆写运行目录、SemCEB 参考标签及模型服务参数。
 base_config: default.yaml
 profile: active_e02_semceb
-status: active_preflight_ready_e02_semceb
+status: frozen_protocol_planA_d2_active_e02_semceb
 
 paths:
   run_dir: runs/e16-bucket-criteria/active_e02_semceb
@@ -47,10 +47,9 @@ models:
   tdec_0p8b:
     model_id: T-Decision-1-0.8B
     model_dir: /srv/models/t-tech/T-Decision-1-0.8B
-    protocol: null  # 正式采集前仅在挑选侧从 protocol_candidates 中择优冻结
-    protocol_candidates: [D1_famA_9seg, D2_famB_g5, D3_spec_9seg_clean, D4_spec_9seg_qpred]
+    protocol: D2_famB_g5
     tp: 1
-    gpu_ids: [1]
+    gpu_ids: [0]
     port: 30010
     concurrency: 32
   tdec_2b:
@@ -58,21 +57,21 @@ models:
     model_dir: /srv/models/t-tech/T-Decision-1-2B
     protocol: D2_famB_g5
     tp: 1
-    gpu_ids: [1]
+    gpu_ids: [0]
     port: 30011
     concurrency: 32
   tdec_4b:
     model_id: T-Decision-1-4B
     model_dir: /srv/models/t-tech/T-Decision-1-4B
-    protocol: D4_spec_9seg_qpred
+    protocol: D2_famB_g5
     tp: 1
-    gpu_ids: [1]
+    gpu_ids: [0]
     port: 30012
     concurrency: 32
   tdec_9b:
     model_id: T-Decision-1-9B
     model_dir: /srv/models/t-tech/T-Decision-1-9B
-    protocol: D1_famA_9seg
+    protocol: D2_famB_g5
     tp: 1
     gpu_ids: [1]
     port: 30013
@@ -80,8 +79,7 @@ models:
   tdec_27b:
     model_id: T-Decision-1-27B
     model_dir: /srv/models/t-tech/T-Decision-1-27B
-    protocol: null  # 正式采集前仅在挑选侧从 protocol_candidates 中择优冻结
-    protocol_candidates: [D1_famA_9seg, D2_famB_g5, D3_spec_9seg_clean, D4_spec_9seg_qpred]
+    protocol: D2_famB_g5
     tp: 1
     gpu_ids: [1]
     port: 30014
