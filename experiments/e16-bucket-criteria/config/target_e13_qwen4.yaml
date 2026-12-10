@@ -1,0 +1,89 @@
+# E16 目标配置：SemCEB 开发回归使用 E13 Qwen4-35B-A3B 标签。
+# 待补跑完成 12 条 SemCEB D 查询（32,100 项子集或完整 Stage 2）并落盘后启用本配置，
+# 输出目录与 active_e02_semceb 严格隔离。
+base_config: default.yaml
+profile: target_e13_qwen4
+status: blocked_pending_e13_stage2_semceb_labels
+
+paths:
+  run_dir: runs/e16-bucket-criteria/target_e13_qwen4
+  bge_m3_dir: /srv/models/BAAI/bge-m3
+  semceb_labels_dir: runs/e13-qwen4-oracle/stage2_semceb/dataset
+  semceb_labels_filter_parquet: runs/e13-qwen4-oracle/stage2_semceb/dataset/filter_labels.parquet
+  semceb_labels_join_parquet: runs/e13-qwen4-oracle/stage2_semceb/dataset/join_labels.parquet
+
+sources:
+  semceb:
+    reference_label: e13_qwen4
+    e13_backfill_scope: scaled12_subset_32100
+    label_source_note: "Requires E13 Stage 2 Qwen4-35B-A3B labels for the 12 SemCEB D queries (32,100 items)."
+    role: development_regression_separate_from_primary_selection
+
+serving:
+  image: lmsysorg/sglang:v0.5.22
+  image_digest: lmsysorg/sglang@sha256:e3a4f06001a29542fc4a8638536d9ffc5eb9c9942b08603c09b19a56eae4a1ae
+  reference_engine: sglang-0.5.22-triton
+  common_args:
+    - "--dtype"
+    - "bfloat16"
+    - "--context-length"
+    - "32768"
+    - "--max-prefill-tokens"
+    - "49152"
+    - "--mem-fraction-static"
+    - "0.85"
+    - "--attention-backend"
+    - "triton"
+    - "--disable-radix-cache"
+    - "--chunked-prefill-size"
+    - "-1"
+    - "--cuda-graph-backend-prefill"
+    - "disabled"
+    - "--cuda-graph-backend-decode"
+    - "disabled"
+    - "--enable-metrics"
+  new256_contract_id: oss-new256-ascii-v1
+
+models:
+  tdec_0p8b:
+    model_id: T-Decision-1-0.8B
+    model_dir: /srv/models/t-tech/T-Decision-1-0.8B
+    protocol: null
+    protocol_candidates: [D1_famA_9seg, D2_famB_g5, D3_spec_9seg_clean, D4_spec_9seg_qpred]
+    tp: 1
+    gpu_ids: [1]
+    port: 30010
+    concurrency: 32
+  tdec_2b:
+    model_id: T-Decision-1-2B
+    model_dir: /srv/models/t-tech/T-Decision-1-2B
+    protocol: D2_famB_g5
+    tp: 1
+    gpu_ids: [1]
+    port: 30011
+    concurrency: 32
+  tdec_4b:
+    model_id: T-Decision-1-4B
+    model_dir: /srv/models/t-tech/T-Decision-1-4B
+    protocol: D4_spec_9seg_qpred
+    tp: 1
+    gpu_ids: [1]
+    port: 30012
+    concurrency: 32
+  tdec_9b:
+    model_id: T-Decision-1-9B
+    model_dir: /srv/models/t-tech/T-Decision-1-9B
+    protocol: D1_famA_9seg
+    tp: 1
+    gpu_ids: [1]
+    port: 30013
+    concurrency: 32
+  tdec_27b:
+    model_id: T-Decision-1-27B
+    model_dir: /srv/models/t-tech/T-Decision-1-27B
+    protocol: null
+    protocol_candidates: [D1_famA_9seg, D2_famB_g5, D3_spec_9seg_clean, D4_spec_9seg_qpred]
+    tp: 1
+    gpu_ids: [1]
+    port: 30014
+    concurrency: 16
