@@ -51,5 +51,3 @@ services:
       options:
         max-size: "100m"
         max-file: "3"
-
-    restart: unless-stopped

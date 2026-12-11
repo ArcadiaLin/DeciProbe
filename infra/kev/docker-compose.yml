@@ -8,7 +8,6 @@ services:
   kev:
     image: mineru-lmt:v4
     pull_policy: never
-    restart: unless-stopped
     shm_size: "8gb"
     deploy:
       resources:
