@@ -1,0 +1,245 @@
+# E17 冻结协议（v1，2026-12-11）。已完成 P0 清点并冻结，运行后不得修改 decision_rule 与 structures。
+# 与 README.md 的 §2-§7 一一对应。
+experiment: e17-operator-structure
+version: v1
+status: frozen
+seed: 20261211
+
+paths:
+  run_dir: runs/e17-operator-structure
+  # E16 产物（只读）。E17 不重新拟合分桶边界，不重跑逐项判断。
+  e16_run_dir: runs/e16-bucket-criteria/active_e02_semceb
+  e16_manifest_dir: runs/e16-bucket-criteria/active_e02_semceb/sample_manifest
+  e16_predictions_dir: runs/e16-bucket-criteria/active_e02_semceb/predictions
+  e16_features_dir: runs/e16-bucket-criteria/active_e02_semceb/features
+  e16_bucket_definitions: runs/e16-bucket-criteria/active_e02_semceb/bucket_definitions.json
+  e16_cost_ledger: runs/e16-bucket-criteria/active_e02_semceb/cost_ledger.jsonl
+  e16_config: experiments/e16-bucket-criteria/config/active_e02_semceb.yaml
+  forbidden:
+    - runs/e10-prototype-v2/sealed_fresh_holdout_manifest.json
+  excluded_partitions: [sealed_fresh_holdout, old_V]
+
+# §2 档位。27B 不纳入（E16 实测单位卡秒净收益 0.025）；4B 条件纳入，触发条件见 decision_rule.tier_threshold。
+models:
+  tdec_0p8b:
+    model_id: T-Decision-1-0.8B
+    model_dir: /srv/models/t-tech/T-Decision-1-0.8B
+    protocol: D2_famB_g5
+    tp: 1
+    gpu_ids: [0]
+    port: 30010
+    concurrency: 32
+  tdec_2b:
+    model_id: T-Decision-1-2B
+    model_dir: /srv/models/t-tech/T-Decision-1-2B
+    protocol: D2_famB_g5
+    tp: 1
+    gpu_ids: [0]
+    port: 30011
+    concurrency: 32
+  tdec_9b:
+    model_id: T-Decision-1-9B
+    model_dir: /srv/models/t-tech/T-Decision-1-9B
+    protocol: D2_famB_g5
+    tp: 1
+    gpu_ids: [1]
+    port: 30013
+    concurrency: 32
+  tdec_4b:
+    model_id: T-Decision-1-4B
+    model_dir: /srv/models/t-tech/T-Decision-1-4B
+    protocol: D2_famB_g5
+    tp: 1
+    gpu_ids: [0]
+    port: 30012
+    concurrency: 32
+    conditional: true
+    conditional_reason: "仅当某结构上 2B 净效用显著为负而 9B 显著为正时补跑（README §6.3）"
+
+active_tiers: [tdec_0p8b, tdec_2b, tdec_9b]
+excluded_tiers:
+  tdec_27b: "E16 实测 9B→27B 单位卡秒净收益 0.025；逐项结果已落盘，保留作实验三审计参考方案"
+
+serving:
+  image: lmsysorg/sglang:v0.5.22
+  image_digest: lmsysorg/sglang@sha256:e3a4f06001a29542fc4a8638536d9ffc5eb9c9942b08603c09b19a56eae4a1ae
+  reference_engine: sglang-0.5.22-triton
+  new256_contract_id: oss-new256-ascii-v1
+  max_prefill_tokens: 49152
+  common_args:
+    - "--dtype"
+    - "bfloat16"
+    - "--context-length"
+    - "32768"
+    - "--max-prefill-tokens"
+    - "49152"
+    - "--mem-fraction-static"
+    - "0.85"
+    - "--attention-backend"
+    - "triton"
+    - "--disable-radix-cache"
+    - "--chunked-prefill-size"
+    - "-1"
+    - "--cuda-graph-backend-prefill"
+    - "disabled"
+    - "--cuda-graph-backend-decode"
+    - "disabled"
+    - "--enable-metrics"
+  require_zero_cached_tokens: true
+
+# §3 结构定义。S0 不跑（直接复用 E16 逐项表）。
+structures:
+  S0_pointwise:
+    primitive: noul
+    run: false
+    source: e16_predictions
+    note: "逐项基线，复用 E16 已落盘结果，不重跑"
+  S1_group_existence:
+    primitive: noul
+    run: true
+    group_sizes: [4, 8]
+    options: {false: "No item in the group satisfies the condition.", true: "At least one item in the group satisfies the condition."}
+  S2_count_witness:
+    primitive: choice
+    run: true
+    group_sizes: [4, 8]
+    option_schema: [none, only_i, multi]
+    requires_primitive_probe: true
+  S3_field_truncation:
+    primitive: noul
+    run: true
+    applies_to_op: [join]
+    negative_control_op: [filter]
+  S4_score_1d:
+    primitive: score
+    run: true
+    levels: 5
+    requires_primitive_probe: true
+    routing_layer: query_predicate_compilation_then_execution
+    note: "两阶段决策：先由查询级谓词结构判定是否可一维单调分解并生成 rubric，再由执行层路由档位与平局回退；E17 评测给定谓词编译产物后的执行边界与误用代价"
+
+# §4.3 分组规则
+grouping:
+  member_side_rule: shorter_rendered_side
+  require_short_member_side: true          # 沿长侧分组视为实现错误，断言拒绝
+  share_side_entity_must_match: true       # 组内成员必须来自同一共享侧实体
+  member_order: sha256_of_seed_and_candidate_id   # 不按分数排序，避免分桶信息二次泄漏
+  last_group_partial: keep_and_record_actual_size
+  on_prefill_overflow: degrade_k_and_record  # 记录 degraded_from_k，统计时单列
+  min_groups_per_slice: 40
+  min_source_groups_per_slice: 3
+  undersized_slice: report_low_support
+
+# §4.1 切片。bucket_ids 待 P0 从 E16 bucket_definitions.json 核对后回填。
+slices:
+  sparse_primary:
+    - {task_id: biodex_reaction, feature: keyword_overlap, variant: zero_bucket_then_quantile, n_buckets: 4, bucket_ids: [0], structures: [S1, S2]}
+    - {task_id: enron_entity, feature: bm25, variant: quantile, n_buckets: 4, bucket_ids: [0, 1, 2], merge_buckets: true, structures: [S1, S2]}
+    - {task_id: enron_pipeline, feature: bm25, variant: quantile, n_buckets: 4, bucket_ids: [0, 1, 2], merge_buckets: true, structures: [S1, S2]}
+    - {task_id: semceb_Q047, feature: bm25, variant: zero_bucket_then_quantile, n_buckets: 4, bucket_ids: all, structures: [S1, S2]}
+    - {task_id: semceb_Q068, feature: bm25, variant: zero_bucket_then_quantile, n_buckets: 4, bucket_ids: all, structures: [S1, S2], allow_long_member_side: true}
+    - {task_id: semceb_Q023, feature: bge_m3_cos, variant: quantile, n_buckets: 4, bucket_ids: all, structures: [S1, S2]}
+    - {task_id: semceb_Q083, feature: bge_m3_cos, variant: quantile, n_buckets: 4, bucket_ids: all, structures: [S1, S2], allow_long_member_side: true}
+  dense_negative_control:
+    - {task_id: movie_negative, feature: bge_m3_cos, variant: quantile, n_buckets: 4, bucket_ids: [2, 3], structures: [S1, S2]}
+    - {task_id: fever_supports, feature: bge_m3_cos, variant: quantile, n_buckets: 4, bucket_ids: [2, 3], structures: [S1, S2]}
+    # ESCI 的 group_id 是查询（短侧），成员是商品（长侧），沿长侧分组没有节省。
+    # 作为负对照刻意纳入，必须显式开闸，否则 resolve_group_sides 会断言拒绝。
+    - {task_id: esci_exact, feature: bge_m3_cos, variant: quantile, n_buckets: 4, bucket_ids: [3], structures: [S1, S2], allow_long_member_side: true}
+  truncation_primary:
+    - {task_id: esci_exact, structures: [S3]}
+    - {task_id: rotowire_points20, structures: [S3]}
+    - {task_id: semceb_Q070, structures: [S3]}
+    - {task_id: semceb_Q071, structures: [S3]}
+    - {task_id: semceb_Q072, structures: [S3]}
+  truncation_negative_control:
+    - {task_id: semceb_Q044, structures: [S3]}
+  score_primary:
+    - {task_id: rotowire_points20, structures: [S4], score_regime: single_entity_ordinal}
+    - {task_id: semceb_Q064, structures: [S4], score_regime: entity_reuse_pairwise, internal_entity_split: true}
+  score_negative_control:
+    # Q063 仅有 59 个去重实体，按实体对半切分后不额外按 0.25 抽样，以免正例过稀且不省实体前向
+    - {task_id: semceb_Q063, structures: [S4], score_regime: non_1d_role_complement, internal_entity_split: true, sample_negative: false}
+  negative_control_fraction: 0.25   # §4.2，待确认项 1
+  sampling: deterministic_hash_of_candidate_id   # 与标签无关
+
+# §3 S3 的字段视图。已按各任务实测字符长度分布校准，保证有效截断（长度比 ~0.15–0.62）。
+truncation_views:
+  esci_exact:
+    side: member
+    keep_fields: [product_title, product_brand]
+    drop_fields: [product_bullet_point, product_description, product_color]
+    char_cap: null
+  rotowire_points20:
+    side: shared
+    keep_fields: [report]
+    char_cap: 900
+  semceb_Q070: {side: shared, keep_fields: null, char_cap: 400}
+  semceb_Q071: {side: shared, keep_fields: null, char_cap: 250}
+  semceb_Q072: {side: shared, keep_fields: null, char_cap: 400}
+  # 单表负对照（标题与详情数量不一致）：丢弃 details_json 仅留 product_title，验证缺证据必失效
+  semceb_Q044:
+    side: shared
+    keep_fields: [product_title]
+    drop_fields: [details_json]
+    char_cap: null
+
+# §6 判定门槛。运行前冻结。
+decision_rule:
+  structure_usable:
+    metric: net_utility_vs_S0_same_tier
+    require_bootstrap_ci_lower_above: 0.0
+  tier_reordering:
+    min_sources: 2
+    require_bootstrap_ci_excludes_zero: true
+    on_fail_conclusion: "在已评测切片上未证实跨来源换位"
+  tier_threshold:
+    trigger: "2B 净效用 CI 上界 < 0 且 9B 净效用 CI 下界 > 0"
+    action: backfill_tdec_4b_on_that_structure_only
+    note: "本协议唯一允许的事后扩跑"
+  negative_control:
+    expect: structure_fails_on_dense_buckets
+    on_unexpected_pass: check_group_leakage_then_report_as_finding
+
+# S1/S2/S3 的回退策略扫描。待确认项 2：only_i 是否无条件免回退。
+fallback_policy:
+  s1_group_positive_threshold: [0.3, 0.5, 0.7]
+  s2_only_i_trust_threshold: [0.0, 0.5, 0.7]     # 0.0 表示无条件信任 only_i
+  s2_none_fallback_threshold: [1.0, 0.5, 0.3]    # 1.0 表示不保护 none；<1.0 时若 1-p_none >= 阈值则回退
+  s3_uncertainty_band: [0.0, 0.05, 0.15]
+  s2_multi_always_fallback: true
+  fallback_cost_source: e16_pointwise_measured   # 不重跑，照价计费
+
+objectives:
+  U_bal: {R_TP: 1.0, L_FP: 1.0, L_FN: 1.0}
+  U_hp: {R_TP: 1.0, L_FP: 5.0, L_FN: 1.0}
+  U_hr: {R_TP: 1.0, L_FP: 1.0, L_FN: 5.0}
+  U_htp: {R_TP: 3.0, L_FP: 1.0, L_FN: 1.0}
+
+statistics:
+  n_boot: 1000
+  alpha: 0.05
+  bootstrap: paired_cluster_by_shared_source_group
+  multiple_testing: bh_within_structure_by_dataset_family
+
+# §7 成本记账
+cost:
+  card_sec_rule: measured_segment_rate_times_tokens
+  include_fallback_cost: true
+  prefill_curve: {record_per_call: [input_tokens, card_ms], fit: per_tier}
+  e16_recheck_required: true
+  e16_recheck_note: "E16 的 2B 有 72,159 项缓存复用；引用其逐项成本前须按统一速率重算并记录差异"
+
+# §8 执行阶段
+phases:
+  P0: {name: inventory_and_cost_recheck, gpu: false, blocks_freeze: true}
+  P1: {name: primitive_probe, gpu: true, items_per_slice: 200}
+  P2: {name: main_collection, gpu: true}
+  P3: {name: conditional_4b_backfill, gpu: true, conditional: true}
+
+# §9 评价集隔离
+splits:
+  development: cal
+  development_validation: test
+  confirmation_reserved: [biodex_remaining_750_articles, semceb_e13_qwen4_labels, sealed_fresh_holdout]
+  confirmation_locked_until: experiment_4
