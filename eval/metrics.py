@@ -64,6 +64,21 @@ class Metrics:
     unjudged: int
 
 
+def _tier_matches(expected: str, outcome: RunOutcome) -> bool:
+    dispatched = [a for w in outcome.traces for a in w.dispatched]
+    if not dispatched:
+        return True
+    if any(a.kind != "S0" for a in dispatched):
+        return False
+    tiers = {a.tier for a in dispatched}
+    if len(tiers) != 1:
+        return False
+    tier = next(iter(tiers))
+    exp = expected.lower()
+    low = tier.lower()
+    return tier == expected or low == exp or low.endswith(f"_{exp}")
+
+
 def evaluate(
     outcome: RunOutcome,
     truth: EvalTruth,
@@ -83,6 +98,12 @@ def evaluate(
             or ids != {d.candidate_id for d in ref.decisions}
         ):
             raise ValueError("incompatible reference contract")
+    if (
+        q.epsilon is not None
+        and reference is not None
+        and not _tier_matches(q.reference, reference)
+    ):
+        raise ValueError(f"reference run does not match contract.reference={q.reference!r}")
     known = {k: y for k, y in truth.labels.items() if y is not None}
     unknown = len(ids) - len(known)
     positives = sum(known.values())

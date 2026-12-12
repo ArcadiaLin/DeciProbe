@@ -12,6 +12,9 @@ class ControllerState:
     available: float = inf
     assembler: object = None
     score_view: object = None
+    estimator: object = None
+    s1_gate: object = None
+    s2_gate: object = None
     decisions: dict[str, Decision] = field(default_factory=dict)
     pending: dict[str, ActionSpec] = field(default_factory=dict)
     parents: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
@@ -34,6 +37,8 @@ class ControllerState:
 
     def update(self, d):
         cid = d.candidate_id
+        for old_key in self.parents.pop(cid, ()):
+            self.dependents[old_key].discard(cid)
         self.decisions[cid] = d
         self.updates[cid] = d
         for key in d.dependencies:
@@ -44,6 +49,13 @@ class ControllerState:
         self.pending[action.key] = action
         self.parents[action.key].add(parent)
         self.dependents[parent].add(action.key)
+
+    def pop_pending(self, action_key):
+        self.pending.pop(action_key, None)
+        parents = self.parents.pop(action_key, ())
+        for parent in parents:
+            self.dependents[parent].discard(action_key)
+        return tuple(sorted(parents))
 
     def affected(self, key):
         seen = set()

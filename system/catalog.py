@@ -31,16 +31,38 @@ class BudgetLedger:
         return self.budget - self._spent - self._reserved
 
     def reserve(self, key, cost, followup=0.0):
-        if key in self.charges or key in self.new or key in self.inflight or key in self.committed:
+        if key in self.charges or key in self.new or key in self.inflight:
             raise ValueError(f"duplicate reservation {key}")
         if min(cost, followup) < 0 or not isfinite(cost + followup):
             raise ValueError("invalid reservation")
+        if key in self.committed:
+            if followup:
+                raise ValueError("committed action cannot add followup")
+            prior = self.committed[key]
+            if self.available + prior + 1e-12 < cost:
+                self.release(key)
+                return False
+            self.committed.pop(key)
+            self.new[key] = cost
+            self._reserved += cost - prior
+            return True
         if self.available + 1e-12 < cost + followup:
             return False
         self.new[key] = cost
         self._reserved += cost + followup
         if followup:
             self.committed[key] = followup
+        return True
+
+    def commit(self, key, cost):
+        if key in self.charges or key in self.new or key in self.inflight or key in self.committed:
+            return False
+        if not isfinite(cost) or cost < 0:
+            raise ValueError("invalid commitment")
+        if self.available + 1e-12 < cost:
+            return False
+        self.committed[key] = cost
+        self._reserved += cost
         return True
 
     def dispatch(self):
@@ -61,11 +83,23 @@ class BudgetLedger:
 
 
 class Catalog:
-    def __init__(self, actions, *, rates=(), calibration=(), admissions=None, curves=None):
+    def __init__(
+        self,
+        actions,
+        *,
+        rates=(),
+        calibration=(),
+        admissions=None,
+        curves=None,
+        bucket_specs=(),
+    ):
         self.rates = dict(rates)
         self.calibration = {(k, t, b): (a, d) for k, t, b, a, d in calibration}
         self.admissions = dict(admissions or {})
         self.curves = dict(curves or {})
+        self.bucket_specs = {
+            (f, bool(z), int(k)): (bool(hz), tuple(e)) for f, z, k, hz, e in bucket_specs
+        }
         self.paid: dict[str, Observation] = {}
         self.actions: dict[str, ActionSpec] = {}
         self.point = {}

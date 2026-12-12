@@ -7,7 +7,17 @@ from math import isclose, isfinite
 from ....contracts import ActionSpec, Candidate, Observation, ReplayBundle
 
 
-def build_bundle(candidates, s0, groups=(), entities=(), *, rates, calibration=(), provenance=()):
+def build_bundle(
+    candidates,
+    s0,
+    groups=(),
+    entities=(),
+    *,
+    rates,
+    calibration=(),
+    provenance=(),
+    bucket_specs=(),
+):
     items = []
     for r in candidates:
         prior = r.get("prior")
@@ -119,4 +129,5 @@ def build_bundle(candidates, s0, groups=(), entities=(), *, rates, calibration=(
         tuple((k, v) for k, v in rates.items() if isinstance(k, str)),
         tuple(calibration),
         tuple(provenance),
+        tuple(bucket_specs),
     )

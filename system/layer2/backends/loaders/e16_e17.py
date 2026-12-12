@@ -28,7 +28,17 @@ def read_rates(ledger, event):
 
 
 def frozen_bundle(
-    items, s0, groups, entities, *, protocol, rates, segments, calibration, provenance
+    items,
+    s0,
+    groups,
+    entities,
+    *,
+    protocol,
+    rates,
+    segments,
+    calibration,
+    provenance,
+    bucket_specs=(),
 ):
     if (
         protocol["base_protocol"] != "D2_famB_g5"
@@ -63,5 +73,12 @@ def frozen_bundle(
         row["rate"] = segments[key] if key in segments else segments[row["tier"]]
         row["rate_source"] = "E17:segment" if key in segments else "E17:tier_fallback"
     return build_bundle(
-        items, s0, groups, entities, rates=rates, calibration=calibration, provenance=provenance
+        items,
+        s0,
+        groups,
+        entities,
+        rates=rates,
+        calibration=calibration,
+        provenance=provenance,
+        bucket_specs=bucket_specs,
     )

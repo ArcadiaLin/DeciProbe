@@ -354,3 +354,100 @@ def test_proxy_preserves_all_decisions_before_limit():
     overspent = replace(base, contract=replace(q, budget=6))
     stats = summarize([evaluate(base, y), evaluate(overspent, y)])
     assert stats["mean_overspend"] == 1 and stats["budget_violation_rate"] == 0.5
+
+
+def test_curves_reservation_and_committed_lifecycle():
+    b, y = load(tokens=(2, 2, 2, 2))
+    under = run(
+        QueryContract(budget=4),
+        StaticS0("t"),
+        b,
+        curves={("t", "S0"): lambda tok: 0.5 * tok},
+    )
+    m = evaluate(under, y)
+    assert under.cost == 8 and m.overspend == 4 and m.feasible is False
+    over = run(
+        QueryContract(budget=5),
+        StaticS0("t"),
+        b,
+        curves={("t", "S0"): lambda tok: 3.0 * tok},
+    )
+    assert over.cost == 0 and over.stop_reason == "budget exhausted"
+    staged = run(QueryContract(budget=10, wave_size=1), StaticGroups("t", "S2", 2), b)
+    assert staged.traces[0].settled.committed == 2
+    assert staged.traces[1].reserved.new == 2 and staged.traces[1].settled.committed == 0
+    assert staged.cost == 6
+
+
+def test_adaptive_partition_isolation_tight_budget_and_thresholds():
+    rows, pts, groups = data(choices=(0.80, 0.16, 0.02, 0.02))
+    both = pts + [dict(r, tier="u") for r in pts]
+    b, _ = load_custom_bundle(
+        rows,
+        both,
+        groups,
+        rates={"t": 1e6, "u": 1.1e6},
+        feature_columns=("feature",),
+    )
+    tight = run(
+        QueryContract(budget=3, wave_size=1),
+        AdaptiveWaveJoint((Option("t", utility=1.0), Option("u", utility=50.0))),
+        b,
+    )
+    assert [a.tier for a in actions(tight)] == ["u"]
+    part = SparseClusterPartition("feature", threshold=1.0)
+    multi = run(
+        QueryContract(wave_size=10),
+        AdaptiveWaveJoint((Option("t", "S2", 2, thresholds=(0.75, 0.90)), Option("u"))),
+        b,
+        partitioner=part,
+    )
+    assert multi.traces[0].dispatched[0].kind == "S2"
+    assert len(multi.traces[0].dispatched) == 1
+    assert multi.traces[0].estimate.cost < 4
+    s1_b, _ = load(kind="S1")
+    s1_open = run(
+        QueryContract(),
+        AdaptiveWaveJoint((Option("t", "S1", 2, thresholds=0.005),)),
+        s1_b,
+    )
+    assert sum(a.kind == "S0" for a in actions(s1_open)) == 4
+
+
+def test_dependency_cleanup_triggered_by_and_reference_check():
+    from system.catalog import Catalog
+    from system.layer1.partitions import SinglePartition
+    from system.layer3.state import ControllerState
+
+    b, _ = load()
+    out = run(QueryContract(), StaticGroups("t", "S2", 2), b)
+    s2_key = out.traces[0].dispatched[0].key
+    d0, d1 = out.decisions[0], out.decisions[1]
+    assert d0.source == "S0" and s2_key not in d0.dependencies and d0.triggered_by == (s2_key,)
+    assert d1.source == "S2:closed" and d1.dependencies == (s2_key,)
+    cat = Catalog(b.actions)
+    items = {c.candidate_id: c for c in b.candidates}
+    st = ControllerState(items, SinglePartition().partition(b.candidates, {}, cat))
+    st.update(d1)
+    assert st.affected(s2_key) == {"1"}
+    st.update(replace(d1, source="S0", dependencies=(cat.point["t", "1"].key,)))
+    assert st.affected(s2_key) == set()
+    both = [
+        {"candidate_id": str(i), "tier": t, "prob_true": 0.5, "prompt_tokens": 1}
+        for t in ("t", "u")
+        for i in range(4)
+    ]
+    b2, y2 = load_custom_bundle(data()[0], both, rates={"t": 1e6, "u": 1e6})
+    trial = run(
+        QueryContract(epsilon=1.0, reference="u"),
+        AdaptiveWaveJoint((Option("t", paired_delta=0.0),)),
+        b2,
+    )
+    wrong_ref = run(
+        QueryContract(epsilon=1.0, reference="u"),
+        StaticS0("t"),
+        b2,
+        forecast=Plan("t", 4, paired_delta=0.0),
+    )
+    with pytest.raises(ValueError, match="contract.reference"):
+        evaluate(trial, y2, reference=wrong_ref)

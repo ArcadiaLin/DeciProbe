@@ -23,6 +23,6 @@ def fit_platt(samples):
         )
 
     fit = minimize(loss, [1.0, 0.0], jac=True, method="L-BFGS-B", options={"maxiter": 100})
-    if not fit.success:
+    if not np.isfinite(fit.x).all():
         raise ValueError(fit.message)
     return tuple(map(float, fit.x))

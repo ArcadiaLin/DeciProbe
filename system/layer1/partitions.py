@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from math import isfinite
 from typing import Protocol
 
+import numpy as np
+
 
 class Partitioner(Protocol):
     def partition(self, candidates, features, catalog) -> dict[str, tuple[str, ...]]: ...
@@ -29,26 +31,64 @@ class SinglePartition:
         return {"all": tuple(c.candidate_id for c in candidates)}
 
 
+class ActionBucketPartition:
+    """Partition candidates by frozen group slice metadata in Catalog; residuals go to 'uncovered'."""
+
+    def partition(self, candidates, features, catalog):
+        by_cid = {}
+        if catalog is not None:
+            for gs in catalog.groups.values():
+                for g in gs:
+                    if g.bucket:
+                        for cid in g.members:
+                            by_cid.setdefault(cid, g.bucket)
+        groups = defaultdict(list)
+        for c in candidates:
+            groups[by_cid.get(c.candidate_id, "uncovered")].append(c.candidate_id)
+        return {b: tuple(ids) for b, ids in sorted(groups.items())}
+
+
 @dataclass(frozen=True)
 class QuantilePartition:
     feature: str = "bm25"
     bins: int = 4
     zero: bool = False
+    edges: tuple[float, ...] | None = None
+    merge: tuple[tuple[str, ...], ...] = ()
 
     def value(self, row):
         return row[self.feature]
+
+    def _spec(self, values, catalog):
+        if self.edges is not None:
+            has_zero = self.zero and any(x <= 0 for x in values.values())
+            return has_zero, tuple(self.edges)
+        specs = getattr(catalog, "bucket_specs", None)
+        if specs and (self.feature, self.zero, self.bins) in specs:
+            return specs[self.feature, self.zero, self.bins]
+        has_zero = self.zero and any(x <= 0 for x in values.values())
+        positive = [x for x in values.values() if x > 0] if has_zero else list(values.values())
+        n = self.bins - int(has_zero)
+        q = list(np.quantile(positive, np.arange(1, n) / n)) if positive and n > 1 else []
+        edges = tuple(sorted({*([0.0] if has_zero else ()), *map(float, q)}))
+        return has_zero, edges
 
     def partition(self, candidates, features, catalog):
         values = {c.candidate_id: self.value(features[c.candidate_id]) for c in candidates}
         if self.bins <= int(self.zero) or not all(map(isfinite, values.values())):
             raise ValueError("invalid bins or data")
-        nonzero = sorted(x for x in values.values() if not self.zero or x != 0)
-        n = self.bins - int(self.zero)
-        edges = [nonzero[len(nonzero) * i // n] for i in range(1, n)] if nonzero else []
+        has_zero, edges = self._spec(values, catalog)
+        merge_map = {}
+        for group in self.merge:
+            label = "+".join(group)
+            for b in group:
+                merge_map[b] = label
+                if b == "0" and has_zero:
+                    merge_map["zero"] = label
         groups = defaultdict(list)
         for key, x in values.items():
-            bucket = "zero" if self.zero and x == 0 else str(bisect_right(edges, x))
-            groups[bucket].append(key)
+            raw = "zero" if has_zero and x <= 0 else str(bisect_right(edges, x))
+            groups[merge_map.get(raw, raw)].append(key)
         return {b: tuple(ids) for b, ids in sorted(groups.items())}
 
 
@@ -58,6 +98,8 @@ class ZeroBucketPartition(QuantilePartition):
 
 
 class LengthComplexityPartition(QuantilePartition):
+    feature: str = "__length_complexity__"
+
     def value(self, row):
         return row["total_char_len"] * (1 + row["constraint_cnt"])
 

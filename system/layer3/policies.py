@@ -2,11 +2,12 @@
 
 import hashlib
 from dataclasses import dataclass, field
-from math import ceil, fsum
+from math import ceil, fsum, isfinite
 from typing import Protocol
 
 from ..contracts import Plan, Proposal
 from .admission import ConstraintChecker, QueryConstraints
+from .gates import ExistenceGate, SelectiveVerifyGate
 from .voi import ConditionalCost, CostPredictor, PlanForecaster
 
 
@@ -172,7 +173,7 @@ class Option:
     utility: float | None = None
     paired_delta: float | None = None
     fallback_probability: float = 0.25
-    thresholds: tuple[float, float] | None = None
+    thresholds: float | tuple[float, ...] | None = None
 
     def __post_init__(self):
         if (
@@ -180,6 +181,66 @@ class Option:
             or not 0 <= self.fallback_probability <= 1
         ):
             raise ValueError("invalid option")
+        thr = self.thresholds
+        if isinstance(thr, (int, float)):
+            thr = (float(thr),)
+            object.__setattr__(self, "thresholds", thr)
+        elif isinstance(thr, list):
+            thr = tuple(map(float, thr))
+            object.__setattr__(self, "thresholds", thr)
+        if thr is not None:
+            expected = 1 if self.structure == "S1" else (2 if self.structure == "S2" else -1)
+            if len(thr) != expected or any(not 0 <= v <= 1 for v in thr):
+                raise ValueError("invalid option thresholds")
+
+
+def _paid_group_fallback_cost(opt, action, state, catalog):
+    obs = catalog.paid[action.key]
+    if obs.invalid:
+        indices = range(len(action.members))
+    elif opt.structure == "S1":
+        gate = (
+            ExistenceGate(opt.thresholds[0])
+            if opt.thresholds is not None
+            else (state.s1_gate or ExistenceGate())
+        )
+        raw = obs.probabilities[1]
+        p = state.estimator.estimate(raw, action, catalog) if state.estimator else raw
+        indices = gate.decide(p, len(action.members))
+    else:
+        gate = (
+            SelectiveVerifyGate(*opt.thresholds)
+            if opt.thresholds is not None
+            else (state.s2_gate or SelectiveVerifyGate())
+        )
+        probs = obs.probabilities
+        indices = gate.decide(probs[0], probs[1:-1], probs[-1])
+    return fsum(
+        catalog.point[action.tier, action.members[j]].cost
+        for j in indices
+        if state.decisions[action.members[j]].source != "rule"
+    )
+
+
+def _min_step_cost(actions, state, catalog, contract):
+    for a in actions:
+        if a.key in state.requested:
+            continue
+        cost = catalog.estimate(a)
+        if a.kind in ("S1", "S2"):
+            fresh = [
+                catalog.point[a.tier, x]
+                for x in a.members
+                if catalog.point[a.tier, x].key not in catalog.paid
+                and catalog.point[a.tier, x].key not in state.pending
+                and state.decisions[x].source not in ("rule", "S0")
+            ]
+            if not fresh or len(a.members) == 1:
+                continue
+            if a.kind == "S2" and not contract.allow_prior:
+                cost += min(catalog.estimate(p) for p in fresh)
+        return cost
+    return 0.0
 
 
 @dataclass(frozen=True)
@@ -215,7 +276,7 @@ class AdaptiveWaveJoint:
         schedules = {}
         plans = []
         for j, opt in enumerate(options):
-            if any((opt.tier, x) not in catalog.point for x in remaining):
+            if any((opt.tier, x) not in catalog.point for x in current):
                 continue
             actions = []
             used = set()
@@ -247,9 +308,7 @@ class AdaptiveWaveJoint:
                     baseline = fsum(
                         catalog.point[opt.tier, c].cost for a in sample for c in a.members
                     )
-                    fb = fsum(
-                        catalog.actions[x].cost for a in sample for x in state.fallbacks[a.key]
-                    )
+                    fb = fsum(_paid_group_fallback_cost(opt, a, state, catalog) for a in sample)
                     if baseline > 0:
                         if (fb + fsum(a.cost for a in sample)) / baseline >= self.exit_ratio:
                             continue
@@ -261,9 +320,7 @@ class AdaptiveWaveJoint:
                 if not actions:
                     continue
             actions.extend(
-                catalog.point[opt.tier, x]
-                for x in ordered_ids(state)
-                if x in remaining and x not in used
+                catalog.point[opt.tier, x] for x in part if x in current and x not in used
             )
             predictor = self.predictor or ConditionalCost(fraction)
             cost = fsum(predictor.estimate_incremental(a, state, catalog) for a in actions)
@@ -288,7 +345,21 @@ class AdaptiveWaveJoint:
                 return Proposal(reason="unknown utility" if unknown else "infeasible")
             if not plans:
                 return Proposal(reason="no coverage")
-            selected = min(plans, key=lambda p: p.cost)
+            viable = [
+                p
+                for p in plans
+                if _min_step_cost(schedules[p.name][1], state, catalog, contract)
+                <= state.available + 1e-12
+            ] or plans
+            scored = [p for p in viable if p.utility is not None and isfinite(p.utility)]
+            if scored:
+                u0 = min(0.0, min(p.utility for p in scored))
+                selected = max(
+                    scored,
+                    key=lambda p: ((p.utility - u0) / max(p.cost, 1e-12), p.utility, -p.cost),
+                )
+            else:
+                selected = min(viable, key=lambda p: p.cost)
         opt, actions = schedules[selected.name]
         state.memory["thresholds"] = opt.thresholds
         return batch(state, contract, actions, selected.name, selected)

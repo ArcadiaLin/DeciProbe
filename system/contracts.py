@@ -93,6 +93,8 @@ class ReplayBundle:
     # Platt coefficients on logits, by (kind, tier, bucket).
     calibration: tuple[tuple[str, str, str, float, float], ...] = ()
     provenance: tuple[tuple[str, str], ...] = ()
+    # Frozen 1D partition specs: (feature, zero_variant, bins, has_zero_bucket, edges).
+    bucket_specs: tuple[tuple[str, bool, int, bool, tuple[float, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -119,6 +121,7 @@ class Decision:
     source: str
     dependencies: tuple[str, ...]
     eligible: bool = True
+    triggered_by: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -145,7 +148,7 @@ class WaveTrace:
     pending: tuple[str, ...] = ()
     alternatives: tuple[Plan, ...] = ()
     pilot_ratio: float | None = None
-    thresholds: tuple[float, float] | None = None
+    thresholds: tuple[float, ...] | None = None
 
 
 @dataclass(frozen=True)

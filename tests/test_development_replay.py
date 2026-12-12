@@ -86,3 +86,26 @@ def test_biodex_development_prefix():
     b, y = load_e16_e17_bundle("biodex_reaction", tiers=["tdec_2b"])
     assert len(b.candidates) == len(y.labels) == 12500
     assert len(set(y.clusters.values())) == 125
+
+
+def test_frozen_partition_group_preservation():
+    from system.layer1.partitions import (
+        ActionBucketPartition,
+        QuantilePartition,
+        ZeroBucketPartition,
+    )
+
+    cases = (
+        ("semceb_Q068", ZeroBucketPartition("bm25", 4)),
+        ("fever_supports", QuantilePartition("bge_m3_cos", 4)),
+        ("enron_entity", QuantilePartition("bm25", 4, merge=(("0", "1", "2"),))),
+        ("enron_entity", ActionBucketPartition()),
+    )
+    q = QueryContract(wave_size=4096)
+    for task, part in cases:
+        b, _ = load_e16_e17_bundle(task, tiers=["tdec_2b"])
+        single = run(q, StaticGroups("tdec_2b", "S2", 4), b)
+        split = run(q, StaticGroups("tdec_2b", "S2", 4), b, partitioner=part)
+        n_single = sum(a.kind == "S2" for w in single.traces for a in w.dispatched)
+        n_split = sum(a.kind == "S2" for w in split.traces for a in w.dispatched)
+        assert n_single == n_split > 0

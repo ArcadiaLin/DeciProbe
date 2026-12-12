@@ -8,6 +8,7 @@ from pathlib import Path
 from .catalog import BudgetLedger, Catalog
 from .contracts import Decision, Proposal, QueryContract, ReplayBundle, RunOutcome, WaveTrace
 from .layer1.partitions import (
+    ActionBucketPartition,
     FrozenGroups,
     LengthComplexityPartition,
     QuantilePartition,
@@ -47,6 +48,7 @@ for component in (
     StaticScore,
     ProbeThenFreeze,
     AdaptiveWaveJoint,
+    ActionBucketPartition,
     FrozenGroups,
     SinglePartition,
     QuantilePartition,
@@ -66,24 +68,26 @@ for component in (
     registry.register(component.__name__, component)
 
 
-def _queue(state, catalog, cid, tier, parents, source):
+def _queue(state, catalog, ledger, cid, tier, parents, source):
     action = catalog.point[tier, cid]
     if action.key in catalog.paid:
         return
     for parent in parents:
         state.verify(action, parent)
-    state.update(Decision(cid, None, source, parents, False))
+    ledger.commit(action.key, catalog.estimate(action))
+    state.update(Decision(cid, None, source, parents, False, parents))
 
 
-def _apply_group(a, obs, state, catalog, codec, estimator, s1, s2):
+def _apply_group(a, obs, state, catalog, ledger, codec, estimator, s1, s2):
+    thresholds = state.memory.get("thresholds")
     if obs.invalid:
         indices = range(len(a.members))
     elif a.kind == "S1":
+        gate = ExistenceGate(thresholds[0]) if thresholds and len(thresholds) == 1 else s1
         p = estimator.estimate(codec.decode((obs,)), a, catalog)
-        indices = s1.decide(p, len(a.members))
+        indices = gate.decide(p, len(a.members))
     else:
-        thresholds = state.memory.get("thresholds")
-        gate = SelectiveVerifyGate(*thresholds) if thresholds is not None else s2
+        gate = SelectiveVerifyGate(*thresholds) if thresholds and len(thresholds) == 2 else s2
         indices = gate.decide(*codec.decode((obs,)))
     follow = []
     for j, x in enumerate(a.members):
@@ -91,14 +95,14 @@ def _apply_group(a, obs, state, catalog, codec, estimator, s1, s2):
         if point.key in catalog.paid or state.decisions[x].source in ("rule", "S0"):
             continue
         if j in indices:
-            _queue(state, catalog, x, a.tier, (a.key,), a.kind + ":pending")
+            _queue(state, catalog, ledger, x, a.tier, (a.key,), a.kind + ":pending")
             follow.append(point.key)
         else:
             state.update(Decision(x, 0.0, a.kind + ":closed", (a.key,), False))
     state.fallbacks[a.key] = tuple(follow)
 
 
-def _apply_scores(a, state, catalog, codec, estimator):
+def _apply_scores(a, state, catalog, ledger, codec, estimator):
     for cid in a.members:
         if state.decisions[cid].source != "prior":
             continue
@@ -111,7 +115,7 @@ def _apply_scores(a, state, catalog, codec, estimator):
         obs = tuple(catalog.paid[k] for k in keys)
         p, tie = (None, True) if any(o.invalid for o in obs) else codec.decode(obs)
         if tie:
-            _queue(state, catalog, cid, a.tier, keys, "S4:pending")
+            _queue(state, catalog, ledger, cid, a.tier, keys, "S4:pending")
         else:
             state.update(Decision(cid, estimator.estimate(p, a, catalog), "S4", keys))
 
@@ -156,10 +160,11 @@ def _reserve(proposal, state, catalog, ledger, contract, positive):
                 )
                 for p in fresh:
                     state.pending[p.key] = p
+                    ledger.commit(p.key, catalog.estimate(p))
                 continue
             if a.kind == "S2" and not contract.allow_prior:
-                followup = min(p.cost for p in fresh)
-        if not ledger.reserve(a.key, a.cost, followup):
+                followup = min(catalog.estimate(p) for p in fresh)
+        if not ledger.reserve(a.key, catalog.estimate(a), followup):
             rejected.append((a.key, "insufficient balance"))
             continue
         selected.append(a)
@@ -214,13 +219,16 @@ def run(
         calibration=bundle.calibration,
         admissions=admissions,
         curves=curves,
+        bucket_specs=bundle.bucket_specs,
     )
     ledger = BudgetLedger(contract.budget)
     items = {c.candidate_id: c for c in bundle.candidates}
     partitions = partitioner.partition(
         bundle.candidates, {x: dict(c.features) for x, c in items.items()}, catalog
     )
-    state = ControllerState(items, partitions, contract.budget, assembler, score_view)
+    state = ControllerState(
+        items, partitions, contract.budget, assembler, score_view, estimator, s1, s2
+    )
     components = tuple(
         (slot, _describe(component))
         for slot, component in {
@@ -302,18 +310,22 @@ def run(
             codec = codecs[a.kind]
             if a.kind == "S0":
                 cid = a.members[0]
-                state.pending.pop(a.key, None)
+                parents = state.pop_pending(a.key)
                 p = None if o.invalid else estimator.estimate(codec.decode((o,)), a, catalog)
-                parents = tuple(sorted(state.parents.get(a.key, ())))
                 state.update(
                     Decision(
-                        cid, p, "invalid" if o.invalid else "S0", parents + (a.key,), not o.invalid
+                        cid,
+                        p,
+                        "invalid" if o.invalid else "S0",
+                        (a.key,),
+                        not o.invalid,
+                        parents,
                     )
                 )
             elif a.kind == "S4":
-                _apply_scores(a, state, catalog, codec, estimator)
+                _apply_scores(a, state, catalog, ledger, codec, estimator)
             else:
-                _apply_group(a, o, state, catalog, codec, estimator, s1, s2)
+                _apply_group(a, o, state, catalog, ledger, codec, estimator, s1, s2)
         state.returned = admission.admit(state, contract)
         traces.append(
             WaveTrace(

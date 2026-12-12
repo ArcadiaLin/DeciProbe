@@ -90,6 +90,7 @@ def load_custom_bundle(
     rates,
     feature_columns=(),
     calibration=(),
+    bucket_specs=(),
 ):
     """rates[tier] in card-s/M tokens. Explicit feature_columns only."""
     rows = records(candidates_df)
@@ -108,6 +109,7 @@ def load_custom_bundle(
         project(records(entities_df), ENTITY),
         rates=rates,
         calibration=calibration,
+        bucket_specs=bucket_specs,
     )
     return bundle, truth_for(rows)
 
@@ -296,6 +298,21 @@ def load_e16_e17_bundle(task_id, split="test", *, root=ROOT, tiers=TIERS, calibr
             entities.extend(atoms)
     if any(r["task_id"] != task_id for r in s0 + groups):
         raise ValueError("task mismatch")
+    bucket_specs = []
+    bdefs_path = e16 / "bucket_definitions.json"
+    if bdefs_path.exists():
+        for name, spec in json.loads(bdefs_path.read_text()).get(task_id, {}).items():
+            m = re.search(r"__k(\d+)$", name)
+            if spec.get("kind") == "1d" and m and spec.get("feat_name") in features:
+                bucket_specs.append(
+                    (
+                        str(spec["feat_name"]),
+                        spec.get("variant") == "zero_bucket_then_quantile",
+                        int(m.group(1)),
+                        bool(spec.get("has_zero_bucket")),
+                        tuple(map(float, spec["edges"])),
+                    )
+                )
     meta = (
         ("task", task_id),
         ("split", split),
@@ -313,4 +330,5 @@ def load_e16_e17_bundle(task_id, split="test", *, root=ROOT, tiers=TIERS, calibr
         segments=segments,
         calibration=calibration,
         provenance=meta,
+        bucket_specs=bucket_specs,
     ), truth_for(rows)
