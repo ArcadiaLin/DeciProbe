@@ -461,6 +461,303 @@ def test_independent_trace_auditor_catches_tampered_traces(tmp_path):
         assert r64.distinct_s4_entities == 30
 
 
+def test_epsilon_reference_rejects_pure_or_mixed_rule_while_preserving_compliant_baselines():
+    """Round-1 audit #1: epsilon reference requires per-item same-tier S0 evidence (no rule shortcuts)."""
+    from system.layer1.views import ResolvedRuleView
+
+    rows = [{"candidate_id": "0", "label": 1}, {"candidate_id": "1", "label": 1}]
+    s0 = [
+        {"candidate_id": "0", "tier": "tdec_9b", "prob_true": 0.9, "prompt_tokens": 2},
+        {"candidate_id": "1", "tier": "tdec_9b", "prob_true": 0.8, "prompt_tokens": 2},
+        {"candidate_id": "0", "tier": "fake_9b", "prob_true": 0.9, "prompt_tokens": 2},
+        {"candidate_id": "1", "tier": "fake_9b", "prob_true": 0.8, "prompt_tokens": 2},
+    ]
+    b, y = load_custom_bundle(rows, s0, rates={"tdec_9b": 1e6, "fake_9b": 1e6})
+    q_eps = QueryContract(epsilon=0.5, reference="9B")
+    trial = run(q_eps, StaticS0("tdec_9b"), b, forecast=Plan("ref", 4.0, paired_delta=0.0))
+
+    # 1. Pure rule run cannot masquerade as 9B S0 reference under epsilon
+    pure_rule_ref = run(
+        q_eps,
+        StaticS0("tdec_9b"),
+        b,
+        rule_view=ResolvedRuleView(lambda _c: True, "rule-all"),
+        forecast=Plan("rule", 0.0, paired_delta=0.0),
+    )
+    with pytest.raises(ValueError, match="without rule shortcuts"):
+        evaluate(trial, y, reference=pure_rule_ref)
+
+    # 2. Mixed rule + S0 run cannot masquerade as 9B S0 reference under epsilon
+    mixed_rule_ref = run(
+        q_eps,
+        StaticS0("tdec_9b"),
+        b,
+        rule_view=ResolvedRuleView(lambda c: True if c.candidate_id == "0" else None, "rule-half"),
+        forecast=Plan("mixed", 2.0, paired_delta=0.0),
+    )
+    with pytest.raises(ValueError, match="without rule shortcuts"):
+        evaluate(trial, y, reference=mixed_rule_ref)
+
+    # 3. Spoofed tier suffix ("fake_9b") cannot match reference="9B"
+    fake_tier_ref = run(q_eps, StaticS0("fake_9b"), b, forecast=Plan("fake", 4.0, paired_delta=0.0))
+    with pytest.raises(ValueError, match="contract.reference"):
+        evaluate(trial, y, reference=fake_tier_ref)
+
+    # 4. Complete pure S0 on tdec_9b matches reference="9B"
+    valid_ref = run(q_eps, StaticS0("tdec_9b"), b, forecast=Plan("9b", 4.0, paired_delta=0.0))
+    m_eps = evaluate(trial, y, reference=valid_ref)
+    assert m_eps.paired_delta == 0.0 and m_eps.feasible is True
+
+    # 5. Compliant non-epsilon baselines remain compatible (mixed rule+S0 complete, or same-budget partial)
+    q_no_eps = QueryContract()
+    t_mixed = run(
+        q_no_eps,
+        StaticS0("tdec_9b"),
+        b,
+        rule_view=ResolvedRuleView(lambda c: True if c.candidate_id == "0" else None, "rule-half"),
+    )
+    assert evaluate(t_mixed, y, reference=t_mixed).paired_delta == 0.0
+    q_tight = QueryContract(budget=2.0, wave_size=1)
+    partial_a = run(q_tight, StaticS0("tdec_9b"), b)
+    partial_b = run(q_tight, StaticS0("tdec_9b"), b)
+    with pytest.raises(ValueError, match="incomplete reference"):
+        evaluate(partial_a, y, reference=partial_b)
+    assert (
+        evaluate(partial_a, y, reference=partial_b, require_complete_reference=False).paired_delta
+        == 0.0
+    )
+
+
+def test_trace_auditor_topk_ties_final_consistency_and_committed_carryover(tmp_path):
+    """Round-1 audit #2: Top-K/ties, final prob & triggered_by parity, and committed carryover tamper checks."""
+    import json
+
+    rows = [
+        {"candidate_id": "a", "label": 1},
+        {"candidate_id": "b", "label": 1},
+        {"candidate_id": "c", "label": 0},
+        {"candidate_id": "d", "label": 0},
+    ]
+    # "a" and "b" tie at prob_true=0.85; "c" has positive gain at 0.70; "d" negative at 0.10
+    s0 = [
+        {"candidate_id": "a", "tier": "t", "prob_true": 0.85, "prompt_tokens": 2},
+        {"candidate_id": "b", "tier": "t", "prob_true": 0.85, "prompt_tokens": 2},
+        {"candidate_id": "c", "tier": "t", "prob_true": 0.70, "prompt_tokens": 2},
+        {"candidate_id": "d", "tier": "t", "prob_true": 0.10, "prompt_tokens": 2},
+    ]
+    groups = [
+        {
+            "tier": "t",
+            "structure": "S2",
+            "group_key": "g0",
+            "member_item_ids": ["a", "d"],
+            "choice_probs": [0.02, 0.96, 0.01, 0.01],
+            "prompt_tokens": 1,
+        }
+    ]
+    b, _ = load_custom_bundle(rows, s0, groups, rates={"t": 1e6})
+
+    # 1. Top-K omission, mis-ranking, and tie-breaking tamper checks (LIMIT 2: must be ("a", "b"))
+    s0_out = run(QueryContract(limit=2), StaticS0("t"), b)
+    assert s0_out.returned == ("a", "b")
+    p_s0 = tmp_path / "s0.json"
+    export_trace(s0_out, p_s0)
+    d_s0 = json.loads(p_s0.read_text())
+    audit_trace(d_s0, b)
+
+    # Omit a positive-gain winner ("a" only instead of ("a", "b"))
+    omitted = deepcopy(d_s0)
+    omitted["traces"][-1]["returned"] = ["a"]
+    omitted["returned"] = ["a"]
+    with pytest.raises(ValueError, match="diverges from expected Top-K"):
+        audit_trace(omitted, b)
+
+    # Wrong rank selection (("a", "c") instead of ("a", "b"))
+    wrong_rank = deepcopy(d_s0)
+    wrong_rank["traces"][-1]["returned"] = ["a", "c"]
+    wrong_rank["returned"] = ["a", "c"]
+    with pytest.raises(ValueError, match="diverges from expected Top-K"):
+        audit_trace(wrong_rank, b)
+
+    # Tie-breaking violation under LIMIT 1 (tie between "a" and "b" at 0.85 must pick "a", not "b")
+    tie_out = run(QueryContract(limit=1), StaticS0("t"), b)
+    assert tie_out.returned == ("a",)
+    export_trace(tie_out, p_s0)
+    d_tie = json.loads(p_s0.read_text())
+    bad_tie = deepcopy(d_tie)
+    bad_tie["traces"][-1]["returned"] = ["b"]
+    bad_tie["returned"] = ["b"]
+    with pytest.raises(ValueError, match="diverges from expected Top-K"):
+        audit_trace(bad_tie, b)
+
+    # 2. Final decisions probability & triggered_by parity with wave updates
+    s2_out = run(QueryContract(), StaticGroups("t", "S2", 2), b)
+    p_s2 = tmp_path / "s2.json"
+    export_trace(s2_out, p_s2)
+    d_s2 = json.loads(p_s2.read_text())
+    audit_trace(d_s2, b)
+
+    bad_prob = deepcopy(d_s2)
+    bad_prob["decisions"][0]["probability"] = 0.84
+    with pytest.raises(ValueError, match="diverges from wave updates"):
+        audit_trace(bad_prob, b)
+
+    bad_trig = deepcopy(d_s2)
+    bad_trig["decisions"][0]["triggered_by"] = []
+    with pytest.raises(ValueError, match="diverges from wave updates"):
+        audit_trace(bad_trig, b)
+
+    # 3. Simultaneous tampering of reserved.committed AND settled.committed from 2 -> 0 in wave 0
+    assert d_s2["traces"][0]["reserved"]["committed"] == 2.0
+    assert d_s2["traces"][0]["settled"]["committed"] == 2.0
+    zero_comm = deepcopy(d_s2)
+    zero_comm["traces"][0]["reserved"]["committed"] = 0.0
+    zero_comm["traces"][0]["settled"]["committed"] = 0.0
+    with pytest.raises(ValueError, match="reserved.committed"):
+        audit_trace(zero_comm, b)
+
+    zero_settled_only = deepcopy(d_s2)
+    zero_settled_only["traces"][0]["settled"]["committed"] = 0.0
+    with pytest.raises(ValueError, match="settled.committed"):
+        audit_trace(zero_settled_only, b)
+
+    # 4. Compatibility across cover_max_branch, best_effort, and predicted-vs-actual curve deviations
+    for mode, exp_res_comm in (("cover_max_branch", 4.0), ("best_effort", 0.0)):
+        m_out = run(QueryContract(), StaticGroups("t", "S2", 2), b, reservation_mode=mode)
+        assert m_out.traces[0].reserved.committed == exp_res_comm
+        audit_trace(m_out, b)
+        with pytest.raises(ValueError, match="conflicts with trace component"):
+            audit_trace(m_out, b, reservation_mode="lock_min_followup")
+
+    curves = {("t", "S2"): lambda tok: 0.5 * tok, ("t", "S0"): lambda tok: 1.5 * tok}
+    curved = run(QueryContract(budget=20.0), StaticGroups("t", "S2", 2), b, curves=curves)
+    rep = audit_trace(curved, b, curves=curves)
+    assert rep.predicted_reserved_total != rep.actual_settled_total
+
+
+def test_round1_zero_wave_and_mixed_wave0_rule_audit_and_no_27b_alias(tmp_path):
+    """Round-1 supplemental: zero-wave pure rule & Wave-0 mixed rule pass audit_trace; mid-wave rule rejected."""
+    import json
+
+    from eval.metrics import _CANONICAL_SHORT_TIERS
+    from system.layer1.views import ResolvedRuleView
+
+    assert "27b" not in _CANONICAL_SHORT_TIERS
+
+    rows = [{"candidate_id": "0", "label": 1}, {"candidate_id": "1", "label": 0}]
+    s0 = [
+        {"candidate_id": "0", "tier": "t", "prob_true": 0.9, "prompt_tokens": 2},
+        {"candidate_id": "1", "tier": "t", "prob_true": 0.1, "prompt_tokens": 2},
+    ]
+    b, y = load_custom_bundle(rows, s0, rates={"t": 1e6})
+
+    # 1. Zero-wave pure ResolvedRuleView passes audit_trace (both RunOutcome and JSON), rejected as epsilon ref
+    pure_rule = run(
+        QueryContract(),
+        StaticS0("t"),
+        b,
+        rule_view=ResolvedRuleView(lambda _c: False, "custom"),
+    )
+    assert len(pure_rule.traces) == 0 and pure_rule.cost == 0.0 and pure_rule.returned == ()
+    rep0 = audit_trace(pure_rule, b)
+    assert rep0.waves == 0 and rep0.dispatched_calls == 0
+    p0 = tmp_path / "zero_wave_rule.json"
+    export_trace(pure_rule, p0)
+    audit_trace(p0, b)
+
+    q_eps = QueryContract(epsilon=0.0, reference="t")
+    trial = run(q_eps, StaticS0("t"), b, forecast=Plan("t", 4.0, paired_delta=0.0))
+    pure_eps_ref = run(
+        q_eps,
+        StaticS0("t"),
+        b,
+        rule_view=ResolvedRuleView(lambda _c: False, "custom"),
+        forecast=Plan("r", 0.0, paired_delta=0.0),
+    )
+    with pytest.raises(ValueError, match="without rule shortcuts"):
+        evaluate(trial, y, reference=pure_eps_ref)
+
+    # 2. Mixed Wave-0 rule + S0 passes audit_trace, while forged mid-wave (wave 1) rule is rejected
+    mixed = run(
+        QueryContract(wave_size=1),
+        StaticS0("t"),
+        b,
+        rule_view=ResolvedRuleView(
+            lambda c: None if c.candidate_id == "0" else False,
+            "custom",
+        ),
+    )
+    assert len(mixed.traces) == 1 and mixed.cost == 2.0 and mixed.returned == ("0",)
+    assert any(u.source == "rule" and u.candidate_id == "1" for u in mixed.traces[0].updates)
+    audit_trace(mixed, b)
+    p_mix = tmp_path / "mixed_wave0_rule.json"
+    export_trace(mixed, p_mix)
+    d_mix = json.loads(p_mix.read_text())
+    audit_trace(d_mix, b)
+
+    # Forging a rule decision in final decisions without Wave-0 rule update is caught
+    two_wave = run(QueryContract(wave_size=1), StaticS0("t"), b)
+    p_two = tmp_path / "two_wave.json"
+    export_trace(two_wave, p_two)
+    d_two = json.loads(p_two.read_text())
+    forged_mid = deepcopy(d_two)
+    forged_mid["traces"][1]["updates"][0] = {
+        "candidate_id": "1",
+        "probability": 0.0,
+        "source": "rule",
+        "dependencies": ["rule:forged:1"],
+        "triggered_by": [],
+        "eligible": True,
+    }
+    forged_mid["decisions"][1] = dict(forged_mid["traces"][1]["updates"][0])
+    with pytest.raises(ValueError, match="cannot emit mid-wave rule decision"):
+        audit_trace(forged_mid, b)
+
+
+def test_round1_s4_whole_wave_paid_keys_and_q064_audit():
+    """Round-1 supplemental: whole-wave S4 paid_keys ordering matches runner on synthetic ties & Q064."""
+    from math import fsum, inf
+
+    # Synthetic 3-entity self-join where (e0, e2) and (e1, e2) tie in the same wave
+    rows = [
+        {"candidate_id": "0_2", "label": 1, "entity_keys": ["e0", "e2"]},
+        {"candidate_id": "1_2", "label": 0, "entity_keys": ["e1", "e2"]},
+        {"candidate_id": "0_1", "label": 1, "entity_keys": ["e0", "e1"]},
+    ]
+    s0 = [
+        {"candidate_id": cid, "tier": "t", "prob_true": 0.8 if i != 1 else 0.1, "prompt_tokens": 2}
+        for i, cid in enumerate(("0_2", "1_2", "0_1"))
+    ]
+    atoms = [
+        {"tier": "t", "entity_key": e, "probs": [0.0, 0.0, 1.0, 0.0, 0.0], "prompt_tokens": 1}
+        for e in ("e0", "e1", "e2")
+    ]
+    b_syn, _ = load_custom_bundle(rows, s0, entities_df=atoms, rates={"t": 1e6})
+    for ws in (2, 4):
+        for bgt in (inf, 1.05 * 3.0):
+            out_syn = run(
+                QueryContract(budget=bgt, wave_size=ws),
+                StaticScore("t"),
+                b_syn,
+                admissions={"S4": "declared"},
+            )
+            audit_trace(out_syn, b_syn)
+
+    if (ROOT / "e17-operator-structure/protocol.json").exists():
+        b64, _ = load_e16_e17_bundle("semceb_Q064", tiers=["tdec_2b"])
+        entity_cost_sum = fsum(a.cost for a in b64.actions if a.kind == "S4")
+        for ws in (4, 32):
+            for bgt in (inf, 1.05 * entity_cost_sum):
+                out64 = run(
+                    QueryContract(budget=bgt, wave_size=ws),
+                    StaticScore("tdec_2b"),
+                    b64,
+                    admissions={"S4": "given ordinal rubric"},
+                )
+                rep64 = audit_trace(out64, b64)
+                assert rep64.distinct_s4_entities > 0
+
+
 # ---------------------------------------------------------------------------
 # §4.2 Seven Seeded Property-Based Invariance Checks
 # ---------------------------------------------------------------------------

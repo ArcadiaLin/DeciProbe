@@ -1,18 +1,19 @@
 """Policy-independent trace invariant verifier (§4.1).
 
-Reconstructs billing, reservation inequalities, evidence monotonicity, S2 confirmation,
-S4 distinct-entity billing, and stopping/pending accountability solely from the
-query contract, public action catalog, wave trace, and paid observations — without
-re-executing any scheduling policy.
+Reconstructs four-term ledger reservations & carryovers, prediction-vs-actual cost
+settlement, evidence monotonicity, S2 pointwise confirmation, S4 distinct-entity
+materialization, exact Top-K admission (including deterministic tie-breaking),
+final-vs-wave decision consistency, and stopping/pending accountability solely
+from the query contract, public action catalog, wave trace, and paid observations.
 """
 
 import json
 from dataclasses import asdict, dataclass
-from math import fsum, inf, isclose
+from math import fsum, inf, isclose, isfinite
 from pathlib import Path
 from typing import Any
 
-from .contracts import QueryContract, ReplayBundle, RunOutcome
+from .contracts import QueryContract, ReplayBundle, ReservationMode, RunOutcome
 
 REQUIRED_OUTCOME_FIELDS = (
     "contract",
@@ -38,6 +39,8 @@ REQUIRED_WAVE_FIELDS = (
     "pending",
 )
 REQUIRED_BALANCE_FIELDS = ("settled", "inflight", "committed", "new")
+REQUIRED_DECISION_FIELDS = ("candidate_id", "probability", "source", "dependencies", "eligible")
+VALID_RESERVATION_MODES = ("lock_min_followup", "cover_max_branch", "best_effort")
 
 
 @dataclass(frozen=True)
@@ -68,9 +71,77 @@ def _load_doc(trace_or_outcome: RunOutcome | dict[str, Any] | str | Path) -> dic
 
 
 def _require_fields(mapping: dict[str, Any], required: tuple[str, ...], context: str) -> None:
+    if not isinstance(mapping, dict):
+        raise TypeError(f"expected mapping in {context}")
     missing = [k for k in required if k not in mapping]
     if missing:
         raise ValueError(f"trace missing required fields in {context}: {missing}")
+
+
+def _parse_component_scalar(raw: Any) -> Any:
+    if not isinstance(raw, str):
+        return raw
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+
+
+def _resolve_audit_settings(
+    doc: dict[str, Any],
+    reservation_mode: ReservationMode | None,
+    enforce_default_admission: bool | None,
+) -> tuple[str, float, bool]:
+    comps = dict(doc.get("components") or ())
+    comp_mode = None
+    if "reservation_mode" in comps:
+        comp_mode = _parse_component_scalar(comps["reservation_mode"])
+        if comp_mode not in VALID_RESERVATION_MODES:
+            raise ValueError(f"invalid reservation_mode in trace components: {comp_mode!r}")
+    if reservation_mode is not None:
+        if reservation_mode not in VALID_RESERVATION_MODES:
+            raise ValueError(f"unknown reservation_mode {reservation_mode!r}")
+        if comp_mode is not None and reservation_mode != comp_mode:
+            raise ValueError(
+                f"reservation_mode {reservation_mode!r} conflicts with trace component {comp_mode!r}"
+            )
+        eff_mode = reservation_mode
+    else:
+        eff_mode = comp_mode or "lock_min_followup"
+
+    positive = 0.95
+    if "positive" in comps:
+        positive = float(_parse_component_scalar(comps["positive"]))
+        if not 0.0 <= positive <= 1.0:
+            raise ValueError(f"invalid positive threshold in trace components: {positive}")
+
+    adm_comp = comps.get("admission")
+    is_default_adm = adm_comp in (None, "MarginalAdmission", '"MarginalAdmission"')
+    check_adm = is_default_adm if enforce_default_admission is None else enforce_default_admission
+    return eff_mode, positive, check_adm
+
+
+def _probs_equal(a: float | None, b: float | None) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    return isclose(float(a), float(b), rel_tol=1e-12, abs_tol=1e-12)
+
+
+def _expected_marginal_top_k(
+    decisions: dict[str, dict[str, Any]], contract: QueryContract
+) -> tuple[str, ...]:
+    order: list[tuple[float, str]] = []
+    for cid, d in decisions.items():
+        if (
+            not d["eligible"]
+            or d["probability"] is None
+            or (d["source"] == "prior" and not contract.allow_prior)
+        ):
+            continue
+        p = float(d["probability"])
+        if contract.gain(p) >= -1e-15:
+            order.append((-p, cid))
+    return tuple(cid for _, cid in sorted(order)[: contract.limit])
 
 
 def audit_trace(
@@ -78,8 +149,10 @@ def audit_trace(
     bundle: ReplayBundle,
     *,
     curves: dict | None = None,
+    reservation_mode: ReservationMode | None = None,
+    enforce_default_admission: bool | None = None,
 ) -> TraceAuditReport:
-    """Independently verify every wave's billing, visibility, evidence, and stop invariants."""
+    """Independently verify every wave's billing, commitments, evidence, Top-K, and stopping."""
     doc = _load_doc(trace_or_outcome)
     _require_fields(doc, REQUIRED_OUTCOME_FIELDS, "outcome")
     _require_fields(
@@ -102,6 +175,9 @@ def audit_trace(
     c_args["weights"] = tuple(c_args["weights"])
     contract = QueryContract(**c_args)
     curves = dict(curves or {})
+    eff_mode, positive, check_default_adm = _resolve_audit_settings(
+        doc, reservation_mode, enforce_default_admission
+    )
 
     candidates = {c.candidate_id: c for c in bundle.candidates}
     actions_by_key = {a.key: a for a in bundle.actions}
@@ -110,14 +186,41 @@ def audit_trace(
 
     def estimate_cost(a) -> float:
         fn = curves.get((a.tier, a.kind))
-        return float(fn(a.tokens)) if fn is not None else a.cost
+        val = float(fn(a.tokens)) if fn is not None else a.cost
+        if not isfinite(val) or val < 0:
+            raise ValueError(f"invalid estimated cost {val} for {a.key}")
+        return val
 
     paid_keys: set[str] = set()
+    requested_keys: set[str] = set()
     paid_charges: list[float] = []
     predicted_total = 0.0
     s4_entities_seen: set[tuple[str, str]] = set()
 
-    # Reconstruct candidate decision state starting from prior/rule decisions present before wave 0
+    # Independent four-term ledger state carried across waves
+    committed_map: dict[str, float] = {}
+    pending_order: list[str] = []
+    expected_all_unfulfilled: list[tuple[str, str, float, float]] = []
+
+    def available_budget(new_map: dict[str, float] | None = None) -> float:
+        return (
+            contract.budget
+            - fsum(paid_charges)
+            - fsum(committed_map.values())
+            - fsum((new_map or {}).values())
+        )
+
+    def commit_followups(follow_specs: list[Any], new_map: dict[str, float] | None = None) -> None:
+        if eff_mode == "best_effort":
+            return
+        for fp in sorted(follow_specs, key=lambda act: (estimate_cost(act), act.members[0])):
+            if fp.key in paid_keys or fp.key in committed_map or (new_map and fp.key in new_map):
+                continue
+            c_fp = estimate_cost(fp)
+            if available_budget(new_map) + 1e-12 >= c_fp:
+                committed_map[fp.key] = c_fp
+
+    # Initialize decisions from candidate priors + any pre-wave deterministic rule decisions
     decisions: dict[str, dict[str, Any]] = {
         cid: {
             "candidate_id": cid,
@@ -129,14 +232,33 @@ def audit_trace(
         }
         for cid, c in candidates.items()
     }
-    # Pre-wave deterministic rule decisions (if any) have source == "rule" and no paid action key
+    if len(doc["decisions"]) != len(candidates):
+        raise ValueError("final decisions count does not match candidate domain size")
     for d in doc["decisions"]:
-        if d["source"] == "rule":
-            if not d.get("dependencies"):
-                raise ValueError(f"rule decision for {d['candidate_id']} missing evidence id")
-            decisions[d["candidate_id"]] = dict(d)
+        _require_fields(d, REQUIRED_DECISION_FIELDS, "final decisions")
 
-    prev_committed_keys: set[str] = set()
+    initial_rules: dict[str, dict[str, Any]] = {}
+    rule_records = doc["traces"][0].get("updates", ()) if doc["traces"] else doc["decisions"]
+    for r in rule_records:
+        _require_fields(r, REQUIRED_DECISION_FIELDS, "initial rule decisions")
+        if r["source"] == "rule":
+            cid = r["candidate_id"]
+            if cid not in candidates or cid in initial_rules:
+                raise ValueError(f"invalid or duplicate pre-wave rule decision for {cid}")
+            deps = tuple(r["dependencies"])
+            trig = tuple(r.get("triggered_by", ()))
+            if not deps or trig or r["probability"] not in (0.0, 1.0) or not bool(r["eligible"]):
+                raise ValueError(f"invalid pre-wave rule decision on {cid}")
+            rec_rule = {
+                "candidate_id": cid,
+                "probability": float(r["probability"]),
+                "source": "rule",
+                "dependencies": deps,
+                "triggered_by": (),
+                "eligible": True,
+            }
+            initial_rules[cid] = rec_rule
+            decisions[cid] = dict(rec_rule)
 
     for idx, w in enumerate(doc["traces"]):
         _require_fields(w, REQUIRED_WAVE_FIELDS, f"wave[{idx}]")
@@ -147,104 +269,269 @@ def audit_trace(
 
         dispatched = w["dispatched"]
         observations = w["observations"]
+        proposed = list(w["proposed"])
+        rejected = [tuple(pair) for pair in w["rejected"]]
         if len(dispatched) > contract.wave_size:
             raise ValueError(f"wave[{idx}] exceeded wave_size {contract.wave_size}")
         if len(dispatched) != len(observations):
             raise ValueError(f"wave[{idx}] observation count mismatch")
 
         prior_settled = fsum(paid_charges)
-        wave_pred_new = 0.0
-        for a_dict, o_dict in zip(dispatched, observations, strict=True):
-            key = a_dict["key"]
-            if key not in actions_by_key:
-                raise ValueError(f"wave[{idx}] dispatched unregistered action {key}")
-            spec = actions_by_key[key]
-            if (
-                a_dict["kind"] != spec.kind
-                or a_dict["tier"] != spec.tier
-                or tuple(a_dict["members"]) != spec.members
-                or a_dict["tokens"] != spec.tokens
-                or not isclose(a_dict["cost"], spec.cost, rel_tol=1e-12, abs_tol=1e-12)
-            ):
-                raise ValueError(f"wave[{idx}] altered ActionSpec {key}")
-            if key in paid_keys:
-                raise ValueError(f"wave[{idx}] duplicate dispatch/charge for {key}")
-            expected_obs = obs_by_key[key]
-            if (
-                o_dict["key"] != key
-                or tuple(o_dict["probabilities"]) != expected_obs.probabilities
-                or bool(o_dict["invalid"]) != expected_obs.invalid
-                or bool(o_dict["overflow"]) != expected_obs.overflow
-            ):
-                raise ValueError(f"wave[{idx}] tampered observation for {key}")
-            if spec.kind == "S4":
-                atom_id = (spec.tier, spec.entity_key)
-                if atom_id in s4_entities_seen:
-                    raise ValueError(f"wave[{idx}] duplicate S4 entity materialization {atom_id}")
-                s4_entities_seen.add(atom_id)
-            if spec.kind == "S2" and not contract.allow_prior:
-                fresh_s0 = [
-                    point_by_tier_cid[spec.tier, m]
-                    for m in spec.members
-                    if point_by_tier_cid[spec.tier, m].key not in paid_keys
-                    and decisions[m]["source"] not in ("rule", "S0")
-                ]
-                if not fresh_s0:
-                    raise ValueError(f"wave[{idx}] dispatched S2 with zero unresolved members")
-                c_min = estimate_cost(spec) + min(estimate_cost(p) for p in fresh_s0)
-                rem_before = contract.budget - prior_settled
-                if c_min > rem_before + 1e-12:
-                    raise ValueError(
-                        f"wave[{idx}] dispatched S2 violating C_min ({c_min} > {rem_before})"
+        expected_wave_unfulfilled: list[tuple[str, str, float, float]] = []
+
+        # Step A: Start-of-wave overspend check on existing committed pending verifications
+        if pending_order:
+            for p_key in pending_order:
+                if p_key in committed_map:
+                    prior_c = committed_map[p_key]
+                    spec_p = actions_by_key[p_key]
+                    est_p = estimate_cost(spec_p)
+                    if est_p > available_budget() + prior_c + 1e-12:
+                        committed_map.pop(p_key)
+                        rec_uf = (p_key, spec_p.members[0], prior_c, est_p)
+                        expected_wave_unfulfilled.append(rec_uf)
+                        expected_all_unfulfilled.append(rec_uf)
+
+        # Step B: Reconstruct pre-dispatch reservation across proposed -> dispatched / rejected
+        new_map: dict[str, float] = {}
+        disp_idx = 0
+        rej_idx = 0
+        covered_in_wave: set[str] = set()
+
+        for p_key in proposed:
+            if p_key not in actions_by_key:
+                raise ValueError(f"wave[{idx}] proposed unregistered action {p_key}")
+            if disp_idx < len(dispatched) and dispatched[disp_idx]["key"] == p_key:
+                a_dict = dispatched[disp_idx]
+                o_dict = observations[disp_idx]
+                disp_idx += 1
+                spec = actions_by_key[p_key]
+                if (
+                    a_dict["kind"] != spec.kind
+                    or a_dict["tier"] != spec.tier
+                    or tuple(a_dict["members"]) != spec.members
+                    or a_dict["tokens"] != spec.tokens
+                    or not isclose(a_dict["cost"], spec.cost, rel_tol=1e-12, abs_tol=1e-12)
+                ):
+                    raise ValueError(f"wave[{idx}] altered ActionSpec {p_key}")
+                if p_key in paid_keys or p_key in requested_keys or p_key in new_map:
+                    raise ValueError(f"wave[{idx}] duplicate dispatch/charge for {p_key}")
+                expected_obs = obs_by_key[p_key]
+                if (
+                    o_dict["key"] != p_key
+                    or tuple(o_dict["probabilities"]) != expected_obs.probabilities
+                    or bool(o_dict["invalid"]) != expected_obs.invalid
+                    or bool(o_dict["overflow"]) != expected_obs.overflow
+                ):
+                    raise ValueError(f"wave[{idx}] tampered observation for {p_key}")
+                if spec.kind in ("S1", "S2") and covered_in_wave.intersection(spec.members):
+                    raise ValueError(f"wave[{idx}] overlapping group members dispatched in {p_key}")
+                if spec.kind == "S4":
+                    atom_id = (spec.tier, spec.entity_key)
+                    if atom_id in s4_entities_seen:
+                        raise ValueError(
+                            f"wave[{idx}] duplicate S4 entity materialization {atom_id}"
+                        )
+                    s4_entities_seen.add(atom_id)
+
+                imm = estimate_cost(spec)
+                c_commit = 0.0
+                c_min = imm
+                if spec.kind in ("S1", "S2"):
+                    fresh = [
+                        point_by_tier_cid[spec.tier, m]
+                        for m in spec.members
+                        if point_by_tier_cid[spec.tier, m].key not in paid_keys
+                        and point_by_tier_cid[spec.tier, m].key not in pending_order
+                        and decisions[m]["source"] not in ("rule", "S0")
+                    ]
+                    known_open = any(
+                        point_by_tier_cid[spec.tier, m].key in paid_keys
+                        and (decisions[m]["probability"] or 0.0) >= positive
+                        and contract.gain(float(decisions[m]["probability"] or 0.0)) >= 0.0
+                        for m in spec.members
                     )
+                    if not fresh or len(spec.members) == 1 or (spec.kind == "S1" and known_open):
+                        raise ValueError(
+                            f"wave[{idx}] dispatched degenerate/already-open group {p_key}"
+                        )
+                    min_f = min(estimate_cost(fp) for fp in fresh)
+                    max_f = fsum(estimate_cost(fp) for fp in fresh)
+                    if spec.kind == "S2" and not contract.allow_prior:
+                        c_min = imm + (max_f if eff_mode == "cover_max_branch" else min_f)
+                        if eff_mode == "lock_min_followup":
+                            c_commit = min_f
+                        elif eff_mode == "cover_max_branch":
+                            c_commit = max_f
+                    elif eff_mode == "cover_max_branch":
+                        c_commit = max_f
+                        c_min = imm + c_commit
 
-            est = estimate_cost(spec)
-            wave_pred_new += est
-            predicted_total += est
-            paid_keys.add(key)
-            paid_charges.append(spec.cost)
+                prior_c = committed_map.get(p_key, 0.0)
+                if available_budget(new_map) + prior_c + 1e-12 < c_min:
+                    raise ValueError(
+                        f"wave[{idx}] dispatched {p_key} violating C_min "
+                        f"({c_min} > {available_budget(new_map) + prior_c})"
+                    )
+                if p_key in committed_map:
+                    if c_commit > 0:
+                        raise ValueError(f"wave[{idx}] committed action {p_key} added followup")
+                    committed_map.pop(p_key)
+                elif c_commit > 0:
+                    committed_map[p_key] = c_commit
+                new_map[p_key] = imm
+                if spec.kind != "S4":
+                    covered_in_wave.update(spec.members)
+            elif rej_idx < len(rejected) and rejected[rej_idx][0] == p_key:
+                _, reason = rejected[rej_idx]
+                rej_idx += 1
+                spec = actions_by_key[p_key]
+                if reason in ("no residual", "singleton or already open"):
+                    requested_keys.add(p_key)
+                    fresh = [
+                        point_by_tier_cid[spec.tier, m]
+                        for m in spec.members
+                        if point_by_tier_cid[spec.tier, m].key not in paid_keys
+                        and point_by_tier_cid[spec.tier, m].key not in pending_order
+                        and decisions[m]["source"] not in ("rule", "S0")
+                    ]
+                    for fp in fresh:
+                        if fp.key not in pending_order:
+                            pending_order.append(fp.key)
+                    commit_followups(fresh, new_map)
+                elif p_key in committed_map:
+                    prior_c = committed_map.pop(p_key)
+                    rec_uf = (p_key, spec.members[0], prior_c, estimate_cost(spec))
+                    expected_wave_unfulfilled.append(rec_uf)
+                    expected_all_unfulfilled.append(rec_uf)
+            else:
+                if len(dispatched) < contract.wave_size:
+                    raise ValueError(
+                        f"wave[{idx}] proposed action {p_key} neither dispatched nor rejected"
+                    )
+                break
 
-        # Verify 4-term reservation inequality before dispatch
+        if disp_idx != len(dispatched) or rej_idx != len(rejected):
+            raise ValueError(f"wave[{idx}] dispatched/rejected actions do not align with proposed")
+
+        # Verify exact pre-dispatch 4-term Balance snapshot (`w["reserved"]`)
         res_bal = w["reserved"]
+        expected_res_new = fsum(new_map.values())
+        expected_res_committed = fsum(committed_map.values())
         if not isclose(res_bal["settled"], prior_settled, rel_tol=1e-12, abs_tol=1e-12):
-            raise ValueError(f"wave[{idx}] reserved.settled mismatch")
-        if not isclose(res_bal["new"], wave_pred_new, rel_tol=1e-12, abs_tol=1e-12):
-            raise ValueError(f"wave[{idx}] reserved.new ({res_bal['new']}) != {wave_pred_new}")
+            raise ValueError(
+                f"wave[{idx}] reserved.settled ({res_bal['settled']}) != {prior_settled}"
+            )
         if res_bal["inflight"] != 0:
             raise ValueError(f"wave[{idx}] synchronous wave has non-zero pre-dispatch inflight")
+        if not isclose(res_bal["new"], expected_res_new, rel_tol=1e-12, abs_tol=1e-12):
+            raise ValueError(f"wave[{idx}] reserved.new ({res_bal['new']}) != {expected_res_new}")
+        if not isclose(res_bal["committed"], expected_res_committed, rel_tol=1e-12, abs_tol=1e-12):
+            raise ValueError(
+                f"wave[{idx}] reserved.committed ({res_bal['committed']}) != "
+                f"expected ({expected_res_committed})"
+            )
         total_reserved = fsum(
             (res_bal["settled"], res_bal["inflight"], res_bal["committed"], res_bal["new"])
         )
         if dispatched and total_reserved > contract.budget + 1e-9:
             raise ValueError(
-                f"wave[{idx}] violated budget reservation inequality: {total_reserved} > {contract.budget}"
+                f"wave[{idx}] violated budget reservation inequality: "
+                f"{total_reserved} > {contract.budget}"
             )
+        predicted_total += expected_res_new
 
-        # Verify post-wave settlement balance
-        set_bal = w["settled"]
-        expected_settled = fsum(paid_charges)
-        if not isclose(set_bal["settled"], expected_settled, rel_tol=1e-12, abs_tol=1e-12):
-            raise ValueError(
-                f"wave[{idx}] settled total ({set_bal['settled']}) != {expected_settled}"
-            )
-        if set_bal["inflight"] != 0 or set_bal["new"] != 0:
-            raise ValueError(f"wave[{idx}] post-settlement inflight/new not cleared")
-        if set_bal["committed"] < -1e-12:
-            raise ValueError(f"wave[{idx}] negative committed balance")
-        if set_bal["committed"] > 0 and not w["pending"]:
-            raise ValueError(
-                f"wave[{idx}] holds positive committed balance with empty pending queue"
-            )
+        # Step C: Settle actual charges and reconstruct post-wave followup commitments
+        for a_dict in dispatched:
+            key = a_dict["key"]
+            spec = actions_by_key[key]
+            new_map.pop(key)
+            paid_keys.add(key)
+            requested_keys.add(key)
+            paid_charges.append(spec.cost)
 
-        # Verify evidence updates: monotonicity, provenance, dependencies vs triggered_by
+        # Index wave updates and validate no group closure overwrites an established S0/rule
+        updates_by_cid: dict[str, dict[str, Any]] = {}
         for u in w["updates"]:
+            _require_fields(u, REQUIRED_DECISION_FIELDS, f"wave[{idx}].updates")
             cid = u["candidate_id"]
             if cid not in candidates:
                 raise ValueError(f"wave[{idx}] updated unknown candidate {cid}")
+            prior_src = (
+                updates_by_cid[cid]["source"] if cid in updates_by_cid else decisions[cid]["source"]
+            )
+            if prior_src in ("S0", "rule") and str(u["source"]).endswith(":closed"):
+                raise ValueError(
+                    f"wave[{idx}] group closure {u['source']} overwrote direct {prior_src} on {cid}"
+                )
+            if cid in updates_by_cid:
+                raise ValueError(f"wave[{idx}] duplicate update on candidate {cid}")
+            updates_by_cid[cid] = u
+
+        consumed_pending_updates: set[str] = set()
+        for a_dict in dispatched:
+            key = a_dict["key"]
+            spec = actions_by_key[key]
+            committed_map.pop(key, None)
+            if spec.kind == "S0":
+                if key in pending_order:
+                    pending_order.remove(key)
+            elif spec.kind in ("S1", "S2"):
+                queued_specs = []
+                for m in spec.members:
+                    u = updates_by_cid.get(m)
+                    if (
+                        u is not None
+                        and u["source"] == f"{spec.kind}:pending"
+                        and tuple(u["dependencies"]) == (key,)
+                    ):
+                        consumed_pending_updates.add(m)
+                        pt = point_by_tier_cid[spec.tier, m]
+                        if pt.key not in paid_keys:
+                            if pt.key not in pending_order:
+                                pending_order.append(pt.key)
+                            queued_specs.append(pt)
+                commit_followups(queued_specs)
+            elif spec.kind == "S4":
+                queued_specs = []
+                for m in spec.members:
+                    u = updates_by_cid.get(m)
+                    if (
+                        u is not None
+                        and m not in consumed_pending_updates
+                        and u["source"] == "S4:pending"
+                        and key in u["dependencies"]
+                        and all(d in paid_keys for d in u["dependencies"])
+                    ):
+                        consumed_pending_updates.add(m)
+                        pt = point_by_tier_cid[spec.tier, m]
+                        if pt.key not in paid_keys:
+                            if pt.key not in pending_order:
+                                pending_order.append(pt.key)
+                            queued_specs.append(pt)
+                commit_followups(queued_specs)
+
+        # Apply and validate all candidate updates in wave[idx]
+        for cid, u in updates_by_cid.items():
             prev = decisions[cid]
             src = u["source"]
+            prob = u["probability"]
+            elig = bool(u["eligible"])
             deps = tuple(u["dependencies"])
             trig = tuple(u.get("triggered_by", ()))
+            if src == "rule":
+                init_r = initial_rules.get(cid)
+                if (
+                    idx != 0
+                    or init_r is None
+                    or prob is None
+                    or not _probs_equal(float(prob), init_r["probability"])
+                    or deps != init_r["dependencies"]
+                    or trig != ()
+                    or not elig
+                ):
+                    raise ValueError(f"wave[{idx}] cannot emit mid-wave rule decision on {cid}")
+                continue
             if prev["source"] in ("S0", "rule") and src.endswith(":closed"):
                 raise ValueError(
                     f"wave[{idx}] group closure {src} overwrote direct {prev['source']} on {cid}"
@@ -254,82 +541,173 @@ def audit_trace(
                     len(deps) != 1
                     or deps[0] not in paid_keys
                     or actions_by_key[deps[0]].kind != "S0"
+                    or actions_by_key[deps[0]].members != (cid,)
                 ):
-                    raise ValueError(f"wave[{idx}] S0 decision on {cid} lacks paid S0 dependency")
-                if actions_by_key[deps[0]].members != (cid,):
-                    raise ValueError(f"wave[{idx}] S0 dependency member mismatch on {cid}")
+                    raise ValueError(f"wave[{idx}] S0 decision on {cid} lacks valid paid S0 dep")
+                if prob is None or not (0.0 <= float(prob) <= 1.0) or not elig:
+                    raise ValueError(f"wave[{idx}] invalid S0 probability/eligibility on {cid}")
                 for t_key in trig:
                     if t_key not in paid_keys or t_key in deps:
                         raise ValueError(
                             f"wave[{idx}] invalid or unseparated triggered_by {t_key} on {cid}"
                         )
+            elif src == "invalid":
+                if (
+                    len(deps) != 1
+                    or deps[0] not in paid_keys
+                    or actions_by_key[deps[0]].kind != "S0"
+                    or prob is not None
+                    or elig
+                ):
+                    raise ValueError(f"wave[{idx}] malformed invalid S0 decision on {cid}")
             elif src == "S4":
                 ents = candidates[cid].entities
-                if not ents or len(deps) != len(dict.fromkeys(ents)):
-                    raise ValueError(f"wave[{idx}] S4 decision on {cid} has wrong entity dep count")
+                if not ents or len(deps) != len(dict.fromkeys(ents)) or trig:
+                    raise ValueError(f"wave[{idx}] S4 decision on {cid} has invalid deps/triggers")
+                if prob is None or not (0.0 <= float(prob) <= 1.0) or not elig:
+                    raise ValueError(f"wave[{idx}] invalid S4 probability/eligibility on {cid}")
                 for d_key in deps:
                     if d_key not in paid_keys or actions_by_key[d_key].kind != "S4":
                         raise ValueError(
                             f"wave[{idx}] S4 decision on {cid} references unpaid entity"
                         )
-            elif src in ("S1:closed", "S2:closed", "S1:pending", "S2:pending", "S4:pending") and (
-                not deps or any(d_key not in paid_keys for d_key in deps)
-            ):
-                raise ValueError(f"wave[{idx}] {src} on {cid} references unpaid parent {deps}")
+            elif src in ("S1:closed", "S2:closed"):
+                if len(deps) != 1 or deps[0] not in paid_keys or prob != 0.0 or elig:
+                    raise ValueError(f"wave[{idx}] malformed {src} decision on {cid}")
+            elif src in ("S1:pending", "S2:pending", "S4:pending"):
+                if (
+                    cid not in consumed_pending_updates
+                    or not deps
+                    or any(d_key not in paid_keys for d_key in deps)
+                    or prob is not None
+                    or elig
+                    or trig != deps
+                ):
+                    raise ValueError(f"wave[{idx}] malformed {src} pending update on {cid}")
+            else:
+                raise ValueError(f"wave[{idx}] unknown decision source {src!r} on {cid}")
+
             decisions[cid] = {
                 "candidate_id": cid,
-                "probability": u["probability"],
+                "probability": None if prob is None else float(prob),
                 "source": src,
                 "dependencies": deps,
                 "triggered_by": trig,
-                "eligible": bool(u["eligible"]),
+                "eligible": elig,
             }
 
-        # Verify wave return set against Rule 1 & S2 confirmation invariant
-        _verify_return_set(
-            w["returned"], decisions, contract, actions_by_key, paid_keys, f"wave[{idx}]"
-        )
-        prev_committed_keys = set(w["pending"]) if set_bal["committed"] > 0 else set()
+        # Verify post-wave Balance snapshot (`w["settled"]`), pending queue, and wave unfulfilled
+        set_bal = w["settled"]
+        expected_settled = fsum(paid_charges)
+        expected_set_committed = fsum(committed_map.values())
+        if not isclose(set_bal["settled"], expected_settled, rel_tol=1e-12, abs_tol=1e-12):
+            raise ValueError(
+                f"wave[{idx}] settled.settled ({set_bal['settled']}) != {expected_settled}"
+            )
+        if set_bal["inflight"] != 0 or set_bal["new"] != 0:
+            raise ValueError(f"wave[{idx}] post-settlement inflight/new not cleared")
+        if not isclose(set_bal["committed"], expected_set_committed, rel_tol=1e-12, abs_tol=1e-12):
+            raise ValueError(
+                f"wave[{idx}] settled.committed ({set_bal['committed']}) != "
+                f"expected ({expected_set_committed})"
+            )
+        if list(w["pending"]) != pending_order:
+            raise ValueError(
+                f"wave[{idx}] pending queue {list(w['pending'])} != expected {pending_order}"
+            )
 
-    # Final outcome checks
+        wave_ufs = w.get("unfulfilled", ())
+        if len(wave_ufs) != len(expected_wave_unfulfilled):
+            raise ValueError(f"wave[{idx}] unfulfilled commitment count mismatch")
+        for uf, (ek, ecid, ecomm, ereq) in zip(wave_ufs, expected_wave_unfulfilled, strict=True):
+            if (
+                uf["action_key"] != ek
+                or uf["candidate_id"] != ecid
+                or not isclose(uf["committed"], ecomm, rel_tol=1e-12, abs_tol=1e-12)
+                or not isclose(uf["required"], ereq, rel_tol=1e-12, abs_tol=1e-12)
+            ):
+                raise ValueError(f"wave[{idx}] unfulfilled commitment record mismatch")
+
+        # Verify wave return set (eligibility + S2 confirmation + exact Top-K under default rule)
+        _verify_return_set(
+            w["returned"],
+            decisions,
+            contract,
+            actions_by_key,
+            paid_keys,
+            check_default_adm,
+            f"wave[{idx}]",
+        )
+
+    # Final outcome cost, stopping accountability, pending queue, decisions, and return set checks
     total_cost = fsum(paid_charges)
     if not isclose(doc["cost"], total_cost, rel_tol=1e-12, abs_tol=1e-12):
         raise ValueError(f"final outcome cost ({doc['cost']}) != sum of charges ({total_cost})")
 
-    final_decisions = {d["candidate_id"]: d for d in doc["decisions"]}
-    if final_decisions.keys() != candidates.keys():
-        raise ValueError("final decisions do not cover candidate domain exhaustively")
-    for cid, d in final_decisions.items():
-        rec = decisions[cid]
-        if (
-            d["source"] != rec["source"]
-            or tuple(d["dependencies"]) != rec["dependencies"]
-            or bool(d["eligible"]) != rec["eligible"]
-        ):
-            raise ValueError(f"final decision for {cid} diverges from wave updates")
-
-    _verify_return_set(
-        doc["returned"], decisions, contract, actions_by_key, paid_keys, "final outcome"
-    )
-
-    # Check stopping accountability: no affordable committed pending item left unexecuted on budget exhaustion
     rem_budget = contract.budget - total_cost
+    if doc["stop_reason"] == "complete" and (
+        doc["pending"]
+        or any(str(d.get("source", "")).endswith(":pending") for d in doc["decisions"])
+    ):
+        raise ValueError(
+            "cannot report stop_reason='complete' with unresolved pending verifications"
+        )
     if doc["stop_reason"] == "budget exhausted":
         for p_key in doc["pending"]:
+            if p_key not in actions_by_key:
+                raise ValueError(f"unknown pending action {p_key}")
             act = actions_by_key[p_key]
             if estimate_cost(act) <= rem_budget + 1e-12:
                 raise ValueError(
                     f"stopped with 'budget exhausted' while pending action {p_key} "
                     f"(est={estimate_cost(act)}) was affordable (rem={rem_budget})"
                 )
-    if prev_committed_keys and doc["stop_reason"] == "budget exhausted":
-        # Any unexecuted previously-committed item must either be explained in unfulfilled or unaffordable
-        for p_key in prev_committed_keys & set(doc["pending"]):
-            act = actions_by_key[p_key]
-            if estimate_cost(act) <= rem_budget + 1e-12:
-                raise ValueError(
-                    f"committed pending action {p_key} abandoned despite sufficient balance"
-                )
+
+    if list(doc["pending"]) != pending_order:
+        raise ValueError(f"final pending queue {list(doc['pending'])} != expected {pending_order}")
+
+    # Step D: Post-loop remaining commitments must be accounted for in final `doc["unfulfilled"]`
+    for act_key, prior_c in list(committed_map.items()):
+        spec = actions_by_key[act_key]
+        expected_all_unfulfilled.append((act_key, spec.members[0], prior_c, estimate_cost(spec)))
+        committed_map.pop(act_key)
+
+    if "unfulfilled" in doc:
+        final_ufs = doc["unfulfilled"]
+        if len(final_ufs) != len(expected_all_unfulfilled):
+            raise ValueError("final unfulfilled commitment count mismatch")
+        for uf, (ek, ecid, ecomm, ereq) in zip(final_ufs, expected_all_unfulfilled, strict=True):
+            if (
+                uf["action_key"] != ek
+                or uf["candidate_id"] != ecid
+                or not isclose(uf["committed"], ecomm, rel_tol=1e-12, abs_tol=1e-12)
+                or not isclose(uf["required"], ereq, rel_tol=1e-12, abs_tol=1e-12)
+            ):
+                raise ValueError("final unfulfilled commitment record mismatch")
+
+    final_decisions = {d["candidate_id"]: d for d in doc["decisions"]}
+    if len(final_decisions) != len(doc["decisions"]) or final_decisions.keys() != candidates.keys():
+        raise ValueError("final decisions do not cover candidate domain exhaustively")
+    for cid, d in final_decisions.items():
+        rec = decisions[cid]
+        if (
+            d["source"] != rec["source"]
+            or tuple(d["dependencies"]) != rec["dependencies"]
+            or tuple(d.get("triggered_by", ())) != rec["triggered_by"]
+            or bool(d["eligible"]) != rec["eligible"]
+            or not _probs_equal(d["probability"], rec["probability"])
+        ):
+            raise ValueError(f"final decision for {cid} diverges from wave updates")
+
+    _verify_return_set(
+        doc["returned"],
+        decisions,
+        contract,
+        actions_by_key,
+        paid_keys,
+        check_default_adm,
+        "final outcome",
+    )
 
     overspend = max(0.0, total_cost - contract.budget)
     unjudged = sum(
@@ -355,13 +733,15 @@ def _verify_return_set(
     contract: QueryContract,
     actions_by_key: dict[str, Any],
     paid_keys: set[str],
+    check_default_adm: bool,
     context: str,
 ) -> None:
-    if len(set(returned)) != len(returned):
+    ret_tuple = tuple(returned)
+    if len(set(ret_tuple)) != len(ret_tuple):
         raise ValueError(f"{context}: duplicate candidate in returned set")
-    if contract.limit is not None and len(returned) > contract.limit:
+    if contract.limit is not None and len(ret_tuple) > contract.limit:
         raise ValueError(f"{context}: returned set exceeds LIMIT {contract.limit}")
-    for cid in returned:
+    for cid in ret_tuple:
         if cid not in decisions:
             raise ValueError(f"{context}: unknown returned candidate {cid}")
         d = decisions[cid]
@@ -381,3 +761,9 @@ def _verify_return_set(
             raise ValueError(f"{context}: S2-triggered positive {cid} lacks paid S0 confirmation")
         if contract.gain(float(d["probability"])) < -1e-12:
             raise ValueError(f"{context}: returned candidate {cid} has negative marginal gain")
+    if check_default_adm:
+        expected_top_k = _expected_marginal_top_k(decisions, contract)
+        if ret_tuple != expected_top_k:
+            raise ValueError(
+                f"{context}: returned {ret_tuple} diverges from expected Top-K {expected_top_k}"
+            )

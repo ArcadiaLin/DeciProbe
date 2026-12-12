@@ -9,16 +9,66 @@ from system.contracts import RunOutcome
 from .loaders import EvalTruth
 
 OBJECTIVES = {"U_bal": (1, 1, 1), "U_hp": (1, 5, 1), "U_hr": (1, 1, 5), "U_htp": (3, 1, 1)}
+_CANONICAL_SHORT_TIERS = {
+    "0.8b": "tdec_0p8b",
+    "0p8b": "tdec_0p8b",
+    "2b": "tdec_2b",
+    "4b": "tdec_4b",
+    "9b": "tdec_9b",
+}
+
+
+def _tier_name_matches(expected: str, tier: str) -> bool:
+    if tier == expected:
+        return True
+    mapped = _CANONICAL_SHORT_TIERS.get(expected.lower())
+    return mapped is not None and tier.lower() == mapped
+
+
+def _expected_top_k(outcome: RunOutcome) -> tuple[str, ...]:
+    q = outcome.contract
+    order = []
+    for d in outcome.decisions:
+        if not d.eligible or d.probability is None or (d.source == "prior" and not q.allow_prior):
+            continue
+        if q.gain(d.probability) >= -1e-15:
+            order.append((-d.probability, d.candidate_id))
+    return tuple(cid for _, cid in sorted(order)[: q.limit])
+
+
+def _is_complete_s0_reference(outcome: RunOutcome, expected_tier: str | None = None) -> bool:
+    if outcome.stop_reason != "complete" or outcome.pending or not outcome.decisions:
+        return False
+    dispatched = [a for w in outcome.traces for a in w.dispatched]
+    if not dispatched or any(a.kind != "S0" for a in dispatched):
+        return False
+    tiers = {a.tier for a in dispatched}
+    if len(tiers) != 1:
+        return False
+    tier = next(iter(tiers))
+    if expected_tier is not None and not _tier_name_matches(expected_tier, tier):
+        return False
+    by_cid = {}
+    for a in dispatched:
+        if len(a.members) != 1 or a.members[0] in by_cid:
+            return False
+        by_cid[a.members[0]] = a.key
+    if by_cid.keys() != {d.candidate_id for d in outcome.decisions}:
+        return False
+    if not all(
+        d.source == "S0"
+        and d.probability is not None
+        and d.eligible
+        and d.dependencies == (by_cid[d.candidate_id],)
+        for d in outcome.decisions
+    ):
+        return False
+    return tuple(outcome.returned) == _expected_top_k(outcome)
 
 
 def frozen_proxy(outcome: RunOutcome, tier="tdec_9b"):
     """Build the proxy from all pointwise decisions before the LIMIT cut."""
-    if (
-        outcome.stop_reason != "complete"
-        or not outcome.decisions
-        or any(d.source != "S0" for d in outcome.decisions)
-        or any(a.kind != "S0" or a.tier != tier for w in outcome.traces for a in w.dispatched)
-    ):
+    if not _is_complete_s0_reference(outcome, expected_tier=tier):
         raise ValueError("expected a complete, single-tier S0 reference")
     return EvalTruth(
         {
@@ -76,21 +126,6 @@ def _is_complete_reference(outcome: RunOutcome) -> bool:
     )
 
 
-def _tier_matches(expected: str, outcome: RunOutcome) -> bool:
-    dispatched = [a for w in outcome.traces for a in w.dispatched]
-    if not dispatched:
-        return all(d.source == "rule" for d in outcome.decisions) and bool(outcome.decisions)
-    if any(a.kind != "S0" for a in dispatched):
-        return False
-    tiers = {a.tier for a in dispatched}
-    if len(tiers) != 1:
-        return False
-    tier = next(iter(tiers))
-    exp = expected.lower()
-    low = tier.lower()
-    return tier == expected or low == exp or low.endswith(f"_{exp}")
-
-
 def evaluate(
     outcome: RunOutcome,
     truth: EvalTruth,
@@ -117,14 +152,15 @@ def evaluate(
         and not _is_complete_reference(reference)
     ):
         raise ValueError("incomplete reference run")
-    if proxy_reference is not None and not _is_complete_reference(proxy_reference):
+    if proxy_reference is not None and not _is_complete_s0_reference(proxy_reference):
         raise ValueError("incomplete proxy_reference run")
-    if (
-        q.epsilon is not None
-        and reference is not None
-        and not _tier_matches(q.reference, reference)
-    ):
-        raise ValueError(f"reference run does not match contract.reference={q.reference!r}")
+    if q.epsilon is not None and reference is not None:
+        if any(d.source != "S0" for d in reference.decisions):
+            raise ValueError(
+                "epsilon reference requires per-item S0 evidence without rule shortcuts"
+            )
+        if not _is_complete_s0_reference(reference, expected_tier=q.reference):
+            raise ValueError(f"reference run does not match contract.reference={q.reference!r}")
     known = {k: y for k, y in truth.labels.items() if y is not None}
     unknown = len(ids) - len(known)
     positives = sum(known.values())

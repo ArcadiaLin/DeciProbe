@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from math import ceil, fsum, isfinite
 from typing import Protocol
 
-from ..contracts import Plan, Proposal
+from ..contracts import ActionSpec, Plan, Proposal
 from .admission import ConstraintChecker, QueryConstraints
 from .gates import ExistenceGate, SelectiveVerifyGate
 from .voi import ActionFeasibility, ConditionalCost, CostPredictor, PlanForecaster
@@ -13,6 +13,10 @@ from .voi import ActionFeasibility, ConditionalCost, CostPredictor, PlanForecast
 
 class WavePolicy(Protocol):
     def propose_wave(self, state, catalog, contract) -> Proposal: ...
+
+
+class StepValuer(Protocol):
+    def estimate_step(self, action, state, catalog, contract) -> tuple[float, float] | None: ...
 
 
 def batch(state, contract, actions, reason, estimate=None):
@@ -225,6 +229,260 @@ def _paid_group_fallback_cost(opt, action, state, catalog):
 
 
 @dataclass(frozen=True)
+class _BucketCandidate:
+    bucket: str
+    bucket_index: int
+    option_index: int
+    option: Option
+    plan: Plan
+    exec_actions: tuple
+
+
+@dataclass(frozen=True)
+class _ActionCandidate:
+    bucket_index: int
+    option_index: int
+    action_index: int
+    option: Option
+    action: ActionSpec
+    plan: Plan
+
+
+def _resolve_options(raw_options, catalog) -> tuple[Option, ...]:
+    options = tuple(Option(**o) if isinstance(o, dict) else o for o in raw_options)
+    if not options:
+        options = tuple(Option(t) for t in catalog.rates) + tuple(
+            Option(*key) for key in catalog.groups
+        )
+        if catalog.admissions.get("S4"):
+            options += tuple(Option(t, "S4") for t in catalog.rates)
+    return options
+
+
+def _build_bucket_candidates(
+    bucket: str,
+    bucket_index: int,
+    part: tuple[str, ...],
+    current: set[str],
+    options: tuple[Option, ...],
+    state,
+    catalog,
+    contract,
+    *,
+    gate_feas: ActionFeasibility,
+    predictor_override: CostPredictor | None,
+    forecaster: PlanForecaster | None,
+    exit_ratio: float,
+) -> tuple[list[_BucketCandidate], bool, bool]:
+    scope = set(part)
+    candidates: list[_BucketCandidate] = []
+    had_covered = False
+    had_missing_floor = False
+
+    has_local_or_global_forecaster = forecaster is not None and (
+        hasattr(forecaster, "estimate") or hasattr(forecaster, "estimate_global")
+    )
+
+    def note_floor_gap(opt: Option) -> None:
+        nonlocal had_missing_floor
+        if contract.has_floor:
+            val = opt.paired_delta if contract.epsilon is not None else opt.utility
+            if val is None and not has_local_or_global_forecaster:
+                had_missing_floor = True
+
+    for j, opt in enumerate(options):
+        if any((opt.tier, x) not in catalog.point for x in current):
+            continue
+        all_actions = []
+        exec_actions = []
+        used = set()
+        groups = catalog.groups.get((opt.tier, opt.structure, opt.k), ())
+        fraction = opt.fallback_probability
+        if opt.structure == "S4":
+            if not catalog.admissions.get("S4"):
+                continue
+            atoms = {}
+            for x in part:
+                c = state.candidates[x]
+                if (
+                    x not in current
+                    or not c.entities
+                    or not all((opt.tier, e) in catalog.entities for e in c.entities)
+                ):
+                    continue
+                used.add(x)
+                for atom in state.score_view.provide(c, opt.tier, catalog):
+                    atoms[atom.key] = atom
+            if not atoms:
+                continue
+            had_covered = True
+            all_actions.extend(atoms.values())
+            exec_atoms = [
+                a for a in atoms.values() if gate_feas.check(a, state, catalog, contract).feasible
+            ]
+            if not exec_atoms:
+                note_floor_gap(opt)
+                continue
+            exec_actions.extend(exec_atoms)
+        elif opt.structure != "S0":
+            sample = [g for g in groups if g.key in catalog.paid and scope.issuperset(g.members)]
+            if sample:
+                baseline = fsum(catalog.point[opt.tier, c].cost for a in sample for c in a.members)
+                fb = fsum(_paid_group_fallback_cost(opt, a, state, catalog) for a in sample)
+                if baseline > 0:
+                    if (fb + fsum(a.cost for a in sample)) / baseline >= exit_ratio:
+                        continue
+                    fraction = fb / baseline
+            raw_groups = []
+            exec_groups = []
+            for a in state.assembler.assemble(current, groups):
+                if a.key in state.requested:
+                    continue
+                res = gate_feas.check(a, state, catalog, contract)
+                if res.reason in (
+                    "already requested",
+                    "no residual",
+                    "singleton or already open",
+                ):
+                    continue
+                raw_groups.append(a)
+                used.update(a.members)
+                if res.feasible:
+                    exec_groups.append(a)
+            if not raw_groups:
+                continue
+            had_covered = True
+            if not exec_groups:
+                note_floor_gap(opt)
+                continue
+            all_actions.extend(raw_groups)
+            exec_actions.extend(exec_groups)
+        else:
+            had_covered = True
+        res_s0 = [catalog.point[opt.tier, x] for x in part if x in current and x not in used]
+        all_actions.extend(res_s0)
+        exec_s0 = [a for a in res_s0 if gate_feas.check(a, state, catalog, contract).feasible]
+        if opt.structure == "S0":
+            if not exec_s0:
+                note_floor_gap(opt)
+                continue
+            exec_actions.extend(exec_s0)
+        else:
+            exec_actions.extend(exec_s0)
+        predictor = predictor_override or ConditionalCost(fraction)
+        cost = fsum(predictor.estimate_incremental(a, state, catalog) for a in all_actions)
+        if opt.structure == "S4":
+            cost += fraction * fsum(catalog.estimate(catalog.point[opt.tier, x]) for x in used)
+        name = f"{bucket}/{j}/{opt.tier}/{opt.structure}/{opt.k}"
+        plan = Plan(name, cost, opt.utility, opt.paired_delta, opt.step_gain, opt.step_cost)
+        if forecaster is not None and hasattr(forecaster, "estimate"):
+            plan = forecaster.estimate(plan, opt, state, catalog, contract)
+            if plan.name != name:
+                raise ValueError("forecaster must preserve plan identity")
+        candidates.append(_BucketCandidate(bucket, bucket_index, j, opt, plan, tuple(exec_actions)))
+
+    return candidates, had_covered, had_missing_floor
+
+
+def _extract_plan_gain_and_cost(plan: Plan, stop_u: float | None) -> tuple[float, float] | None:
+    if plan.step_gain is not None:
+        if not isfinite(plan.step_gain):
+            return None
+        s_cost = plan.cost if plan.step_cost is None else plan.step_cost
+        if not isfinite(s_cost) or s_cost < 0:
+            return None
+        return float(plan.step_gain), float(s_cost)
+    if plan.utility is not None:
+        if not isfinite(plan.utility) or stop_u is None or not isfinite(stop_u):
+            return None
+        if not isfinite(plan.cost) or plan.cost < 0:
+            return None
+        return float(plan.utility - stop_u), float(plan.cost)
+    return None
+
+
+def _select_budget_candidate(
+    entries: list[_BucketCandidate],
+    stop_u: float | None,
+    checker: ConstraintChecker,
+    state,
+    contract,
+    *,
+    valuation_required: bool,
+    allow_full_fit: bool,
+) -> tuple[str, _BucketCandidate | None, Plan | None]:
+    valuation_active = valuation_required or any(
+        e.plan.step_gain is not None or e.plan.utility is not None for e in entries
+    )
+    if not valuation_active:
+        best = min(entries, key=lambda e: (e.plan.cost, e.bucket_index, e.option_index))
+        return "selected", best, best.plan
+
+    valued: list[tuple[_BucketCandidate, float, float]] = []
+    for e in entries:
+        gc = _extract_plan_gain_and_cost(e.plan, stop_u)
+        if gc is None:
+            return "unknown utility", None, None
+        valued.append((e, gc[0], gc[1]))
+
+    improving = [(e, g, c) for e, g, c in valued if g > 1e-15]
+    if not improving:
+        return (
+            "no positive gain",
+            None,
+            Plan("immediate_stop", 0.0, stop_u, step_gain=0.0, step_cost=0.0),
+        )
+
+    if allow_full_fit and all(e.plan.step_gain is None for e, _, _ in improving):
+        fitted = checker.select([e.plan for e, _, _ in improving], state, contract)
+        if fitted is not None:
+            by_name = {e.plan.name: e for e, _, _ in improving}
+            chosen = by_name[fitted.name]
+            return "selected", chosen, fitted
+
+    best_entry, _, _ = max(
+        improving,
+        key=lambda item: (
+            item[1] / max(item[2], 1e-12),
+            item[1],
+            -item[2],
+            -item[0].bucket_index,
+            -item[0].option_index,
+        ),
+    )
+    return "selected", best_entry, best_entry.plan
+
+
+def _select_floor_candidate(
+    entries: list[_BucketCandidate],
+    had_covered: bool,
+    had_missing_floor: bool,
+    checker: ConstraintChecker,
+    state,
+    contract,
+) -> tuple[str, _BucketCandidate | None, Plan | None]:
+    if not had_covered:
+        return "no coverage", None, None
+    plans = [e.plan for e in entries]
+    selected = checker.select(plans, state, contract)
+    if selected is None:
+        unknown = (
+            had_missing_floor
+            or (
+                bool(plans)
+                and any(
+                    (p.utility if contract.epsilon is None else p.paired_delta) is None
+                    for p in plans
+                )
+            )
+            or (not plans and not had_covered)
+        )
+        return ("unknown utility" if unknown else "infeasible"), None, None
+    by_name = {e.plan.name: e for e in entries}
+    return "selected", by_name[selected.name], selected
+
+
+@dataclass(frozen=True)
 class AdaptiveWaveJoint:
     """Reprice remaining bucket schedules using observed fallback cost, not hidden outcomes.
 
@@ -246,208 +504,354 @@ class AdaptiveWaveJoint:
         return self.stop_utility
 
     def propose_wave(self, state, catalog, contract):
-        options = tuple(Option(**o) if isinstance(o, dict) else o for o in self.options)
-        if not options:
-            options = tuple(Option(t) for t in catalog.rates) + tuple(
-                Option(*key) for key in catalog.groups
-            )
-            if catalog.admissions.get("S4"):
-                options += tuple(Option(t, "S4") for t in catalog.rates)
+        options = _resolve_options(self.options, catalog)
         remaining = {x for x, d in state.decisions.items() if d.source == "prior"}
         if not remaining:
             return Proposal(reason="complete")
-        bucket, part = next(
-            (b, ids) for b, ids in state.partitions.items() if remaining.intersection(ids)
+        active = next(
+            (
+                (b_idx, b, ids)
+                for b_idx, (b, ids) in enumerate(state.partitions.items())
+                if remaining.intersection(ids)
+            ),
+            None,
         )
-        scope = set(part)
-        current = remaining.intersection(scope)
+        if active is None:
+            return Proposal(reason="no coverage")
+        b_idx, bucket, part = active
+        current = remaining.intersection(part)
         gate_feas = self.feasibility or getattr(state, "feasibility", None) or ActionFeasibility()
-        schedules = {}
-        plans = []
-        had_covered = False
-        had_missing_floor = False
-
-        def note_floor_gap(opt):
-            nonlocal had_missing_floor
-            if contract.has_floor:
-                val = opt.paired_delta if contract.epsilon is not None else opt.utility
-                if val is None and self.forecaster is None:
-                    had_missing_floor = True
-
-        for j, opt in enumerate(options):
-            if any((opt.tier, x) not in catalog.point for x in current):
-                continue
-            all_actions = []
-            exec_actions = []
-            used = set()
-            groups = catalog.groups.get((opt.tier, opt.structure, opt.k), ())
-            fraction = opt.fallback_probability
-            if opt.structure == "S4":
-                if not catalog.admissions.get("S4"):
-                    continue
-                atoms = {}
-                for x in part:
-                    c = state.candidates[x]
-                    if (
-                        x not in current
-                        or not c.entities
-                        or not all((opt.tier, e) in catalog.entities for e in c.entities)
-                    ):
-                        continue
-                    used.add(x)
-                    for atom in state.score_view.provide(c, opt.tier, catalog):
-                        atoms[atom.key] = atom
-                if not atoms:
-                    continue
-                had_covered = True
-                all_actions.extend(atoms.values())
-                exec_atoms = [
-                    a
-                    for a in atoms.values()
-                    if gate_feas.check(a, state, catalog, contract).feasible
-                ]
-                if not exec_atoms:
-                    note_floor_gap(opt)
-                    continue
-                exec_actions.extend(exec_atoms)
-            elif opt.structure != "S0":
-                sample = [
-                    g for g in groups if g.key in catalog.paid and scope.issuperset(g.members)
-                ]
-                if sample:
-                    baseline = fsum(
-                        catalog.point[opt.tier, c].cost for a in sample for c in a.members
-                    )
-                    fb = fsum(_paid_group_fallback_cost(opt, a, state, catalog) for a in sample)
-                    if baseline > 0:
-                        if (fb + fsum(a.cost for a in sample)) / baseline >= self.exit_ratio:
-                            continue
-                        fraction = fb / baseline
-                raw_groups = []
-                exec_groups = []
-                for a in state.assembler.assemble(current, groups):
-                    if a.key in state.requested:
-                        continue
-                    res = gate_feas.check(a, state, catalog, contract)
-                    if res.reason in ("already requested", "no residual"):
-                        continue
-                    if res.reason == "singleton or already open":
-                        continue
-                    raw_groups.append(a)
-                    used.update(a.members)
-                    if res.feasible:
-                        exec_groups.append(a)
-                if not raw_groups:
-                    continue
-                had_covered = True
-                if not exec_groups:
-                    note_floor_gap(opt)
-                    continue
-                all_actions.extend(raw_groups)
-                exec_actions.extend(exec_groups)
-            else:
-                had_covered = True
-            res_s0 = [catalog.point[opt.tier, x] for x in part if x in current and x not in used]
-            all_actions.extend(res_s0)
-            exec_s0 = [a for a in res_s0 if gate_feas.check(a, state, catalog, contract).feasible]
-            if opt.structure == "S0":
-                if not exec_s0:
-                    note_floor_gap(opt)
-                    continue
-                exec_actions.extend(exec_s0)
-            else:
-                exec_actions.extend(exec_s0)
-            predictor = self.predictor or ConditionalCost(fraction)
-            cost = fsum(predictor.estimate_incremental(a, state, catalog) for a in all_actions)
-            if opt.structure == "S4":
-                cost += fraction * fsum(catalog.estimate(catalog.point[opt.tier, x]) for x in used)
-            name = f"{bucket}/{j}/{opt.tier}/{opt.structure}/{opt.k}"
-            plan = Plan(name, cost, opt.utility, opt.paired_delta, opt.step_gain, opt.step_cost)
-            if self.forecaster is not None:
-                plan = self.forecaster.estimate(plan, opt, state, catalog, contract)
-                if plan.name != name:
-                    raise ValueError("forecaster must preserve plan identity")
-            plans.append(plan)
-            schedules[name] = (opt, exec_actions)
-
-        state.memory["alternatives"] = tuple(plans)
+        entries, had_covered, had_missing_floor = _build_bucket_candidates(
+            bucket,
+            b_idx,
+            part,
+            current,
+            options,
+            state,
+            catalog,
+            contract,
+            gate_feas=gate_feas,
+            predictor_override=self.predictor,
+            forecaster=self.forecaster,
+            exit_ratio=self.exit_ratio,
+        )
+        state.memory["alternatives"] = tuple(e.plan for e in entries)
         stop_u = self._stop_baseline(state, catalog, contract)
 
         if contract.has_floor:
-            selected = self.checker.select(plans, state, contract)
-            if selected is None:
-                unknown = (
-                    had_missing_floor
-                    or (
-                        bool(plans)
-                        and any(
-                            (p.utility if contract.epsilon is None else p.paired_delta) is None
-                            for p in plans
-                        )
-                    )
-                    or (not plans and not had_covered)
-                )
-                if not had_covered:
-                    return Proposal(reason="no coverage")
-                return Proposal(reason="unknown utility" if unknown else "infeasible")
-            opt, actions = schedules[selected.name]
-            state.memory["thresholds"] = opt.thresholds
-            return batch(state, contract, actions, selected.name, selected)
+            status, chosen, plan = _select_floor_candidate(
+                entries, had_covered, had_missing_floor, self.checker, state, contract
+            )
+            if status != "selected" or chosen is None:
+                return Proposal(reason=status)
+            state.memory["thresholds"] = chosen.option.thresholds
+            return batch(state, contract, chosen.exec_actions, plan.name, plan)
 
-        if not plans:
+        if not entries:
             return Proposal(reason="budget exhausted" if had_covered else "no coverage")
 
-        step_scored = [p for p in plans if p.step_gain is not None and isfinite(p.step_gain)]
-        if step_scored:
-            improving = [p for p in step_scored if p.step_gain > 1e-15]
-            if not improving:
+        status, chosen, plan = _select_budget_candidate(
+            entries,
+            stop_u,
+            self.checker,
+            state,
+            contract,
+            valuation_required=self.forecaster is not None and hasattr(self.forecaster, "estimate"),
+            allow_full_fit=True,
+        )
+        if status != "selected" or chosen is None:
+            return Proposal(reason=status, estimate=plan)
+        state.memory["thresholds"] = chosen.option.thresholds
+        return batch(state, contract, chosen.exec_actions, plan.name, plan)
+
+
+@dataclass(frozen=True)
+class GlobalWaveJoint:
+    """Global multi-bucket wave controller with pluggable one-step action valuation."""
+
+    options: tuple[Option, ...] = ()
+    schedule: str = "gain_over_cost"
+    valuer: StepValuer | None = None
+    checker: ConstraintChecker = field(default_factory=QueryConstraints)
+    predictor: CostPredictor | None = None
+    forecaster: PlanForecaster | None = None
+    feasibility: ActionFeasibility | None = None
+    exit_ratio: float = 1.0
+    stop_utility: float | None = 0.0
+
+    def __post_init__(self):
+        if self.schedule not in ("gain_over_cost", "sequential", "round_robin"):
+            raise ValueError(f"unknown schedule {self.schedule!r}")
+
+    def _stop_baseline(self, state, catalog, contract):
+        if self.forecaster is not None and hasattr(self.forecaster, "estimate_stop"):
+            return self.forecaster.estimate_stop(state, catalog, contract)
+        return self.stop_utility
+
+    def _ordered_bucket_indices(self, state) -> list[int]:
+        n_parts = len(state.partitions)
+        if self.schedule == "round_robin" and n_parts > 0:
+            cursor = int(state.memory.get("global_rr_cursor", -1))
+            return [(cursor + 1 + offset) % n_parts for offset in range(n_parts)]
+        return list(range(n_parts))
+
+    def propose_wave(self, state, catalog, contract):
+        options = _resolve_options(self.options, catalog)
+        remaining = {x for x, d in state.decisions.items() if d.source == "prior"}
+        if not remaining:
+            return Proposal(reason="complete")
+        active_parts = [
+            (b_idx, bucket, part, remaining.intersection(part))
+            for b_idx, (bucket, part) in enumerate(state.partitions.items())
+            if remaining.intersection(part)
+        ]
+        if not active_parts:
+            return Proposal(reason="no coverage")
+
+        gate_feas = self.feasibility or getattr(state, "feasibility", None) or ActionFeasibility()
+        by_bucket: dict[int, list[_BucketCandidate]] = {}
+        all_entries: list[_BucketCandidate] = []
+        any_covered = False
+        any_missing_floor = False
+
+        for b_idx, bucket, part, current in active_parts:
+            b_entries, b_cov, b_miss = _build_bucket_candidates(
+                bucket,
+                b_idx,
+                part,
+                current,
+                options,
+                state,
+                catalog,
+                contract,
+                gate_feas=gate_feas,
+                predictor_override=self.predictor,
+                forecaster=self.forecaster,
+                exit_ratio=self.exit_ratio,
+            )
+            by_bucket[b_idx] = b_entries
+            all_entries.extend(b_entries)
+            any_covered = any_covered or b_cov
+            any_missing_floor = any_missing_floor or b_miss
+
+        stop_u = self._stop_baseline(state, catalog, contract)
+
+        if contract.has_floor:
+            if not any_covered:
+                state.memory["alternatives"] = tuple(e.plan for e in all_entries)
+                return Proposal(reason="no coverage")
+            if self.valuer is not None:
+                state.memory["alternatives"] = tuple(e.plan for e in all_entries)
+                return Proposal(reason="unknown utility")
+            has_global_forecaster = self.forecaster is not None and hasattr(
+                self.forecaster, "estimate_global"
+            )
+            if len(state.partitions) > 1 and not has_global_forecaster:
+                state.memory["alternatives"] = tuple(e.plan for e in all_entries)
+                return Proposal(reason="unknown utility")
+
+            floor_entries = all_entries
+            missing_global = False
+            if has_global_forecaster:
+                remapped: list[_BucketCandidate] = []
+                alt_plans: list[Plan] = []
+                for e in all_entries:
+                    g_plan = self.forecaster.estimate_global(
+                        e.plan, e.option, state, catalog, contract
+                    )
+                    if g_plan is None:
+                        missing_global = True
+                        alt_plans.append(
+                            Plan(e.plan.name, e.plan.cost, utility=None, paired_delta=None)
+                        )
+                        continue
+                    if g_plan.name != e.plan.name:
+                        raise ValueError("estimate_global must preserve plan identity")
+                    if not isfinite(g_plan.cost) or g_plan.cost < 0:
+                        raise ValueError("global forecast cost must be finite and non-negative")
+                    alt_plans.append(g_plan)
+                    remapped.append(
+                        _BucketCandidate(
+                            e.bucket,
+                            e.bucket_index,
+                            e.option_index,
+                            e.option,
+                            g_plan,
+                            e.exec_actions,
+                        )
+                    )
+                state.memory["alternatives"] = tuple(alt_plans)
+                floor_entries = remapped
+            else:
+                state.memory["alternatives"] = tuple(e.plan for e in all_entries)
+
+            if self.schedule == "gain_over_cost":
+                status, chosen, plan = _select_floor_candidate(
+                    floor_entries,
+                    any_covered,
+                    missing_global or (not has_global_forecaster and any_missing_floor),
+                    self.checker,
+                    state,
+                    contract,
+                )
+            else:
+                status, chosen, plan = "infeasible", None, None
+                for p_idx in self._ordered_bucket_indices(state):
+                    b_floor = [e for e in floor_entries if e.bucket_index == p_idx]
+                    if not b_floor:
+                        continue
+                    sel = self.checker.select([e.plan for e in b_floor], state, contract)
+                    if sel is not None:
+                        by_name = {e.plan.name: e for e in b_floor}
+                        status, chosen, plan = "selected", by_name[sel.name], sel
+                        break
+                if status != "selected":
+                    plans = [e.plan for e in floor_entries]
+                    unknown = (
+                        missing_global
+                        or (not has_global_forecaster and any_missing_floor)
+                        or (
+                            bool(plans)
+                            and any(
+                                (p.utility if contract.epsilon is None else p.paired_delta) is None
+                                for p in plans
+                            )
+                        )
+                    )
+                    status = "unknown utility" if unknown else "infeasible"
+
+            if status != "selected" or chosen is None:
+                return Proposal(reason=status)
+            if self.schedule == "round_robin":
+                state.memory["global_rr_cursor"] = chosen.bucket_index
+            state.memory["thresholds"] = chosen.option.thresholds
+            return batch(state, contract, chosen.exec_actions, plan.name, plan)
+
+        if not all_entries:
+            state.memory["alternatives"] = ()
+            return Proposal(reason="budget exhausted" if any_covered else "no coverage")
+
+        if self.valuer is not None:
+            action_cands: list[_ActionCandidate] = []
+            action_plans: list[Plan] = []
+            missing_val = False
+            for e in all_entries:
+                for a_idx, act in enumerate(e.exec_actions):
+                    p_name = f"{e.plan.name}/{act.key}"
+                    est = self.valuer.estimate_step(act, state, catalog, contract)
+                    if est is None:
+                        missing_val = True
+                        est_c = catalog.estimate(act)
+                        action_plans.append(Plan(p_name, est_c, step_gain=None, step_cost=est_c))
+                        continue
+                    s_gain, s_cost = est
+                    if not isfinite(s_gain) or not isfinite(s_cost) or s_cost < 0:
+                        missing_val = True
+                        est_c = catalog.estimate(act)
+                        action_plans.append(Plan(p_name, est_c))
+                        continue
+                    a_plan = Plan(
+                        p_name, float(s_cost), step_gain=float(s_gain), step_cost=float(s_cost)
+                    )
+                    action_plans.append(a_plan)
+                    action_cands.append(
+                        _ActionCandidate(
+                            e.bucket_index, e.option_index, a_idx, e.option, act, a_plan
+                        )
+                    )
+            state.memory["alternatives"] = tuple(action_plans)
+            if missing_val:
+                return Proposal(reason="unknown utility")
+            improving_acts = [ac for ac in action_cands if ac.plan.step_gain > 1e-15]
+            if not improving_acts:
                 return Proposal(
                     reason="no positive gain",
                     estimate=Plan("immediate_stop", 0.0, stop_u, step_gain=0.0, step_cost=0.0),
                 )
-            selected = max(
-                improving,
-                key=lambda p: (
-                    p.step_gain / max(p.step_cost if p.step_cost is not None else p.cost, 1e-12),
-                    p.step_gain,
-                    -p.cost,
-                ),
-            )
-            opt, actions = schedules[selected.name]
-            state.memory["thresholds"] = opt.thresholds
-            return batch(state, contract, actions, selected.name, selected)
-
-        selected = self.checker.select(plans, state, contract)
-        if selected is not None:
-            if stop_u is not None and isfinite(stop_u) and selected.utility <= stop_u + 1e-15:
-                return Proposal(
-                    reason="no positive gain",
-                    estimate=Plan("immediate_stop", 0.0, utility=stop_u),
+            if self.schedule == "gain_over_cost":
+                chosen_act = max(
+                    improving_acts,
+                    key=lambda ac: (
+                        ac.plan.step_gain / max(ac.plan.step_cost, 1e-12),
+                        ac.plan.step_gain,
+                        -ac.plan.step_cost,
+                        -ac.bucket_index,
+                        -ac.option_index,
+                        -ac.action_index,
+                    ),
                 )
-            opt, actions = schedules[selected.name]
-            state.memory["thresholds"] = opt.thresholds
-            return batch(state, contract, actions, selected.name, selected)
+            else:
+                chosen_act = None
+                for p_idx in self._ordered_bucket_indices(state):
+                    b_acts = [ac for ac in improving_acts if ac.bucket_index == p_idx]
+                    if b_acts:
+                        chosen_act = max(
+                            b_acts,
+                            key=lambda ac: (
+                                ac.plan.step_gain / max(ac.plan.step_cost, 1e-12),
+                                ac.plan.step_gain,
+                                -ac.plan.step_cost,
+                                -ac.option_index,
+                                -ac.action_index,
+                            ),
+                        )
+                        break
+            assert chosen_act is not None
+            if self.schedule == "round_robin":
+                state.memory["global_rr_cursor"] = chosen_act.bucket_index
+            state.memory["thresholds"] = chosen_act.option.thresholds
+            return Proposal((chosen_act.action,), chosen_act.plan.name, chosen_act.plan)
 
-        scored = [p for p in plans if p.utility is not None and isfinite(p.utility)]
-        if scored:
-            if stop_u is None or not isfinite(stop_u):
-                raise ValueError("tight-budget continuation valuation requires stop_utility")
-            improving = [p for p in scored if p.utility > stop_u + 1e-15]
-            if not improving:
-                return Proposal(
-                    reason="no positive gain",
-                    estimate=Plan("immediate_stop", 0.0, utility=stop_u),
-                )
-            selected = max(
-                improving,
-                key=lambda p: (
-                    (p.utility - stop_u) / max(p.cost, 1e-12),
-                    p.utility - stop_u,
-                    -p.cost,
-                ),
+        has_local_forecaster = self.forecaster is not None and hasattr(self.forecaster, "estimate")
+        state.memory["alternatives"] = tuple(e.plan for e in all_entries)
+        if self.schedule == "gain_over_cost":
+            status, chosen, plan = _select_budget_candidate(
+                all_entries,
+                stop_u,
+                self.checker,
+                state,
+                contract,
+                valuation_required=has_local_forecaster,
+                allow_full_fit=len(state.partitions) == 1,
             )
-        else:
-            selected = min(plans, key=lambda p: p.cost)
-        opt, actions = schedules[selected.name]
-        state.memory["thresholds"] = opt.thresholds
-        return batch(state, contract, actions, selected.name, selected)
+            if status != "selected" or chosen is None:
+                return Proposal(reason=status, estimate=plan)
+            state.memory["thresholds"] = chosen.option.thresholds
+            return batch(state, contract, chosen.exec_actions, plan.name, plan)
+
+        valuation_active = has_local_forecaster or any(
+            e.plan.step_gain is not None or e.plan.utility is not None for e in all_entries
+        )
+        if valuation_active:
+            for e in all_entries:
+                if _extract_plan_gain_and_cost(e.plan, stop_u) is None:
+                    return Proposal(reason="unknown utility")
+
+        last_stop_plan = None
+        for p_idx in self._ordered_bucket_indices(state):
+            b_entries = by_bucket.get(p_idx)
+            if not b_entries:
+                continue
+            status, chosen, plan = _select_budget_candidate(
+                b_entries,
+                stop_u,
+                self.checker,
+                state,
+                contract,
+                valuation_required=valuation_active,
+                allow_full_fit=False,
+            )
+            if status == "selected" and chosen is not None:
+                if self.schedule == "round_robin":
+                    state.memory["global_rr_cursor"] = chosen.bucket_index
+                state.memory["thresholds"] = chosen.option.thresholds
+                return batch(state, contract, chosen.exec_actions, plan.name, plan)
+            if status == "unknown utility":
+                return Proposal(reason="unknown utility")
+            if status == "no positive gain":
+                last_stop_plan = plan
+        return Proposal(
+            reason="no positive gain",
+            estimate=last_stop_plan
+            or Plan("immediate_stop", 0.0, stop_u, step_gain=0.0, step_cost=0.0),
+        )

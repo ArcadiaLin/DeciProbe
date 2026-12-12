@@ -41,6 +41,7 @@ from .layer3.calibration import FrozenPlatt, RawProbability
 from .layer3.gates import ExistenceGate, SelectiveVerifyGate
 from .layer3.policies import (
     AdaptiveWaveJoint,
+    GlobalWaveJoint,
     ProbeThenFreeze,
     StaticGroups,
     StaticS0,
@@ -48,6 +49,7 @@ from .layer3.policies import (
     WavePolicy,
 )
 from .layer3.state import ControllerState
+from .layer3.valuation import PointwiseVOI
 from .layer3.voi import ActionFeasibility, ConditionalCost
 from .registry import Registry
 from .trace_audit import TraceAuditReport, audit_trace
@@ -59,6 +61,8 @@ for component in (
     StaticScore,
     ProbeThenFreeze,
     AdaptiveWaveJoint,
+    GlobalWaveJoint,
+    PointwiseVOI,
     ActionBucketPartition,
     FrozenGroups,
     SinglePartition,
@@ -195,8 +199,10 @@ def _propose_verification(
             )
         )
     exec_keys = committed_keys | {a.key for a in optional_exec}
-    unaffordable = [a for a in state.pending.values() if a.key not in exec_keys]
-    ordered = committed_exec + optional_exec + unaffordable
+    for a in state.pending.values():
+        if a.key not in exec_keys:
+            state.unverified.setdefault(a.members[0], "insufficient balance")
+    ordered = committed_exec + optional_exec
     return Proposal(tuple(ordered[: contract.wave_size]), "pointwise verification")
 
 
@@ -361,15 +367,28 @@ def run(
             reason = "zero limit"
             break
         wave_unfulfilled: list[UnfulfilledCommitment] = []
-        verifying = bool(state.pending)
-        if verifying:
-            proposal = _propose_verification(
+        verifying = False
+        if state.pending:
+            ver_prop = _propose_verification(
                 state, catalog, ledger, contract, verification_order, wave_unfulfilled
             )
+            if ver_prop.actions:
+                proposal = ver_prop
+                verifying = True
+            else:
+                proposal = policy.propose_wave(state, catalog, contract)
         else:
             proposal = policy.propose_wave(state, catalog, contract)
+        if not proposal.actions and wave_unfulfilled:
+            proposal = Proposal(
+                tuple(list(state.pending.values())[: contract.wave_size]),
+                "pointwise verification",
+            )
+            verifying = True
         if not proposal.actions:
             reason = proposal.reason or "complete"
+            if state.pending and reason == "complete":
+                reason = "budget exhausted"
             if reason == "infeasible":
                 state.approved = False
             elif reason == "unknown utility":
@@ -487,7 +506,7 @@ def run(
     feasible = state.approved if contract.has_floor else cost <= contract.budget + 1e-12
     if reason in ("no coverage", "S4 not admitted", "no progress"):
         feasible = False
-    if reason == "budget exhausted" and contract.has_floor:
+    if reason == "unknown utility" or (reason == "budget exhausted" and contract.has_floor):
         feasible = None
     return RunOutcome(
         contract,
@@ -529,7 +548,12 @@ def export_trace(outcome, path):
 def verify_trace(path, policy, bundle, **components):
     """Re-run independently, then compare every wave, including decisions and charges."""
     saved = json.loads(Path(path).read_text(encoding="utf-8"))
-    audit_trace(saved, bundle, curves=components.get("curves"))
+    audit_trace(
+        saved,
+        bundle,
+        curves=components.get("curves"),
+        reservation_mode=components.get("reservation_mode"),
+    )
     args = dict(saved["contract"])
     if args["budget"] is None:
         args["budget"] = float("inf")
