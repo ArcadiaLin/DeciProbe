@@ -2,37 +2,56 @@
 
 ## Project Context
 
-The project, **semantic query optimization**, studies how to optimize semantic
-queries at scale using a cost model grounded in the expected utility and error
-loss of final query results, together with execution resource costs. The objective
-is to maximize expected utility under a resource budget, or net expected utility
-when resource costs are converted into utility units explicitly.
+The project, **semantic query optimization**, studies three-layer physical
+optimization for **Semantic Filter** and two-table **Semantic Join** queries
+(covering both exhaustive and `LIMIT K` queries) within a closed execution space
+built on **Decision Model (DM) primitives** (`noul`, `choice`, `score`) and
+lightweight preprocessing. The primary objective is to maximize the expected
+final-result utility under a hard resource budget (`Cost <= B`), accounting for
+all execution, materialization, property-verification, calibration, audit,
+fallback, and repair work in measured GPU wall-clock seconds.
 
-The research proceeds by constructing candidate physical operators, measuring
-their conditional errors and execution costs, and identifying where they offer
-an advantage over a fixed baseline. For each operator, establish its task and
-input/output contract, structural assumptions, advantage regions, and failure
-boundaries. Explain why it helps, under what workload and resource conditions,
-and whether those conditions can be predicted from observable or estimated
-information. These findings provide the basis for subsequent optimization
-algorithms that select and compose operators.
+Rather than a flat catalog of standalone physical operators, execution is
+organized around a shared `Catalog` and three layers:
+- **Layer 1 (Evidence Representation & Candidate Partitioning)**: constructs
+  evidence views (`RawText`, `ShortText`, `ScoreVec`, `Resolved`) and
+  full-coverage candidate partitions.
+- **Layer 2 (Judgment Execution)**: statelessly executes a batch using a chosen
+  judgment structure and DM tier, returning structured observations, provenance
+  dependencies, residuals, and measured costs.
+- **Layer 3 (Runtime Control)**: stateful wave-based controller managing
+  routing/escalation, relation closure, budget/quota accounting, admission,
+  value-of-information (VOI) verification, calibration, circuit breaking,
+  stopping, and optional selective quality certification.
+
+For each candidate mechanism, establish its layer interface, `Catalog`
+preconditions, advantage regions, and failure boundaries relative to the static
+pointwise DM baseline—and verify whether those regions can be identified from
+observable or paid-probe information with net gain after accounting for
+verification and misadmission costs. Respect the architecture invariants: full
+candidate coverage, full cost accounting, evidence provenance isolation,
+traceable precondition admission, and no online access to ground-truth labels.
 
 Keep the roles of the research elements explicit:
-- Models, interfaces, and their capabilities are given external conditions.
-- Judgment probabilities, conditional error distributions and correlations,
-  fallback rates, and resource consumption are statistics to measure or estimate.
-- Operator selection, composition, information reuse, stopping, and verification
-  are optimization variables.
-- Final-result utility, error loss, and execution costs define the objectives
-  and constraints; local prediction accuracy alone is not the optimization goal.
+- Models, primitive interfaces, and their capabilities are given external
+  conditions (DM tiers `T-Decision-1-{0.8B,2B,4B,9B}` for optimization; Causal LLMs
+  only as external references in premise validation).
+- Calibrated judgment probabilities, conditional error distributions and
+  correlations, group open rates, fallback rates, and measured GPU wall-clock
+  costs are statistics to measure or estimate.
+- View selection, partitioning, judgment structure, model tiering, escalation,
+  verification, stopping, and optional certification are optimization variables.
+- Final-result utility, error loss, budget feasibility, and optional
+  certification risk define the objectives and constraints; local prediction
+  accuracy alone is not the optimization goal.
 
-The research direction is established; particular model formulations and
-optimization algorithms remain subject to design and validation. Consult
-`docs/designs/three-dimensional-semantic-query-optimization.md`
-for the research framework, `docs/designs/prompt_structure.md` for comparable
-input organization and token accounting, `docs/designs/operators/` for individual
-operator designs, and experiment records for supporting evidence. Distinguish
-design hypotheses, agreed decisions, and measured findings.
+The research direction is established; particular model formulations,
+calibration/certification designs, and scheduling policies remain subject to
+validation. Start with `paper/method-narrative-draft.md` as the primary entry
+point for the research narrative, architecture, candidate mechanisms, and
+experimental plan; consult documents under `docs/designs/` and experiment
+records as supporting references when needed. Distinguish design hypotheses,
+agreed decisions, and measured findings.
 
 ## Working Principles for Agents
 
@@ -54,25 +73,30 @@ design hypotheses, agreed decisions, and measured findings.
 
 ## Model Resources and Exploration
 
-Agents should proactively use the available model resources to investigate
-research questions, prototype operators, and test assumptions. Explore different
-models, primitives, and combinations when they can reveal useful quality–cost
-tradeoffs; do not limit candidate designs to the model used by the baseline.
+Within the current research scope, optimizer execution uses local **Decision
+Model (DM)** tiers (`T-Decision-1-{0.8B,2B,4B,9B}`) together with lightweight CPU
+rules or proxy scorers. **Causal LLMs do not enter the optimizer's candidate
+space** (nor are generative LLMs used to rewrite text in Layer 1); Causal LLMs
+are used only as external reference baselines in premise validation (Experiment
+1). Mechanisms depending on cloud-only interfaces or retired models are excluded
+from the main architecture.
 
-- **Local models**: Models available under `/srv/models`. Inspect the actual
-  inventory and supported interfaces before choosing a model or serving setup.
-- **Online models**: LLMs and the Decision Model accessible through the configured
-  Gemini API key. Use the project's existing API configuration and clients to
-  determine available model IDs and capabilities.
-- **Autonomy**: Within the authorized task and budget, choose and combine these
-  resources without requesting permission for each model call or routine model
-  choice. Use them for exploratory comparisons, representation construction,
-  scoring, verification, and other task-relevant mechanisms.
+- **Local models**: Models available under `/srv/models` (with local serving
+  setups under `infra/`). Inspect the actual inventory and supported interfaces
+  before choosing a serving setup.
+- **Online / external reference models**: If an authorized comparison or
+  external-reference task requires an online API (e.g., via configured `.env`
+  keys), keep it strictly separated from the closed DM optimizer pool and
+  explicitly mark it as exploratory or external reference.
+- **Autonomy**: Within the authorized task, model pool, and budget, choose and
+  combine permitted DM tiers, primitives (`noul`, `choice`, `score`), and
+  lightweight preprocessing without requesting permission for routine calls.
 - **Experimental consistency**: Resource availability does not override frozen
-  baselines, gold labels, model pools, or budgets. Distinguish exploratory model
-  choices from formal experiments; agree on changes to frozen configurations
-  before applying them. Record model/version, prompts, inference settings, usage,
-  and costs, including representation construction and verification calls.
+  baselines, gold labels, model pools, or budgets. Distinguish exploratory runs
+  from formal experiments; agree on changes to frozen configurations before
+  applying them. Record model/version, prompts, readout protocol, inference
+  settings, usage, and measured GPU wall-clock costs (including materialization,
+  probing, calibration, audit, fallback, and repair calls).
 - **GPU memory cleanup**: After an experiment or temporary exploration completes,
   fails, or is cancelled, release GPU memory occupied by this project's workloads.
   Stop project-owned model-serving containers and GPU processes, including services
@@ -104,33 +128,44 @@ the user has already explicitly authorized without asking for confirmation again
 
 | Path | Purpose |
 |---|---|
+| `paper/` | Paper drafts; `paper/method-narrative-draft.md` is the primary entry point for the research narrative |
 | `docs/discussions/` | Research discussions and comparisons of approaches |
 | `docs/designs/` | Method, system, evaluation, and prompt designs (including `prompt_structure.md`) |
-| `docs/designs/operators/` | Per-operator detailed design documents (one document per proposed operator) |
+| `docs/designs/operators/` | Historical per-operator design documents (`OP-xx`, now mapped onto the three-layer architecture in `paper/method-narrative-draft.md`) |
 | `docs/experiments/` | Experimental protocols, results, and limitations |
+| `experiments/` | Tracked experiment code, configurations, and analysis scripts |
+| `infra/` | Local model-serving configurations and runtime infrastructure |
 | `references/` | External material metadata and local copies; see its README |
 | `.agents/skills/` | Single source of truth for project skills |
 | `packages/arxiv2md/` | Standalone HTML-to-Markdown tool used for paper close reading |
 
-Create `experiments/`, `system/`, `eval/`, or `paper/` when needed; these names do
-not imply existing implementations. Keep external data, models, caches, and run
-outputs local according to `.gitignore`.
+Create `system/` or `eval/` when needed; these names do not imply existing
+implementations. Keep external data, models, caches, and run outputs (`data/`,
+`cache/`, `runs/`, etc.) local according to `.gitignore`.
 
-## Operator Design and Prompt Conventions
+## Mechanism Design and Prompt Conventions
 
-- **Prompt structure reference**: Whenever designing a physical operator or
-  writing model prompt/API calls (LLM, DM, Reranker, or Embedding), consult
-  `docs/designs/prompt_structure.md` first and organize inputs according to its
-  modular prefix structure (`R/E/U/G`, `P/B/D/O`, `A`) so prefix cache reuse
-  and token costs remain directly comparable with the baseline.
-- **Per-operator design documents**: Record detailed operator proposals under
-  `docs/designs/operators/` with **one document per operator**.
-- **Explicit optimization source vs. baseline**: Every operator design document
-  must explicitly state where its optimization over the baseline comes from
-  (e.g., fewer text transmissions of `[D]`, shared prefix cache reuse, fewer
-  forward passes, amortized row-level representation, early exit/pruning, or
-  model/primitive substitution), along with its structural assumptions,
-  fallback path, and failure boundaries.
+- **Prompt structure reference**: Whenever implementing a DM mechanism or writing
+  model prompts, consult `docs/designs/prompt_structure.md` and follow its
+  modular ordering contract (`R/E/U/G`, `P/B/D/O`, `A`) so inputs remain directly
+  comparable with the baseline. Note that `T-Decision-1` introduces
+  bidirectional attention, so prefix KV-cache reuse and shared-prefix prefill
+  do **not** reduce cost; do not rely on prefix caching as a cost-saving
+  assumption.
+- **Three-layer alignment**: Organize new mechanisms by layer (Layer 1 evidence
+  views/partitioning, Layer 2 stateless judgment structures, Layer 3 stateful
+  runtime control) and register their required `Catalog` preconditions and
+  evidence-provenance contracts as specified in `paper/method-narrative-draft.md`.
+  Treat `docs/designs/operators/` as historical `OP-xx` reference material rather
+  than adding flat, cross-layer operator documents by default.
+- **Explicit optimization source vs. baseline**: Every candidate mechanism must
+  state how it saves measured GPU wall-clock seconds relative to the static
+  pointwise DM baseline—strictly through **fewer forward passes** (e.g., group
+  judging, relation closure, early stopping), **shorter inputs** (e.g.,
+  necessary-condition short views, amortized row-level `score` representations),
+  or **smaller DM tiers** (residual escalation)—along with its `Catalog`
+  preconditions, admission/probing cost, evidence-isolation rules, fallback
+  path, and failure boundaries.
 
 ## References and Evidence
 
