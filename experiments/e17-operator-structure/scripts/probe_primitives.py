@@ -29,9 +29,14 @@ from src import slices as SL  # noqa: E402
 DEFAULT_CONFIG = EXP_DIR / "config" / "default.yaml"
 
 # A tier is judged usable on a primitive only if all four hold.
+# Note on min_label_mass: under T-Decision-1's oss-new256-ascii-v1 single-step readout,
+# raw full-vocabulary mass on New256 option tokens is small even on the validated E16
+# pointwise baseline (measured median label_mass on movie_negative: 0.8B=0.0017,
+# 2B=0.0001, 9B=0.0898) while conditional softmax over label_ids achieves >0.90 AUC.
+# Therefore min_label_mass guards against numerical underflow/zero mass rather than 0.50.
 THRESHOLDS = {
     "max_invalid_rate": 0.02,       # malformed logprob readouts
-    "min_label_mass": 0.50,         # probability mass on the option alphabet
+    "min_label_mass": 1e-5,         # finite non-underflow mass on the option alphabet
     "max_argmax_concentration": 0.95,  # a constant answer is a degenerate readout
     "min_normalized_entropy": 0.05,  # distribution must not be a point mass everywhere
 }
