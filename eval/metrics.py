@@ -64,10 +64,22 @@ class Metrics:
     unjudged: int
 
 
+def _is_complete_reference(outcome: RunOutcome) -> bool:
+    return (
+        outcome.stop_reason == "complete"
+        and not outcome.pending
+        and bool(outcome.decisions)
+        and all(
+            d.source in ("S0", "rule") and d.probability is not None and d.eligible
+            for d in outcome.decisions
+        )
+    )
+
+
 def _tier_matches(expected: str, outcome: RunOutcome) -> bool:
     dispatched = [a for w in outcome.traces for a in w.dispatched]
     if not dispatched:
-        return True
+        return all(d.source == "rule" for d in outcome.decisions) and bool(outcome.decisions)
     if any(a.kind != "S0" for a in dispatched):
         return False
     tiers = {a.tier for a in dispatched}
@@ -86,6 +98,7 @@ def evaluate(
     reference: RunOutcome | None = None,
     proxy: EvalTruth | None = None,
     proxy_reference: RunOutcome | None = None,
+    require_complete_reference: bool = True,
 ):
     q = outcome.contract
     ids = {d.candidate_id for d in outcome.decisions}
@@ -98,6 +111,14 @@ def evaluate(
             or ids != {d.candidate_id for d in ref.decisions}
         ):
             raise ValueError("incompatible reference contract")
+    if (
+        reference is not None
+        and (require_complete_reference or q.epsilon is not None)
+        and not _is_complete_reference(reference)
+    ):
+        raise ValueError("incomplete reference run")
+    if proxy_reference is not None and not _is_complete_reference(proxy_reference):
+        raise ValueError("incomplete proxy_reference run")
     if (
         q.epsilon is not None
         and reference is not None

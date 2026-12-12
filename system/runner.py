@@ -6,7 +6,17 @@ from math import fsum
 from pathlib import Path
 
 from .catalog import BudgetLedger, Catalog
-from .contracts import Decision, Proposal, QueryContract, ReplayBundle, RunOutcome, WaveTrace
+from .contracts import (
+    Decision,
+    Proposal,
+    QueryContract,
+    ReplayBundle,
+    ReservationMode,
+    RunOutcome,
+    UnfulfilledCommitment,
+    VerificationOrder,
+    WaveTrace,
+)
 from .layer1.partitions import (
     ActionBucketPartition,
     FrozenGroups,
@@ -38,8 +48,9 @@ from .layer3.policies import (
     WavePolicy,
 )
 from .layer3.state import ControllerState
-from .layer3.voi import ConditionalCost
+from .layer3.voi import ActionFeasibility, ConditionalCost
 from .registry import Registry
+from .trace_audit import TraceAuditReport, audit_trace
 
 registry = Registry()
 for component in (
@@ -62,23 +73,31 @@ for component in (
     StrictOrderConvolution,
     MarginalAdmission,
     QueryConstraints,
+    ActionFeasibility,
     ConditionalCost,
     ScoreVecView,
 ):
     registry.register(component.__name__, component)
 
 
-def _queue(state, catalog, ledger, cid, tier, parents, source):
+def _enqueue_pending(state, catalog, cid, tier, parents, source):
     action = catalog.point[tier, cid]
     if action.key in catalog.paid:
-        return
+        return None
     for parent in parents:
         state.verify(action, parent)
-    ledger.commit(action.key, catalog.estimate(action))
     state.update(Decision(cid, None, source, parents, False, parents))
+    return action
 
 
-def _apply_group(a, obs, state, catalog, ledger, codec, estimator, s1, s2):
+def _commit_followups(actions, catalog, ledger, reservation_mode: ReservationMode):
+    if reservation_mode == "best_effort":
+        return
+    for p in sorted(actions, key=lambda act: (catalog.estimate(act), act.members[0])):
+        ledger.commit(p.key, catalog.estimate(p))
+
+
+def _apply_group(a, obs, state, catalog, ledger, codec, estimator, s1, s2, reservation_mode):
     thresholds = state.memory.get("thresholds")
     if obs.invalid:
         indices = range(len(a.members))
@@ -90,19 +109,24 @@ def _apply_group(a, obs, state, catalog, ledger, codec, estimator, s1, s2):
         gate = SelectiveVerifyGate(*thresholds) if thresholds and len(thresholds) == 2 else s2
         indices = gate.decide(*codec.decode((obs,)))
     follow = []
+    queued_actions = []
     for j, x in enumerate(a.members):
         point = catalog.point[a.tier, x]
         if point.key in catalog.paid or state.decisions[x].source in ("rule", "S0"):
             continue
         if j in indices:
-            _queue(state, catalog, ledger, x, a.tier, (a.key,), a.kind + ":pending")
+            act = _enqueue_pending(state, catalog, x, a.tier, (a.key,), a.kind + ":pending")
+            if act is not None:
+                queued_actions.append(act)
             follow.append(point.key)
         else:
             state.update(Decision(x, 0.0, a.kind + ":closed", (a.key,), False))
+    _commit_followups(queued_actions, catalog, ledger, reservation_mode)
     state.fallbacks[a.key] = tuple(follow)
 
 
-def _apply_scores(a, state, catalog, ledger, codec, estimator):
+def _apply_scores(a, state, catalog, ledger, codec, estimator, reservation_mode):
+    queued_actions = []
     for cid in a.members:
         if state.decisions[cid].source != "prior":
             continue
@@ -115,12 +139,70 @@ def _apply_scores(a, state, catalog, ledger, codec, estimator):
         obs = tuple(catalog.paid[k] for k in keys)
         p, tie = (None, True) if any(o.invalid for o in obs) else codec.decode(obs)
         if tie:
-            _queue(state, catalog, ledger, cid, a.tier, keys, "S4:pending")
+            act = _enqueue_pending(state, catalog, cid, a.tier, keys, "S4:pending")
+            if act is not None:
+                queued_actions.append(act)
         else:
             state.update(Decision(cid, estimator.estimate(p, a, catalog), "S4", keys))
+    _commit_followups(queued_actions, catalog, ledger, reservation_mode)
 
 
-def _reserve(proposal, state, catalog, ledger, contract, positive):
+def _pending_item_risk(action, state, contract) -> float:
+    cid = action.members[0]
+    p = state.candidates[cid].prior
+    if p is None:
+        p = 0.5
+    r, f, n = contract.weights
+    return min((r + n) * p, f * (1.0 - p))
+
+
+def _propose_verification(
+    state, catalog, ledger, contract, verification_order: VerificationOrder, wave_unfulfilled: list
+) -> Proposal:
+    for act in list(state.pending.values()):
+        if act.key in ledger.committed:
+            prior = ledger.committed[act.key]
+            est = catalog.estimate(act)
+            avail_for = ledger.available + prior
+            if est > avail_for + 1e-12:
+                uf = UnfulfilledCommitment(
+                    act.key,
+                    act.members[0],
+                    prior,
+                    est,
+                    max(0.0, avail_for),
+                    "prediction overspend",
+                )
+                wave_unfulfilled.append(uf)
+                state.unfulfilled.append(uf)
+                state.unverified[act.members[0]] = "prediction overspend"
+                ledger.release(act.key)
+    committed_exec = [a for a in state.pending.values() if a.key in ledger.committed]
+    committed_keys = {a.key for a in committed_exec}
+    optional_exec = [
+        a
+        for a in state.pending.values()
+        if a.key not in committed_keys and catalog.estimate(a) <= ledger.available + 1e-12
+    ]
+    if verification_order == "cheapest_first":
+        optional_exec.sort(key=lambda a: (catalog.estimate(a), a.members[0]))
+    elif verification_order == "gain_per_cost":
+        optional_exec.sort(
+            key=lambda a: (
+                -_pending_item_risk(a, state, contract) / max(catalog.estimate(a), 1e-12),
+                catalog.estimate(a),
+                a.members[0],
+            )
+        )
+    exec_keys = committed_keys | {a.key for a in optional_exec}
+    unaffordable = [a for a in state.pending.values() if a.key not in exec_keys]
+    ordered = committed_exec + optional_exec + unaffordable
+    return Proposal(tuple(ordered[: contract.wave_size]), "pointwise verification")
+
+
+def _reserve(
+    proposal, state, catalog, ledger, contract, feasibility, reservation_mode, wave_unfulfilled
+):
     selected = []
     rejected = []
     covered = set()
@@ -132,39 +214,42 @@ def _reserve(proposal, state, catalog, ledger, contract, positive):
             continue
         if len(selected) >= contract.wave_size:
             break
-        if a.kind == "S4" and not catalog.admissions.get("S4"):
+        if a.kind in ("S1", "S2") and covered.intersection(a.members):
+            rejected.append((a.key, "overlap in wave"))
+            continue
+        prior_commit = ledger.committed.get(a.key, 0.0)
+        res = feasibility.check(
+            a, state, catalog, contract, available=ledger.available, prior_commitment=prior_commit
+        )
+        if res.reason == "S4 not admitted":
             raise PermissionError("S4 not admitted")
-        followup = 0.0
-        if a.kind in ("S1", "S2"):
-            if covered.intersection(a.members):
-                rejected.append((a.key, "overlap in wave"))
-                continue
-            points = [catalog.point[a.tier, x] for x in a.members]
-            fresh = [
-                p
-                for p in points
-                if p.key not in catalog.paid
-                and p.key not in state.pending
-                and state.decisions[p.members[0]].source not in ("rule", "S0")
-            ]
-            known = any(
-                p.key in catalog.paid
-                and (state.decisions[p.members[0]].probability or 0) >= positive
-                and contract.gain(state.decisions[p.members[0]].probability or 0) >= 0
-                for p in points
-            )
-            if not fresh or len(a.members) == 1 or (a.kind == "S1" and known):
-                state.requested.add(a.key)
-                rejected.append(
-                    (a.key, "no residual" if not fresh else "singleton or already open")
+        if res.reason in ("no residual", "singleton or already open"):
+            state.requested.add(a.key)
+            rejected.append((a.key, res.reason))
+            for p in res.fresh_followups:
+                state.pending[p.key] = p
+            _commit_followups(res.fresh_followups, catalog, ledger, reservation_mode)
+            continue
+        if not res.feasible:
+            if prior_commit > 0:
+                uf = UnfulfilledCommitment(
+                    a.key,
+                    a.members[0],
+                    prior_commit,
+                    res.immediate_cost,
+                    max(0.0, ledger.available + prior_commit),
+                    "prediction overspend",
                 )
-                for p in fresh:
-                    state.pending[p.key] = p
-                    ledger.commit(p.key, catalog.estimate(p))
-                continue
-            if a.kind == "S2" and not contract.allow_prior:
-                followup = min(catalog.estimate(p) for p in fresh)
-        if not ledger.reserve(a.key, catalog.estimate(a), followup):
+                wave_unfulfilled.append(uf)
+                state.unfulfilled.append(uf)
+                ledger.release(a.key)
+            if a.key in state.pending and res.reason == "insufficient balance":
+                state.unverified.setdefault(a.members[0], "insufficient balance")
+            rejected.append((a.key, res.reason))
+            continue
+        if not ledger.reserve(a.key, res.immediate_cost, res.commit_cost):
+            if a.key in state.pending:
+                state.unverified.setdefault(a.members[0], "insufficient balance")
             rejected.append((a.key, "insufficient balance"))
             continue
         selected.append(a)
@@ -190,11 +275,16 @@ def run(
     rule_view=None,
     score_view="ScoreVecView",
     positive=0.95,
+    reservation_mode: ReservationMode = "lock_min_followup",
+    verification_order: VerificationOrder = "insertion",
+    feasibility: ActionFeasibility | str | dict | None = None,
     codecs=None,
     forecast=None,
     checker="QueryConstraints",
     curves=None,
 ) -> RunOutcome:
+    if verification_order not in ("insertion", "cheapest_first", "gain_per_cost"):
+        raise ValueError(f"unknown verification_order {verification_order!r}")
     policy = registry.build(policy)
     partitioner = registry.build(partitioner)
     assembler = registry.build(assembler)
@@ -205,6 +295,12 @@ def run(
     combiner = registry.build(combiner)
     score_view = registry.build(score_view)
     checker = registry.build(checker)
+    feas = (
+        registry.build(feasibility)
+        if feasibility is not None
+        else ActionFeasibility(positive=positive, reservation_mode=reservation_mode)
+    )
+    reservation_mode = feas.reservation_mode
     codecs = {
         "S0": S0_Pointwise(),
         "S1": S1_Existence(),
@@ -227,7 +323,7 @@ def run(
         bundle.candidates, {x: dict(c.features) for x, c in items.items()}, catalog
     )
     state = ControllerState(
-        items, partitions, contract.budget, assembler, score_view, estimator, s1, s2
+        items, partitions, contract.budget, assembler, score_view, estimator, s1, s2, feas
     )
     components = tuple(
         (slot, _describe(component))
@@ -238,12 +334,15 @@ def run(
             "estimator": estimator,
             "admission": admission,
             "checker": checker,
+            "feasibility": feas,
+            "reservation_mode": reservation_mode,
+            "verification_order": verification_order,
             "s1": s1,
             "s2": s2,
             "combiner": combiner,
             "backend": backend,
             "rule": rule_view,
-            "positive": positive,
+            "positive": feas.positive,
             "admissions": admissions,
             "calibration": bundle.calibration,
         }.items()
@@ -261,10 +360,11 @@ def run(
         if contract.limit == 0:
             reason = "zero limit"
             break
+        wave_unfulfilled: list[UnfulfilledCommitment] = []
         verifying = bool(state.pending)
         if verifying:
-            proposal = Proposal(
-                tuple(state.pending.values())[: contract.wave_size], "pointwise verification"
+            proposal = _propose_verification(
+                state, catalog, ledger, contract, verification_order, wave_unfulfilled
             )
         else:
             proposal = policy.propose_wave(state, catalog, contract)
@@ -295,7 +395,9 @@ def run(
                 break
             state.approved = True
         before = len(state.requested)
-        actions, rejected = _reserve(proposal, state, catalog, ledger, contract, positive)
+        actions, rejected = _reserve(
+            proposal, state, catalog, ledger, contract, feas, reservation_mode, wave_unfulfilled
+        )
         reserved = ledger.balance
         ledger.dispatch()
         observations = backend.execute(actions) if actions else ()
@@ -303,14 +405,15 @@ def run(
             raise ValueError("backend did not fulfill dispatched wave")
         for a, o in zip(actions, observations, strict=True):
             ledger.settle(a.key, a.cost)
-            ledger.release(a.key)
             catalog.record(o)
             state.requested.add(a.key)
         for a, o in zip(actions, observations, strict=True):
+            ledger.release(a.key)
             codec = codecs[a.kind]
             if a.kind == "S0":
                 cid = a.members[0]
                 parents = state.pop_pending(a.key)
+                state.unverified.pop(cid, None)
                 p = None if o.invalid else estimator.estimate(codec.decode((o,)), a, catalog)
                 state.update(
                     Decision(
@@ -323,9 +426,11 @@ def run(
                     )
                 )
             elif a.kind == "S4":
-                _apply_scores(a, state, catalog, ledger, codec, estimator)
+                _apply_scores(a, state, catalog, ledger, codec, estimator, reservation_mode)
             else:
-                _apply_group(a, o, state, catalog, ledger, codec, estimator, s1, s2)
+                _apply_group(
+                    a, o, state, catalog, ledger, codec, estimator, s1, s2, reservation_mode
+                )
         state.returned = admission.admit(state, contract)
         traces.append(
             WaveTrace(
@@ -344,6 +449,7 @@ def run(
                 state.memory.pop("alternatives", ()),
                 state.memory.get("pilot_ratio"),
                 state.memory.get("thresholds"),
+                tuple(wave_unfulfilled),
             )
         )
         state.updates.clear()
@@ -355,6 +461,28 @@ def run(
                 else "no progress"
             )
             break
+    for act_key, prior in list(ledger.committed.items()):
+        act = catalog.actions[act_key]
+        est = catalog.estimate(act)
+        avail_for = max(0.0, ledger.available + prior)
+        uf_reason = "prediction overspend" if est > avail_for + 1e-12 else f"terminated ({reason})"
+        state.unfulfilled.append(
+            UnfulfilledCommitment(act_key, act.members[0], prior, est, avail_for, uf_reason)
+        )
+        state.unverified.setdefault(act.members[0], uf_reason)
+        ledger.release(act_key)
+    unverified_reasons = tuple(
+        sorted(
+            (
+                act.members[0],
+                state.unverified.get(
+                    act.members[0],
+                    "insufficient balance" if reason == "budget exhausted" else reason,
+                ),
+            )
+            for act in state.pending.values()
+        )
+    )
     cost = fsum(ledger.charges.values())
     feasible = state.approved if contract.has_floor else cost <= contract.budget + 1e-12
     if reason in ("no coverage", "S4 not admitted", "no progress"):
@@ -372,11 +500,13 @@ def run(
         bundle.provenance,
         tuple(state.pending),
         components=components,
+        unfulfilled=tuple(state.unfulfilled),
+        unverified_reasons=unverified_reasons,
     )
 
 
 def _describe(component):
-    if isinstance(component, (dict, tuple, float)) or component is None:
+    if isinstance(component, (dict, tuple, float, str)) or component is None:
         return json.dumps(component, sort_keys=True, default=str)
     if is_dataclass(component):
         return type(component).__name__ + json.dumps(
@@ -399,6 +529,7 @@ def export_trace(outcome, path):
 def verify_trace(path, policy, bundle, **components):
     """Re-run independently, then compare every wave, including decisions and charges."""
     saved = json.loads(Path(path).read_text(encoding="utf-8"))
+    audit_trace(saved, bundle, curves=components.get("curves"))
     args = dict(saved["contract"])
     if args["budget"] is None:
         args["budget"] = float("inf")
@@ -411,3 +542,6 @@ def verify_trace(path, policy, bundle, **components):
     if actual != saved:
         raise ValueError("replay configuration or final outcome differs")
     return fresh
+
+
+__all__ = ["TraceAuditReport", "audit_trace", "export_trace", "registry", "run", "verify_trace"]

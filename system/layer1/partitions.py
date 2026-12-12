@@ -97,6 +97,7 @@ class ZeroBucketPartition(QuantilePartition):
     zero: bool = True
 
 
+@dataclass(frozen=True)
 class LengthComplexityPartition(QuantilePartition):
     feature: str = "__length_complexity__"
 

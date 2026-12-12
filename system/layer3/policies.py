@@ -8,7 +8,7 @@ from typing import Protocol
 from ..contracts import Plan, Proposal
 from .admission import ConstraintChecker, QueryConstraints
 from .gates import ExistenceGate, SelectiveVerifyGate
-from .voi import ConditionalCost, CostPredictor, PlanForecaster
+from .voi import ActionFeasibility, ConditionalCost, CostPredictor, PlanForecaster
 
 
 class WavePolicy(Protocol):
@@ -174,6 +174,8 @@ class Option:
     paired_delta: float | None = None
     fallback_probability: float = 0.25
     thresholds: float | tuple[float, ...] | None = None
+    step_gain: float | None = None
+    step_cost: float | None = None
 
     def __post_init__(self):
         if (
@@ -222,40 +224,26 @@ def _paid_group_fallback_cost(opt, action, state, catalog):
     )
 
 
-def _min_step_cost(actions, state, catalog, contract):
-    for a in actions:
-        if a.key in state.requested:
-            continue
-        cost = catalog.estimate(a)
-        if a.kind in ("S1", "S2"):
-            fresh = [
-                catalog.point[a.tier, x]
-                for x in a.members
-                if catalog.point[a.tier, x].key not in catalog.paid
-                and catalog.point[a.tier, x].key not in state.pending
-                and state.decisions[x].source not in ("rule", "S0")
-            ]
-            if not fresh or len(a.members) == 1:
-                continue
-            if a.kind == "S2" and not contract.allow_prior:
-                cost += min(catalog.estimate(p) for p in fresh)
-        return cost
-    return 0.0
-
-
 @dataclass(frozen=True)
 class AdaptiveWaveJoint:
     """Reprice remaining bucket schedules using observed fallback cost, not hidden outcomes.
 
-    Utility inputs are optional external predictions of the final result for this continuation.
-    Without them only the budget-mode cost heuristic is available.
+    Continuation utilities are evaluated relative to immediate-stop baseline `stop_utility`,
+    preserving translation invariance under common utility shifts.
     """
 
     options: tuple[Option, ...] = ()
     checker: ConstraintChecker = field(default_factory=QueryConstraints)
     predictor: CostPredictor | None = None
     forecaster: PlanForecaster | None = None
+    feasibility: ActionFeasibility | None = None
     exit_ratio: float = 1.0
+    stop_utility: float | None = 0.0
+
+    def _stop_baseline(self, state, catalog, contract):
+        if self.forecaster is not None and hasattr(self.forecaster, "estimate_stop"):
+            return self.forecaster.estimate_stop(state, catalog, contract)
+        return self.stop_utility
 
     def propose_wave(self, state, catalog, contract):
         options = tuple(Option(**o) if isinstance(o, dict) else o for o in self.options)
@@ -273,12 +261,24 @@ class AdaptiveWaveJoint:
         )
         scope = set(part)
         current = remaining.intersection(scope)
+        gate_feas = self.feasibility or getattr(state, "feasibility", None) or ActionFeasibility()
         schedules = {}
         plans = []
+        had_covered = False
+        had_missing_floor = False
+
+        def note_floor_gap(opt):
+            nonlocal had_missing_floor
+            if contract.has_floor:
+                val = opt.paired_delta if contract.epsilon is not None else opt.utility
+                if val is None and self.forecaster is None:
+                    had_missing_floor = True
+
         for j, opt in enumerate(options):
             if any((opt.tier, x) not in catalog.point for x in current):
                 continue
-            actions = []
+            all_actions = []
+            exec_actions = []
             used = set()
             groups = catalog.groups.get((opt.tier, opt.structure, opt.k), ())
             fraction = opt.fallback_probability
@@ -297,9 +297,19 @@ class AdaptiveWaveJoint:
                     used.add(x)
                     for atom in state.score_view.provide(c, opt.tier, catalog):
                         atoms[atom.key] = atom
-                actions.extend(atoms.values())
-                if not actions:
+                if not atoms:
                     continue
+                had_covered = True
+                all_actions.extend(atoms.values())
+                exec_atoms = [
+                    a
+                    for a in atoms.values()
+                    if gate_feas.check(a, state, catalog, contract).feasible
+                ]
+                if not exec_atoms:
+                    note_floor_gap(opt)
+                    continue
+                exec_actions.extend(exec_atoms)
             elif opt.structure != "S0":
                 sample = [
                     g for g in groups if g.key in catalog.paid and scope.issuperset(g.members)
@@ -313,53 +323,131 @@ class AdaptiveWaveJoint:
                         if (fb + fsum(a.cost for a in sample)) / baseline >= self.exit_ratio:
                             continue
                         fraction = fb / baseline
+                raw_groups = []
+                exec_groups = []
                 for a in state.assembler.assemble(current, groups):
-                    if a.key not in state.requested:
-                        actions.append(a)
-                        used.update(a.members)
-                if not actions:
+                    if a.key in state.requested:
+                        continue
+                    res = gate_feas.check(a, state, catalog, contract)
+                    if res.reason in ("already requested", "no residual"):
+                        continue
+                    if res.reason == "singleton or already open":
+                        continue
+                    raw_groups.append(a)
+                    used.update(a.members)
+                    if res.feasible:
+                        exec_groups.append(a)
+                if not raw_groups:
                     continue
-            actions.extend(
-                catalog.point[opt.tier, x] for x in part if x in current and x not in used
-            )
+                had_covered = True
+                if not exec_groups:
+                    note_floor_gap(opt)
+                    continue
+                all_actions.extend(raw_groups)
+                exec_actions.extend(exec_groups)
+            else:
+                had_covered = True
+            res_s0 = [catalog.point[opt.tier, x] for x in part if x in current and x not in used]
+            all_actions.extend(res_s0)
+            exec_s0 = [a for a in res_s0 if gate_feas.check(a, state, catalog, contract).feasible]
+            if opt.structure == "S0":
+                if not exec_s0:
+                    note_floor_gap(opt)
+                    continue
+                exec_actions.extend(exec_s0)
+            else:
+                exec_actions.extend(exec_s0)
             predictor = self.predictor or ConditionalCost(fraction)
-            cost = fsum(predictor.estimate_incremental(a, state, catalog) for a in actions)
+            cost = fsum(predictor.estimate_incremental(a, state, catalog) for a in all_actions)
             if opt.structure == "S4":
                 cost += fraction * fsum(catalog.estimate(catalog.point[opt.tier, x]) for x in used)
             name = f"{bucket}/{j}/{opt.tier}/{opt.structure}/{opt.k}"
-            plan = Plan(name, cost, opt.utility, opt.paired_delta)
+            plan = Plan(name, cost, opt.utility, opt.paired_delta, opt.step_gain, opt.step_cost)
             if self.forecaster is not None:
                 plan = self.forecaster.estimate(plan, opt, state, catalog, contract)
                 if plan.name != name:
                     raise ValueError("forecaster must preserve plan identity")
             plans.append(plan)
-            schedules[name] = (opt, actions)
-        selected = self.checker.select(plans, state, contract)
+            schedules[name] = (opt, exec_actions)
+
         state.memory["alternatives"] = tuple(plans)
-        if selected is None:
-            if contract.has_floor:
-                unknown = not plans or any(
-                    (p.utility if contract.epsilon is None else p.paired_delta) is None
-                    for p in plans
+        stop_u = self._stop_baseline(state, catalog, contract)
+
+        if contract.has_floor:
+            selected = self.checker.select(plans, state, contract)
+            if selected is None:
+                unknown = (
+                    had_missing_floor
+                    or (
+                        bool(plans)
+                        and any(
+                            (p.utility if contract.epsilon is None else p.paired_delta) is None
+                            for p in plans
+                        )
+                    )
+                    or (not plans and not had_covered)
                 )
+                if not had_covered:
+                    return Proposal(reason="no coverage")
                 return Proposal(reason="unknown utility" if unknown else "infeasible")
-            if not plans:
-                return Proposal(reason="no coverage")
-            viable = [
-                p
-                for p in plans
-                if _min_step_cost(schedules[p.name][1], state, catalog, contract)
-                <= state.available + 1e-12
-            ] or plans
-            scored = [p for p in viable if p.utility is not None and isfinite(p.utility)]
-            if scored:
-                u0 = min(0.0, min(p.utility for p in scored))
-                selected = max(
-                    scored,
-                    key=lambda p: ((p.utility - u0) / max(p.cost, 1e-12), p.utility, -p.cost),
+            opt, actions = schedules[selected.name]
+            state.memory["thresholds"] = opt.thresholds
+            return batch(state, contract, actions, selected.name, selected)
+
+        if not plans:
+            return Proposal(reason="budget exhausted" if had_covered else "no coverage")
+
+        step_scored = [p for p in plans if p.step_gain is not None and isfinite(p.step_gain)]
+        if step_scored:
+            improving = [p for p in step_scored if p.step_gain > 1e-15]
+            if not improving:
+                return Proposal(
+                    reason="no positive gain",
+                    estimate=Plan("immediate_stop", 0.0, stop_u, step_gain=0.0, step_cost=0.0),
                 )
-            else:
-                selected = min(viable, key=lambda p: p.cost)
+            selected = max(
+                improving,
+                key=lambda p: (
+                    p.step_gain / max(p.step_cost if p.step_cost is not None else p.cost, 1e-12),
+                    p.step_gain,
+                    -p.cost,
+                ),
+            )
+            opt, actions = schedules[selected.name]
+            state.memory["thresholds"] = opt.thresholds
+            return batch(state, contract, actions, selected.name, selected)
+
+        selected = self.checker.select(plans, state, contract)
+        if selected is not None:
+            if stop_u is not None and isfinite(stop_u) and selected.utility <= stop_u + 1e-15:
+                return Proposal(
+                    reason="no positive gain",
+                    estimate=Plan("immediate_stop", 0.0, utility=stop_u),
+                )
+            opt, actions = schedules[selected.name]
+            state.memory["thresholds"] = opt.thresholds
+            return batch(state, contract, actions, selected.name, selected)
+
+        scored = [p for p in plans if p.utility is not None and isfinite(p.utility)]
+        if scored:
+            if stop_u is None or not isfinite(stop_u):
+                raise ValueError("tight-budget continuation valuation requires stop_utility")
+            improving = [p for p in scored if p.utility > stop_u + 1e-15]
+            if not improving:
+                return Proposal(
+                    reason="no positive gain",
+                    estimate=Plan("immediate_stop", 0.0, utility=stop_u),
+                )
+            selected = max(
+                improving,
+                key=lambda p: (
+                    (p.utility - stop_u) / max(p.cost, 1e-12),
+                    p.utility - stop_u,
+                    -p.cost,
+                ),
+            )
+        else:
+            selected = min(plans, key=lambda p: p.cost)
         opt, actions = schedules[selected.name]
         state.memory["thresholds"] = opt.thresholds
         return batch(state, contract, actions, selected.name, selected)

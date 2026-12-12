@@ -5,6 +5,8 @@ from math import inf, isfinite
 from typing import Literal
 
 Kind = Literal["S0", "S1", "S2", "S4"]
+ReservationMode = Literal["lock_min_followup", "cover_max_branch", "best_effort"]
+VerificationOrder = Literal["insertion", "cheapest_first", "gain_per_cost"]
 
 
 @dataclass(frozen=True)
@@ -105,6 +107,18 @@ class Plan:
     cost: float
     utility: float | None = None
     paired_delta: float | None = None
+    step_gain: float | None = None
+    step_cost: float | None = None
+
+
+@dataclass(frozen=True)
+class UnfulfilledCommitment:
+    action_key: str
+    candidate_id: str
+    committed: float
+    required: float
+    available: float
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -149,6 +163,7 @@ class WaveTrace:
     alternatives: tuple[Plan, ...] = ()
     pilot_ratio: float | None = None
     thresholds: tuple[float, ...] | None = None
+    unfulfilled: tuple[UnfulfilledCommitment, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -164,3 +179,5 @@ class RunOutcome:
     pending: tuple[str, ...] = ()
     budget_mode: str = "replay_estimate"
     components: tuple[tuple[str, str], ...] = ()
+    unfulfilled: tuple[UnfulfilledCommitment, ...] = ()
+    unverified_reasons: tuple[tuple[str, str], ...] = ()

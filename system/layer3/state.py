@@ -15,6 +15,7 @@ class ControllerState:
     estimator: object = None
     s1_gate: object = None
     s2_gate: object = None
+    feasibility: object = None
     decisions: dict[str, Decision] = field(default_factory=dict)
     pending: dict[str, ActionSpec] = field(default_factory=dict)
     parents: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
@@ -26,6 +27,8 @@ class ControllerState:
     fallbacks: dict[str, tuple[str, ...]] = field(default_factory=dict)
     requested: set[str] = field(default_factory=set)
     approved: bool | None = None
+    unfulfilled: list = field(default_factory=list)
+    unverified: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self):
         covered = [x for ids in self.partitions.values() for x in ids]
