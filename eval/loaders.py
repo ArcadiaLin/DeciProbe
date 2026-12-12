@@ -332,3 +332,30 @@ def load_e16_e17_bundle(task_id, split="test", *, root=ROOT, tiers=TIERS, calibr
         provenance=meta,
         bucket_specs=bucket_specs,
     ), truth_for(rows)
+
+
+def load_pair_map(bundle, *, root=ROOT):
+    """Project public self-join endpoints, including S4's internal split by ID."""
+    task = dict(bundle.provenance).get("task", "")
+    base = Path(root) / "e16-bucket-criteria/active_e02_semceb/sample_manifest"
+    if not re.fullmatch(r"semceb_Q\d{3}", task) or task not in {
+        t["id"] for t in json.loads((base / "tasks.json").read_text())
+    }:
+        raise ValueError("expected a SemCEB development manifest")
+    ids = {c.candidate_id for c in bundle.candidates}
+    rows = pq.read_table(
+        base / "items" / f"{task}.parquet",
+        columns=["candidate_id", "left_doc_id", "right_doc_id"],
+    ).to_pylist()
+    pairs = {}
+    for row in rows:
+        cid = str(row["candidate_id"])
+        if cid not in ids:
+            continue
+        endpoints = row["left_doc_id"], row["right_doc_id"]
+        if cid in pairs or None in endpoints:
+            raise ValueError(f"invalid pair for {cid}")
+        pairs[cid] = tuple(map(str, endpoints))
+    if not pairs or pairs.keys() != ids:
+        raise ValueError("incomplete join endpoints")
+    return pairs

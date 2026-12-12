@@ -5,10 +5,10 @@ import pytest
 
 from eval import load_custom_bundle
 from eval.metrics import evaluate, frozen_proxy
-from system.certification import AuditSpec, audit_frozen, count_interval
 from system.contracts import QueryContract
+from system.layer3.certification import AuditSpec, count_interval
 from system.layer3.policies import StaticS0
-from system.runner import run
+from system.runner import audit_frozen, run
 
 
 def make_pair(limit=None):
@@ -77,3 +77,12 @@ def test_time_uniform_coverage_by_exact_binary_permutation_counts():
                     bad += 1
                     break
         assert bad <= delta * total
+
+
+def test_finite_full_domain_can_tighten_when_supply_is_low():
+    b, y, out, ref = make_pair(6)
+    full = audit_frozen(out, b, AuditSpec(full_domain=True))
+    partial = audit_frozen(out, b, AuditSpec())
+    delta = evaluate(out, y, proxy=frozen_proxy(ref)).proxy_delta
+    assert full.lower == full.upper == delta
+    assert partial.lower <= delta <= partial.upper and partial.cost < full.cost

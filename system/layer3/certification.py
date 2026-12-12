@@ -14,10 +14,8 @@ from random import Random
 
 from scipy.stats import hypergeom
 
-from .catalog import BudgetLedger, Catalog
-from .contracts import Observation, RunOutcome
-from .layer2.backends.replay import ReplayBackend
-from .layer3.calibration import FrozenPlatt
+from ..contracts import Observation, RunOutcome
+from .calibration import FrozenPlatt
 
 
 @dataclass(frozen=True)
@@ -32,10 +30,13 @@ class AuditSpec:
     strata: dict[str, str] | None = None
     weights: dict[str, float] | None = None
     max_samples: int | None = None
+    full_domain: bool = False
 
     def __post_init__(self):
         if not 0 < self.delta < 1 or not isfinite(self.epsilon) or self.epsilon < 0:
             raise ValueError("invalid audit tolerance or risk")
+        if self.full_domain and self.target == "soft":
+            raise ValueError("soft certificates use the frozen return set")
         if self.target not in ("hard", "soft") or self.batch_size < 1:
             raise ValueError("invalid target or batch size")
         if self.max_samples is not None and self.max_samples < 0:
@@ -108,10 +109,11 @@ def audit_frozen(
     bundle,
     spec: AuditSpec,
     *,
-    backend=None,
+    backend,
+    ledger,
+    cat,
     estimator=None,
     budget=None,
-    curves=None,
 ) -> Certificate:
     """Audit after freezing. budget is the total query cap, including execution.
 
@@ -124,7 +126,7 @@ def audit_frozen(
     budget = q.budget if budget is None else budget
     if getattr(backend, "budget_mode", "replay_estimate") != outcome.budget_mode:
         raise ValueError("audit and query must use the same cost accounting mode")
-    if outcome.budget_mode == "measured_bounded" and curves:
+    if outcome.budget_mode == "measured_bounded" and cat.curves:
         raise ValueError("cannot replace certified cost bounds")
     if not budget >= 0 or (spec.target == "soft" and k is None):
         raise ValueError("soft certificates need a finite LIMIT and a valid budget")
@@ -139,7 +141,6 @@ def audit_frozen(
         raise ValueError("frozen audit domain mismatch")
     if spec.strata is not None and not domain <= spec.strata.keys():
         raise ValueError("missing sampling stratum")
-    cat = Catalog(bundle.actions, calibration=bundle.calibration, curves=curves)
     estimator = estimator or FrozenPlatt()
     digest = sha256(
         repr(
@@ -153,10 +154,9 @@ def audit_frozen(
                 raise ValueError("incompatible paid audit evidence")
             paid[o.key] = o
     # Keep a separate audit ledger so no audit updates can change the frozen ranking.
-    ledger = BudgetLedger(max(0.0, budget - outcome.cost))
-    backend = backend or ReplayBackend(bundle)
     groups = {}
-    for cid in sorted(domain if k is None else result):
+    full = k is None or spec.full_domain
+    for cid in sorted(domain if full else result):
         name = spec.strata[cid] if spec.strata else "all"
         groups.setdefault(name, []).append(cid)
     sizes = {s: len(g) for s, g in groups.items()}
@@ -164,30 +164,32 @@ def audit_frozen(
     # a binary variable defined on the entire stratum, including its zeros.
     counts = {s: [0, 0, 0] for s in groups}
     draws = []
-    soft = []
+    soft_count = soft_error = 0
     r, f, n = q.weights
     a = r + n
 
     def interval():
         if spec.target == "soft":
             # Missing returned scores lie in [0,1]. Unseen rivals can score at most A.
-            bound = a * (k - len(result)) + (a + f) * (
-                len(result) - len(soft) + fsum(1 - p for p in soft)
-            )
+            bound = a * (k - len(result)) + (a + f) * (len(result) - soft_count + soft_error)
             return -bound, 0.0
-        lo = hi = 0.0
+        fp_lo = fp_hi = miss_lo = miss_hi = 0
         for s, (seen, fp, miss) in counts.items():
             risk = spec.delta / (len(groups) * max(1, seen * (seen + 1)))
-            l, u = count_interval(sizes[s], seen, fp, risk if k is not None else risk / 2)
-            if k is None:
+            l, u = count_interval(sizes[s], seen, fp, risk / 2 if full else risk)
+            fp_lo += l
+            fp_hi += u
+            if full:
                 ml, mu = count_interval(sizes[s], seen, miss, risk / 2)
-                lo += f * l + a * ml
-                hi += f * u + a * mu
-            else:
-                lo += f * l
-                hi += (a + f) * u
+                miss_lo += ml
+                miss_hi += mu
+        if not full:
+            miss_hi = len(domain) - len(result)
+        # min(K,M*) - TP = min(missed positives, K - |R| + FP).
         if k is not None:
-            hi += a * (k - len(result))
+            miss_lo = min(miss_lo, k - len(result) + fp_lo)
+            miss_hi = min(miss_hi, k - len(result) + fp_hi)
+        lo, hi = f * fp_lo + a * miss_lo, f * fp_hi + a * miss_hi
         return -hi, -lo
 
     low, high = interval()
@@ -201,7 +203,7 @@ def audit_frozen(
     def verdict():
         if outcome.stop_reason == "bound violated" or getattr(backend, "breached", False):
             return finish("uncertified", "bound violated")
-        if outcome.cost + fsum(ledger.charges.values()) > budget + 1e-12:
+        if outcome.cost + ledger.balance.settled > budget + 1e-12:
             return finish("uncertified", "overspend")
         if low >= -spec.epsilon:
             return finish("certified", "bound")
@@ -246,7 +248,8 @@ def audit_frozen(
         counts[s][1] += int(cid in result and not positive)
         counts[s][2] += int(cid not in result and positive)
         if spec.target == "soft":
-            soft.append(p)
+            soft_count += 1
+            soft_error += 1 - p
         if len(draws) % spec.batch_size == 0:
             low, high = interval()
             done = verdict()

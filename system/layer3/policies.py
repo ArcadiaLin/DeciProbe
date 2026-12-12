@@ -579,7 +579,18 @@ class GlobalWaveJoint:
     exit_ratio: float = 1.0
     stop_utility: float | None = 0.0
 
+    # Paid direct S0s may compete for a strictly higher tier, never downgrade.
+    upgrade_order: tuple[str, ...] = ()
+    shortlist: int | None = None
+    score_seed_tier: str | None = None
+
     def __post_init__(self):
+        if self.shortlist is not None and self.shortlist < 1:
+            raise ValueError("invalid per-option shortlist")
+        if self.upgrade_order and (
+            self.valuer is None or len(set(self.upgrade_order)) != len(self.upgrade_order)
+        ):
+            raise ValueError("explicit tier order and action valuer required")
         if self.schedule not in ("gain_over_cost", "sequential", "round_robin"):
             raise ValueError(f"unknown schedule {self.schedule!r}")
 
@@ -598,12 +609,27 @@ class GlobalWaveJoint:
     def propose_wave(self, state, catalog, contract):
         options = _resolve_options(self.options, catalog)
         remaining = {x for x, d in state.decisions.items() if d.source == "prior"}
-        if not remaining:
+        upgrades = {}
+        if self.upgrade_order and not contract.has_floor:
+            ranks = {t: j for j, t in enumerate(self.upgrade_order)}
+            for i, d in state.decisions.items():
+                if d.source != "S0":
+                    continue
+                prev = catalog.actions[d.dependencies[0]].tier
+                if prev not in ranks:
+                    continue
+                for j, opt in enumerate(options):
+                    if opt.structure != "S0" or ranks.get(opt.tier, -1) <= ranks[prev]:
+                        continue
+                    p = catalog.point.get((opt.tier, i))
+                    if p and p.key not in state.requested:
+                        upgrades.setdefault(j, {})[i] = p
+        if not remaining and not upgrades:
             return Proposal(reason="complete")
         active_parts = [
             (b_idx, bucket, part, remaining.intersection(part))
             for b_idx, (bucket, part) in enumerate(state.partitions.items())
-            if remaining.intersection(part)
+            if remaining.intersection(part) or upgrades
         ]
         if not active_parts:
             return Proposal(reason="no coverage")
@@ -629,6 +655,18 @@ class GlobalWaveJoint:
                 forecaster=self.forecaster,
                 exit_ratio=self.exit_ratio,
             )
+            for j, choices in upgrades.items():
+                acts = tuple(choices[i] for i in part if i in choices)
+                any_covered |= bool(acts)
+                acts = tuple(
+                    p for p in acts if gate_feas.check(p, state, catalog, contract).feasible
+                )
+                if acts:
+                    opt = options[j]
+                    plan = Plan(
+                        f"{bucket}/{j}/{opt.tier}/upgrade", fsum(catalog.estimate(p) for p in acts)
+                    )
+                    b_entries.append(_BucketCandidate(bucket, b_idx, j, opt, plan, acts))
             by_bucket[b_idx] = b_entries
             all_entries.extend(b_entries)
             any_covered = any_covered or b_cov
@@ -640,7 +678,7 @@ class GlobalWaveJoint:
             if not any_covered:
                 state.memory["alternatives"] = tuple(e.plan for e in all_entries)
                 return Proposal(reason="no coverage")
-            if self.valuer is not None:
+            if self.valuer is not None and self.forecaster is None:
                 state.memory["alternatives"] = tuple(e.plan for e in all_entries)
                 return Proposal(reason="unknown utility")
             has_global_forecaster = self.forecaster is not None and hasattr(
@@ -732,13 +770,45 @@ class GlobalWaveJoint:
             return Proposal(reason="budget exhausted" if any_covered else "no coverage")
 
         if self.valuer is not None:
+            # Optional paid pilot. A shared two-entity comparison needs a first
+            # atom before any one-step action can complete the pair.
+            tier = self.score_seed_tier
+            if tier and not state.memory.get("score_seed_done"):
+                state.memory["score_seed_done"] = True
+                if not any(
+                    catalog.actions[k].kind == "S4" and catalog.actions[k].tier == tier
+                    for k in catalog.paid
+                ):
+                    for entry in all_entries:
+                        if entry.option.structure != "S4" or entry.option.tier != tier:
+                            continue
+                        for atom in entry.exec_actions:
+                            if atom.kind != "S4":
+                                continue
+                            for i in atom.members:
+                                c = state.candidates[i]
+                                if (
+                                    i in remaining
+                                    and atom.entity_key in c.entities
+                                    and len(set(c.entities)) == 2
+                                    and all((tier, e) in catalog.entities for e in c.entities)
+                                    and sum(
+                                        catalog.estimate(catalog.entities[tier, e])
+                                        for e in c.entities
+                                    )
+                                    <= state.available + 1e-12
+                                ):
+                                    return Proposal((atom,), "S4 seed pilot")
             action_cands: list[_ActionCandidate] = []
             action_plans: list[Plan] = []
             missing_val = False
             for e in all_entries:
-                for a_idx, act in enumerate(e.exec_actions):
+                for a_idx, act in enumerate(e.exec_actions[: self.shortlist]):
                     p_name = f"{e.plan.name}/{act.key}"
-                    est = self.valuer.estimate_step(act, state, catalog, contract)
+                    if hasattr(self.valuer, "estimate_option"):
+                        est = self.valuer.estimate_option(act, e.option, state, catalog, contract)
+                    else:
+                        est = self.valuer.estimate_step(act, state, catalog, contract)
                     if est is None:
                         missing_val = True
                         est_c = catalog.estimate(act)
@@ -768,11 +838,17 @@ class GlobalWaveJoint:
                     reason="no positive gain",
                     estimate=Plan("immediate_stop", 0.0, stop_u, step_gain=0.0, step_cost=0.0),
                 )
+
+            def priority(ac):
+                if getattr(self.valuer, "mode", None) == "risk":
+                    return ac.plan.step_gain
+                return ac.plan.step_gain / max(ac.plan.step_cost, 1e-12)
+
             if self.schedule == "gain_over_cost":
                 chosen_act = max(
                     improving_acts,
                     key=lambda ac: (
-                        ac.plan.step_gain / max(ac.plan.step_cost, 1e-12),
+                        priority(ac),
                         ac.plan.step_gain,
                         -ac.plan.step_cost,
                         -ac.bucket_index,
@@ -788,7 +864,7 @@ class GlobalWaveJoint:
                         chosen_act = max(
                             b_acts,
                             key=lambda ac: (
-                                ac.plan.step_gain / max(ac.plan.step_cost, 1e-12),
+                                priority(ac),
                                 ac.plan.step_gain,
                                 -ac.plan.step_cost,
                                 -ac.option_index,

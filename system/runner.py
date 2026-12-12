@@ -36,9 +36,21 @@ from .layer2.structures import (
     S4_Score1D,
     StrictOrderConvolution,
 )
-from .layer3.admission import MarginalAdmission, QueryConstraints
+from .layer3 import certification
+from .layer3.admission import FixedCutoffAdmission, MarginalAdmission, QueryConstraints
+from .layer3.baselines import (
+    BandCascade,
+    ProbeSelectFreeze,
+    ProxyCascade,
+    QuotaScan,
+    TierFirstThenStructure,
+)
 from .layer3.calibration import FrozenPlatt, RawProbability
+from .layer3.closure import ClosureSpec
+from .layer3.controls import AdmissionSpec, ControlRuntime, RuntimeControls, SpotAuditSpec
+from .layer3.forecast import EmpiricalForecast, EmpiricalVOI
 from .layer3.gates import ExistenceGate, SelectiveVerifyGate
+from .layer3.online import CrossPartitionPolicy, IPWPlattEstimator, OnlineCalibrationPolicy
 from .layer3.policies import (
     AdaptiveWaveJoint,
     GlobalWaveJoint,
@@ -56,6 +68,20 @@ from .trace_audit import TraceAuditReport, audit_trace
 
 registry = Registry()
 for component in (
+    EmpiricalForecast,
+    EmpiricalVOI,
+    BandCascade,
+    ProxyCascade,
+    QuotaScan,
+    ProbeSelectFreeze,
+    TierFirstThenStructure,
+    AdmissionSpec,
+    ClosureSpec,
+    RuntimeControls,
+    CrossPartitionPolicy,
+    IPWPlattEstimator,
+    OnlineCalibrationPolicy,
+    SpotAuditSpec,
     StaticS0,
     StaticGroups,
     StaticScore,
@@ -75,6 +101,7 @@ for component in (
     FrozenPlatt,
     RawProbability,
     StrictOrderConvolution,
+    FixedCutoffAdmission,
     MarginalAdmission,
     QueryConstraints,
     ActionFeasibility,
@@ -288,6 +315,7 @@ def run(
     forecast=None,
     checker="QueryConstraints",
     curves=None,
+    controls=None,
 ) -> RunOutcome:
     if verification_order not in ("insertion", "cheapest_first", "gain_per_cost"):
         raise ValueError(f"unknown verification_order {verification_order!r}")
@@ -298,9 +326,19 @@ def run(
     s2 = registry.build(s2_gate)
     estimator = registry.build(estimator)
     admission = registry.build(admission)
+    if (
+        isinstance(policy, QuotaScan)
+        and policy.stopping == "heuristic"
+        and policy.threshold > 0
+        and type(admission) is MarginalAdmission
+    ):
+        admission = FixedCutoffAdmission(policy.threshold)
     combiner = registry.build(combiner)
     score_view = registry.build(score_view)
     checker = registry.build(checker)
+    controls = registry.build(controls)
+    if isinstance(controls, dict):
+        controls = RuntimeControls(**controls)
     feas = (
         registry.build(feasibility)
         if feasibility is not None
@@ -357,11 +395,23 @@ def run(
         }.items()
     )
     traces = []
+    state.memory["score_decoder"] = codecs["S4"]
+    runtime = None
+    if controls is not None:
+        runtime = ControlRuntime(controls, state, catalog, contract, estimator, codecs)
+        runtime.initialize()
+        components += (("controls", _describe(controls)),)
+
+    def materialize(a):
+        _apply_scores(a, state, catalog, ledger, codecs["S4"], estimator, reservation_mode)
+
     if rule_view:
         for c in bundle.candidates:
             d = rule_view.provide(c, None, catalog)
             if d is not None:
                 state.update(d)
+    if hasattr(policy, "prepare"):
+        policy.prepare(state, catalog, contract)
     state.returned = admission.admit(state, contract)
     reason = "complete"
     while True:
@@ -370,7 +420,10 @@ def run(
             reason = "zero limit"
             break
         wave_unfulfilled: list[UnfulfilledCommitment] = []
+        if runtime:
+            runtime.refresh_before_wave(ledger, materialize)
         verifying = False
+        proposal = None
         if state.pending:
             ver_prop = _propose_verification(
                 state, catalog, ledger, contract, verification_order, wave_unfulfilled
@@ -378,10 +431,18 @@ def run(
             if ver_prop.actions:
                 proposal = ver_prop
                 verifying = True
-            else:
-                proposal = policy.propose_wave(state, catalog, contract)
-        else:
-            proposal = policy.propose_wave(state, catalog, contract)
+        if proposal is None and runtime:
+            proposal = runtime.propose_control_wave(ledger, materialize)
+        if proposal is None:
+            if runtime:
+                state.memory["active_closure"] = (
+                    runtime.closure_engine if runtime.closure_active else None
+                )
+            proposal = (
+                runtime.propose_policy_wave(policy)
+                if runtime
+                else policy.propose_wave(state, catalog, contract)
+            )
         if not proposal.actions and wave_unfulfilled:
             proposal = Proposal(
                 tuple(list(state.pending.values())[: contract.wave_size]),
@@ -401,7 +462,8 @@ def run(
         if (
             contract.has_floor
             and not verifying
-            and (state.wave == 0 or proposal.estimate is not None)
+            and not (runtime and runtime.wave_purpose in ("probe", "audit", "repair"))
+            and (state.approved is None or proposal.estimate is not None)
         ):
             value = (
                 None
@@ -437,6 +499,10 @@ def run(
             if a.kind == "S0":
                 cid = a.members[0]
                 parents = state.pop_pending(a.key)
+                if runtime:
+                    parents = tuple(
+                        sorted(set(parents) | set(runtime.trigger_parents.pop(a.key, ())))
+                    )
                 state.unverified.pop(cid, None)
                 p = None if o.invalid else estimator.estimate(codec.decode((o,)), a, catalog)
                 state.update(
@@ -450,11 +516,18 @@ def run(
                     )
                 )
             elif a.kind == "S4":
-                _apply_scores(a, state, catalog, ledger, codec, estimator, reservation_mode)
+                if runtime and runtime.defer_s4_materialization:
+                    runtime.note_deferred_s4(a.key)
+                else:
+                    materialize(a)
             else:
                 _apply_group(
                     a, o, state, catalog, ledger, codec, estimator, s1, s2, reservation_mode
                 )
+        if hasattr(policy, "after_wave"):
+            policy.after_wave(state, catalog, contract)
+        if runtime:
+            runtime.on_wave_settled(proposal, actions, ledger, materialize)
         state.returned = admission.admit(state, contract)
         traces.append(
             WaveTrace(
@@ -474,6 +547,8 @@ def run(
                 state.memory.get("pilot_ratio"),
                 state.memory.get("thresholds"),
                 tuple(wave_unfulfilled),
+                purpose=runtime.wave_purpose if runtime else "",
+                control_log=tuple(runtime.wave_log) if runtime else (),
             )
         )
         state.updates.clear()
@@ -498,26 +573,31 @@ def run(
         )
         state.unverified.setdefault(act.members[0], uf_reason)
         ledger.release(act_key)
-    unverified_reasons = tuple(
-        sorted(
-            (
-                act.members[0],
-                state.unverified.get(
-                    act.members[0],
-                    "insufficient balance" if reason == "budget exhausted" else reason,
-                ),
-            )
-            for act in state.pending.values()
+    unresolved = dict(state.unverified)
+    for act in state.pending.values():
+        unresolved.setdefault(
+            act.members[0], "insufficient balance" if reason == "budget exhausted" else reason
         )
-    )
+    unverified_reasons = tuple(sorted(unresolved.items()))
     cost = fsum(ledger.charges.values())
     feasible = state.approved if contract.has_floor else cost <= contract.budget + 1e-12
     if reason in ("no coverage", "S4 not admitted", "no progress", "bound violated"):
         feasible = False
     if reason == "unknown utility" or (reason == "budget exhausted" and contract.has_floor):
         feasible = None
+    if "calibration_records" in state.memory:
+        components += (
+            (
+                "calibration_records",
+                json.dumps(
+                    [asdict(r) for r in state.memory["calibration_records"]], sort_keys=True
+                ),
+            ),
+        )
     if callable(getattr(backend, "provenance", None)):
         components += backend.provenance()
+    if runtime:
+        components += (("control_stats", json.dumps(runtime.summary(ledger), sort_keys=True)),)
     return RunOutcome(
         contract,
         state.returned,
@@ -532,6 +612,23 @@ def run(
         components=components,
         unfulfilled=tuple(state.unfulfilled),
         unverified_reasons=unverified_reasons,
+    )
+
+
+def audit_frozen(outcome, bundle, spec, *, backend=None, estimator=None, budget=None, curves=None):
+    """Audit an immutable selection with a separate ledger for its residual budget."""
+    total = outcome.contract.budget if budget is None else budget
+    catalog = Catalog(bundle.actions, calibration=bundle.calibration, curves=curves)
+    ledger = BudgetLedger(max(0.0, total - outcome.cost))
+    return certification.audit_frozen(
+        outcome,
+        bundle,
+        spec,
+        cat=catalog,
+        ledger=ledger,
+        backend=backend if backend is not None else ReplayBackend(bundle),
+        estimator=estimator,
+        budget=total,
     )
 
 
@@ -579,4 +676,12 @@ def verify_trace(path, policy, bundle, **components):
     return fresh
 
 
-__all__ = ["TraceAuditReport", "audit_trace", "export_trace", "registry", "run", "verify_trace"]
+__all__ = [
+    "TraceAuditReport",
+    "audit_frozen",
+    "audit_trace",
+    "export_trace",
+    "registry",
+    "run",
+    "verify_trace",
+]

@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from math import fsum, isfinite
 from typing import Protocol
 
@@ -46,6 +47,22 @@ class MarginalAdmission:
             if contract.gain(d.probability) >= -1e-15:
                 order.append((-d.probability, cid))
         return tuple(x for _, x in sorted(order)[: contract.limit])
+
+
+@dataclass(frozen=True)
+class FixedCutoffAdmission(MarginalAdmission):
+    threshold: float
+
+    def __post_init__(self):
+        if not 0 <= self.threshold <= 1:
+            raise ValueError("invalid fixed threshold")
+
+    def admit(self, state, contract):
+        return tuple(
+            i
+            for i in super().admit(state, contract)
+            if state.decisions[i].probability >= self.threshold
+        )
 
 
 class ConstraintChecker(Protocol):

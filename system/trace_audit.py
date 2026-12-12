@@ -194,6 +194,7 @@ def audit_trace(
     paid_keys: set[str] = set()
     requested_keys: set[str] = set()
     paid_charges: list[float] = []
+    spent = 0.0
     predicted_total = 0.0
     s4_entities_seen: set[tuple[str, str]] = set()
 
@@ -204,10 +205,7 @@ def audit_trace(
 
     def available_budget(new_map: dict[str, float] | None = None) -> float:
         return (
-            contract.budget
-            - fsum(paid_charges)
-            - fsum(committed_map.values())
-            - fsum((new_map or {}).values())
+            contract.budget - spent - fsum(committed_map.values()) - fsum((new_map or {}).values())
         )
 
     def commit_followups(follow_specs: list[Any], new_map: dict[str, float] | None = None) -> None:
@@ -296,7 +294,7 @@ def audit_trace(
         if len(dispatched) != len(observations):
             raise ValueError(f"wave[{idx}] observation count mismatch")
 
-        prior_settled = fsum(paid_charges)
+        prior_settled = spent
         expected_wave_unfulfilled: list[tuple[str, str, float, float]] = []
 
         # Step A: Start-of-wave overspend check on existing committed pending verifications
@@ -475,6 +473,7 @@ def audit_trace(
             requested_keys.add(key)
             actual = obs_by_key[spec.key].card_seconds
             paid_charges.append(spec.cost if actual is None else actual)
+            spent += paid_charges[-1]
 
         # Index wave updates and validate no group closure overwrites an established S0/rule
         updates_by_cid: dict[str, dict[str, Any]] = {}
@@ -537,6 +536,28 @@ def audit_trace(
                             queued_specs.append(pt)
                 commit_followups(queued_specs)
 
+        # Deferred S4 atoms can first become usable on the paid admission wave.
+        for cid, u in updates_by_cid.items():
+            if u["source"] != "S4:pending" or cid in consumed_pending_updates:
+                continue
+            dep = tuple(u["dependencies"])
+            if (
+                w.get("purpose") != "probe"
+                or not dep
+                or any(
+                    k not in paid_keys
+                    or actions_by_key[k].kind != "S4"
+                    or cid not in actions_by_key[k].members
+                    for k in dep
+                )
+            ):
+                raise ValueError("unsupported deferred materialization")
+            pt = point_by_tier_cid[actions_by_key[dep[0]].tier, cid]
+            if pt.key not in pending_order and pt.key not in paid_keys:
+                pending_order.append(pt.key)
+                commit_followups([pt])
+            consumed_pending_updates.add(cid)
+
         # Apply and validate all candidate updates in wave[idx]
         for cid, u in updates_by_cid.items():
             prev = decisions[cid]
@@ -577,6 +598,26 @@ def audit_trace(
                         raise ValueError(
                             f"wave[{idx}] invalid or unseparated triggered_by {t_key} on {cid}"
                         )
+            elif src.startswith("closure:"):
+                if (
+                    src not in ("closure:equivalence", "closure:strict_order")
+                    or prev["source"] in ("rule", "S0", "invalid")
+                    or not deps
+                    or trig != deps
+                    or prob not in (0.0, 1.0)
+                    or not elig
+                    or any(k not in paid_keys or actions_by_key[k].kind != "S0" for k in deps)
+                ):
+                    raise ValueError(f"wave[{idx}] unsupported closure evidence on {cid}")
+            elif src == "prior" and trig:
+                if (
+                    not elig
+                    or deps
+                    or prob != candidates[cid].prior
+                    or any(k not in paid_keys for k in trig)
+                    or prev["source"] == "rule"
+                ):
+                    raise ValueError(f"wave[{idx}] invalid rollback on {cid}")
             elif src in ("proxy", "prior"):
                 check_screening(u, prev, paid_keys)
             elif src == "invalid":
@@ -594,13 +635,27 @@ def audit_trace(
                     raise ValueError(f"wave[{idx}] S4 decision on {cid} has invalid deps/triggers")
                 if prob is None or not (0.0 <= float(prob) <= 1.0) or not elig:
                     raise ValueError(f"wave[{idx}] invalid S4 probability/eligibility on {cid}")
+                if (
+                    any(k not in paid_keys for k in deps)
+                    or tuple(actions_by_key[k].entity_key for k in deps)
+                    != tuple(dict.fromkeys(ents))
+                    or len({actions_by_key[k].tier for k in deps}) != 1
+                ):
+                    raise ValueError(f"wave[{idx}] S4 entity coverage mismatch on {cid}")
                 for d_key in deps:
                     if d_key not in paid_keys or actions_by_key[d_key].kind != "S4":
                         raise ValueError(
                             f"wave[{idx}] S4 decision on {cid} references unpaid entity"
                         )
             elif src in ("S1:closed", "S2:closed"):
-                if len(deps) != 1 or deps[0] not in paid_keys or prob != 0.0 or elig:
+                if (
+                    len(deps) != 1
+                    or deps[0] not in paid_keys
+                    or prob != 0.0
+                    or elig
+                    or actions_by_key[deps[0]].kind != src[:2]
+                    or cid not in actions_by_key[deps[0]].members
+                ):
                     raise ValueError(f"wave[{idx}] malformed {src} decision on {cid}")
             elif src in ("S1:pending", "S2:pending", "S4:pending"):
                 if (
@@ -626,7 +681,7 @@ def audit_trace(
 
         # Verify post-wave Balance snapshot (`w["settled"]`), pending queue, and wave unfulfilled
         set_bal = w["settled"]
-        expected_settled = fsum(paid_charges)
+        expected_settled = spent
         expected_set_committed = fsum(committed_map.values())
         if not isclose(set_bal["settled"], expected_settled, rel_tol=1e-12, abs_tol=1e-12):
             raise ValueError(
