@@ -114,6 +114,8 @@ def replay_arrays(rows, tier, task_models, s0, rate0, rate_s, obj, structure, gr
                 pred = [int(prob >= tau)]
                 confidence = abs(prob - tau)
                 missing = bool(r.get("residual", False))
+        ek = r.get("entity_keys") if not grouped else None
+        has_dyadic = isinstance(ek, list) and len(ek) == 2
         for i, cid in enumerate(members):
             base = s0[tier, task, str(cid)]
             p0 = float(C.apply_platt(C._logit([base["prob_true"]]), task_models[tier, task])[0])
@@ -125,6 +127,8 @@ def replay_arrays(rows, tier, task_models, s0, rate0, rate_s, obj, structure, gr
             data["c0"].append(C.item_card_ms(base["prompt_tokens"], rate0))
             data["cost"].append(structure_cost / size)
             data["clusters"].append(r["shared_group_id"] if grouped else str(r["group_id"]))
+            data["entity_left"].append(str(ek[0]) if has_dyadic else "")
+            data["entity_right"].append(str(ek[1]) if has_dyadic else "")
             data["id"].append((task, str(cid)))
             data["forced"].append(missing)
             data["only"].append(key.startswith("only_"))
@@ -132,6 +136,22 @@ def replay_arrays(rows, tier, task_models, s0, rate0, rate_s, obj, structure, gr
             data["p_any_pos"].append(p_any_pos)
             data["confidence"].append(confidence)
     return {k: np.asarray(v) for k, v in data.items()}
+
+
+def _run_paired_bootstrap(
+    item_meta: dict[str, np.ndarray],
+    val_a: np.ndarray,
+    val_b: np.ndarray,
+    n_boot: int,
+    alpha: float,
+    seed: int,
+) -> tuple[dict[str, float], str]:
+    """Use dyadic entity-level bootstrap on self-join pair slices, else one-way cluster."""
+    el = item_meta.get("entity_left")
+    er = item_meta.get("entity_right")
+    if el is not None and er is not None and len(el) and bool(el[0]) and bool(set(el) & set(er)):
+        return C.paired_dyadic_bootstrap(el, er, val_a, val_b, n_boot, alpha, seed), "dyadic_entity"
+    return C.paired_cluster_bootstrap(item_meta["clusters"], val_a, val_b, n_boot, alpha, seed), "one_way_cluster"
 
 
 def execute(data, structure, param):
@@ -354,7 +374,11 @@ def evaluate(cfg: dict[str, Any], run_dir: Path) -> dict[str, Any]:
                     n0 = (a["u0"] - lam*a["c0"]) * n/denom
                     ns = (u - lam*c) * n/denom
                     nets[t] = {"n0": n0, "nS": ns}
-                    items[t] = {"clusters": a["clusters"]}
+                    items[t] = {
+                        "clusters": a["clusters"],
+                        "entity_left": a["entity_left"],
+                        "entity_right": a["entity_right"],
+                    }
                     info = {"structure": structure, "task_id": task, "family": task.split("_")[0],
                             "bucket_id": bucket, "k": k, "tier": t, "objective": name,
                             "score_regime": score_regime, "split_scheme": split_scheme}
@@ -369,9 +393,12 @@ def evaluate(cfg: dict[str, Any], run_dir: Path) -> dict[str, Any]:
                                "cost_ratio": c.sum()/max(1e-12, a["c0"].sum())}
                     results[split].append(metrics)
                     if split == "test" and known:
-                        bs = C.paired_cluster_bootstrap(a["clusters"], ns, n0, cfg["statistics"]["n_boot"],
-                                                        cfg["statistics"]["alpha"], cfg["seed"])
+                        bs, bs_scheme = _run_paired_bootstrap(
+                            items[t], ns, n0, cfg["statistics"]["n_boot"],
+                            cfg["statistics"]["alpha"], cfg["seed"],
+                        )
                         results["q1"].append({**info, "delta_net": bs["diff"], **bs,
+                                              "bootstrap_scheme": bs_scheme,
                                               "delta_u": (u-a["u0"]).sum()/denom,
                                               "delta_cost_ms": (c-a["c0"]).mean(),
                                               "lambda": lam, "lambda_source": source,
@@ -399,12 +426,12 @@ def _interaction_contrasts(
     not the argmax, because an argmax flip on its own carries no uncertainty.
     """
     out: list[dict[str, Any]] = []
-    clusters = tier_items[tiers[0]]["clusters"]
+    item_meta = tier_items[tiers[0]]
     for i, A in enumerate(tiers):
         for B in tiers[i + 1 :]:
             a = nets[A]["nS"] - nets[B]["nS"]
             b = nets[A]["n0"] - nets[B]["n0"]
-            bs = C.paired_cluster_bootstrap(clusters, a, b, n_boot, alpha, seed)
+            bs, bs_scheme = _run_paired_bootstrap(item_meta, a, b, n_boot, alpha, seed)
             best_s0 = max(tiers, key=lambda t: float(nets[t]["n0"].mean()))
             best_st = max(tiers, key=lambda t: float(nets[t]["nS"].mean()))
             out.append({
@@ -413,6 +440,7 @@ def _interaction_contrasts(
                 "tier_a": A, "tier_b": B,
                 "interaction": bs["diff"], "ci_lo": bs["ci_lo"], "ci_hi": bs["ci_hi"],
                 "p_two_sided": bs["p_two_sided"],
+                "bootstrap_scheme": bs_scheme,
                 "significant": bool(bs["ci_lo"] > 0 or bs["ci_hi"] < 0),
                 "best_tier_s0": best_s0, "best_tier_struct": best_st,
                 "argmax_flipped": bool(best_s0 != best_st),
@@ -480,18 +508,62 @@ def write_report(cfg: dict[str, Any], run_dir: Path, res: dict[str, Any]) -> Non
     if q2.empty:
         lines.append("无结果。")
     else:
-        main2 = q2[q2["objective"] == "U_bal"]
-        sig = main2[main2["argmax_flipped"] & main2["bh_significant"].astype(bool) &
-                    main2.apply(lambda r: {r.tier_a, r.tier_b} == {r.best_tier_s0, r.best_tier_struct}, axis=1)]
-        fams = sorted(set(sig["family"])) if not sig.empty else []
+        req_ci = bool(dr["tier_reordering"].get("require_bootstrap_ci_excludes_zero", True))
         min_src = int(dr["tier_reordering"]["min_sources"])
+        neg_dense = {
+            (str(sl["task_id"]), f"b{b}")
+            for sl in cfg["slices"].get("dense_negative_control", [])
+            for b in (sl.get("bucket_ids") or [])
+        }
+        neg_s3 = {str(sl["task_id"]) for sl in cfg["slices"].get("truncation_negative_control", [])}
+        neg_s4 = {str(sl["task_id"]) for sl in cfg["slices"].get("score_negative_control", [])}
+
+        def _is_neg_control(r: pd.Series) -> bool:
+            if r["structure"] in ("S1_group_existence", "S2_count_witness"):
+                b = str(r["bucket_id"]).split("::")[-1] if pd.notna(r["bucket_id"]) else ""
+                return (str(r["task_id"]), b) in neg_dense
+            if r["structure"] == "S3_field_truncation":
+                return str(r["task_id"]) in neg_s3
+            if r["structure"] == "S4_score_1d":
+                return str(r["task_id"]) in neg_s4
+            return False
+
+        def _q2_sig_mask(df_obj: pd.DataFrame) -> pd.Series:
+            m = (
+                df_obj["argmax_flipped"].astype(bool)
+                & df_obj["bh_significant"].astype(bool)
+                & df_obj.apply(lambda r: {r.tier_a, r.tier_b} == {r.best_tier_s0, r.best_tier_struct}, axis=1)
+            )
+            if req_ci:
+                m = m & df_obj["significant"].astype(bool)
+            return m
+
+        main2 = q2[q2["objective"] == "U_bal"]
+        sig = main2[_q2_sig_mask(main2)]
+        fams = sorted(set(sig["family"])) if not sig.empty else []
         holds = len(fams) >= min_src
         lines += [
-            f"- 显著交互的来源族：{fams or '无'}（门槛 {min_src}）",
+            f"- `U_bal` 显著交互的来源族（BH + CI 不含零）：{fams or '无'}（门槛 {min_src}）",
             f"- **判定：{'换位成立' if holds else '换位不成立'}**",
         ]
         if not holds:
             lines.append(f"- 据冻结判据，结论为：{dr['tier_reordering']['on_fail_conclusion']}")
+        lines += [
+            "",
+            "| 效用目标 | 全切片显著族（BH+CI） | 剔除负对照主测显著族（BH+CI） | 主测满足门槛 |",
+            "|---|---|---|---|",
+        ]
+        for obj_name in cfg["objectives"]:
+            sub_o = q2[q2["objective"] == obj_name]
+            s_all = sub_o[_q2_sig_mask(sub_o)]
+            s_prim = s_all[~s_all.apply(_is_neg_control, axis=1)] if not s_all.empty else s_all
+            f_all = sorted(set(s_all["family"])) if not s_all.empty else []
+            f_prim = sorted(set(s_prim["family"])) if not s_prim.empty else []
+            lines.append(
+                f"| `{obj_name}` | {', '.join(f_all) or '无'} ({len(f_all)}) | "
+                f"{', '.join(f_prim) or '无'} ({len(f_prim)}) | "
+                f"{'是' if len(f_prim) >= min_src else '否'} |"
+            )
         lines += [
             "",
             "| 结构 | 任务 | 桶 | 档位对 | 交互 | 95% CI | 显著 | S0 最优档 | 结构最优档 |",

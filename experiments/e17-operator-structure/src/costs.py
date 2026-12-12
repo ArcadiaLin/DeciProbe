@@ -176,11 +176,60 @@ def paired_cluster_bootstrap(
         pick = rng.integers(len(uniq), size=len(uniq))
         draws[i] = sums[pick].sum() / counts[pick].sum()
     lo, hi = np.quantile(draws, [alpha / 2, 1 - alpha / 2])
-    centered = draws - draws.mean()
-    p = 2.0 * min(float((centered >= abs(d_obs)).mean()), float((centered <= -abs(d_obs)).mean()))
+    # Two-sided percentile-inversion p-value: strictly consistent with [lo, hi]
+    # even on sparse, skewed distributions (prevents p=0 when 0 lies inside the CI).
+    p = 2.0 * min(float((draws <= 0.0).mean()), float((draws >= 0.0).mean()))
     return {
         "diff": d_obs, "ci_lo": float(lo), "ci_hi": float(hi),
         "p_two_sided": float(min(1.0, p)), "n_clusters": int(len(uniq)),
+    }
+
+
+def paired_dyadic_bootstrap(
+    left_entities: Sequence[str],
+    right_entities: Sequence[str],
+    values_a: Sequence[float],
+    values_b: Sequence[float],
+    n_boot: int = 1000,
+    alpha: float = 0.05,
+    seed: int = 20261211,
+) -> dict[str, float]:
+    """Entity-level dyadic bootstrap for self-join pair data.
+
+    Resamples the shared entity pool E with replacement and weights each observed
+    pair (u, v) by w_u * w_v, capturing both left- and right-entity dependence.
+    """
+    rng = np.random.default_rng(seed)
+    a = np.asarray(values_a, dtype=float)
+    b = np.asarray(values_b, dtype=float)
+    l_keys = [str(x) for x in left_entities]
+    r_keys = [str(x) for x in right_entities]
+    if len(a) != len(b) or len(a) != len(l_keys) or len(a) != len(r_keys):
+        raise ValueError("dyadic bootstrap requires aligned arrays")
+    diff = a - b
+    d_obs = float(diff.mean()) if len(diff) else 0.0
+    uniq = sorted(set(l_keys) | set(r_keys))
+    m = len(uniq)
+    if m < 2 or not len(diff):
+        return {"diff": d_obs, "ci_lo": float("nan"), "ci_hi": float("nan"), "p_two_sided": float("nan"), "n_clusters": m}
+    idx = {u: i for i, u in enumerate(uniq)}
+    sum_mat = np.zeros((m, m), dtype=float)
+    cnt_mat = np.zeros((m, m), dtype=float)
+    for lk, rk, val in zip(l_keys, r_keys, diff):
+        li, ri = idx[lk], idx[rk]
+        sum_mat[li, ri] += val
+        cnt_mat[li, ri] += 1.0
+    draws = np.empty(n_boot, dtype=float)
+    for i in range(n_boot):
+        pick = rng.integers(m, size=m)
+        w = np.bincount(pick, minlength=m).astype(float)
+        denom = float(w @ cnt_mat @ w)
+        draws[i] = float(w @ sum_mat @ w) / denom if denom > 0.0 else d_obs
+    lo, hi = np.quantile(draws, [alpha / 2, 1 - alpha / 2])
+    p = 2.0 * min(float((draws <= 0.0).mean()), float((draws >= 0.0).mean()))
+    return {
+        "diff": d_obs, "ci_lo": float(lo), "ci_hi": float(hi),
+        "p_two_sided": float(min(1.0, p)), "n_clusters": m,
     }
 
 
