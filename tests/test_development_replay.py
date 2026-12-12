@@ -109,3 +109,77 @@ def test_frozen_partition_group_preservation():
         n_single = sum(a.kind == "S2" for w in single.traces for a in w.dispatched)
         n_split = sum(a.kind == "S2" for w in split.traces for a in w.dispatched)
         assert n_single == n_split > 0
+
+
+def test_join_metadata_only_covers_frozen_ids():
+    from eval import load_pair_map
+
+    for task in ("semceb_Q068", "semceb_Q064"):
+        bundle, _ = load_e16_e17_bundle(task, tiers=["tdec_4b"])
+        pairs = load_pair_map(bundle)
+        assert set(pairs) == {c.candidate_id for c in bundle.candidates}
+        assert len(set(pairs.values())) == len(pairs)
+
+
+@pytest.mark.parametrize("tier", ["tdec_2b", "tdec_4b"])
+def test_q064_study_cal_only_forecast_and_audited_arms(tmp_path, tier):
+    import json
+
+    from eval.study import execute
+
+    data = {"task_id": "semceb_Q064", "tiers": [tier, "tdec_9b"]}
+    plan = {
+        "data": data,
+        "forecast": {"training": [data], "samples": 8},
+        "query": {"budget": 1, "limit": 10, "wave_size": 32},
+        "arms": {
+            "base": {"policy": {"name": "StaticS0", "tier": tier}},
+            "joint": {
+                "policy": {
+                    "name": "GlobalWaveJoint",
+                    "options": [
+                        {"tier": tier},
+                        {"tier": tier, "structure": "S4"},
+                        {"tier": "tdec_9b"},
+                    ],
+                    "forecaster": "$forecast",
+                },
+                "admissions": {"S4": "development regression"},
+            },
+            "probe": {
+                "policy": {"name": "StaticScore", "tier": tier},
+                "controls": {
+                    "admissions": [
+                        {"target": "S4", "mode": "probe", "probe_tier": tier, "sample_size": 2}
+                    ]
+                },
+            },
+            "quota": {
+                "policy": {"name": "QuotaScan", "tier": tier, "order": "proxy"},
+                "audit": {"target": "soft", "seed": 42},
+                "audit_reserve": 0.25,
+            },
+        },
+        "comparisons": [
+            {
+                "trial": "probe",
+                "baseline": "base",
+                "target": "S4",
+                "endpoints": "manifest",
+                "seed": 1,
+                "n_boot": 20,
+            }
+        ],
+    }
+    root = tmp_path / "study"
+    execute(plan, root)
+    rows = json.loads((root / "cell-0" / "results.json").read_text())
+    assert all(0 < r["cost"] <= 1 and r["budget_mode"] == "replay_estimate" for r in rows)
+    info = rows[2]["comparisons"]["base"]["admission"]
+    if tier == "tdec_2b":
+        assert info["probe_cost"] > 0
+    else:
+        assert info["probe_cost"] == 0 and info["reason"] == "insufficient S4 probe pairs"
+        assert rows[2]["cost"] == rows[0]["cost"]
+    assert rows[3]["audit"]["covered"]
+    assert (root / "forecast.json").is_file()
