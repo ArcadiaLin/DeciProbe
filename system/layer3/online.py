@@ -83,6 +83,7 @@ class CalibrationRecord:
     planned_inclusion_probs: tuple[tuple[str, float], ...] = ()
     supported_strata: tuple[str, ...] = ()
     covered_size: int = -1  # -1 means the whole query (no scope restriction)
+    phase1_probabilities: tuple[tuple[str, float], ...] = ()
 
 
 def fit_ipw_platt(
@@ -342,8 +343,10 @@ def _draw_calibration_probe(
     pi_poisson = dict(phase1)
     if len(chosen_poisson) > m_eff:
         # Realized Poisson size is random; cap it at m_eff with a uniform phase-2 subsample so the
-        # probe never exceeds its planned budget. Inclusion probabilities are conditional on the
-        # realized size: pi_i * m_eff / n_s (a common factor, so Hajek weights are unchanged).
+        # probe never exceeds its planned budget. Use the product of the first-stage
+        # probability and the conditional second-stage probability as a two-phase
+        # inverse-weight denominator. Marginal inclusion probabilities would require
+        # averaging over all possible first-stage draws.
         n_s = len(chosen_poisson)
         kept = set(
             sorted(chosen_poisson, key=lambda cid: _rank_bytes("cal_poisson_cap", seed, cid))[
@@ -376,7 +379,10 @@ def sample_calibration_probe(
     seed: int = 20261212,
     eligible: Collection[str] | None = None,
 ) -> tuple[tuple[str, ...], dict[str, float], tuple[str, ...], int]:
-    """Draw a reproducible calibration sample with exact known inclusion probabilities.
+    """Draw a reproducible sample with known design weights.
+
+    For capped Poisson draws the returned denominator is the product of
+    stage probabilities. Any later missing-response adjustment is separate.
 
     Returns (sample_ids, inclusion_probs_by_cid, active_partitions, population_size).
     Candidates already deterministically resolved by pre-wave `rule` are excluded, as are
@@ -702,6 +708,7 @@ class OnlineCalibrationPolicy:
             effective_scheme=info["scheme_used"],
             status=status,
             planned_ids=tuple(sample_ids),
+            phase1_probabilities=tuple(sorted(info["phase1_pi"].items())),
             planned_inclusion_probs=tuple((cid, info["pi_map"][cid]) for cid in sample_ids),
             supported_strata=supported,
             covered_size=-1 if info["covered_cids"] is None else len(info["covered_cids"]),
@@ -916,25 +923,6 @@ def estimate_partition_rates(
     if mode == "independent":
         for pi0, n_b, s_b in zip(priors, counts, masses, strict=True):
             posteriors.append((prior_strength * pi0 + s_b) / (prior_strength + n_b))
-    elif mode == "global_shift":
-        base_logits = np.array([_logit(pi0, 1e-4) for pi0 in priors], dtype=np.float64)
-        n_arr = np.array(counts, dtype=np.float64)
-        s_arr = np.array(masses, dtype=np.float64)
-
-        def shift_obj(x: np.ndarray) -> tuple[float, np.ndarray]:
-            delta = float(x[0])
-            eta = base_logits + delta
-            loss = float(np.sum(n_arr * np.logaddexp(0.0, eta) - s_arr * eta)) + 0.5 * l2 * (
-                delta**2
-            )
-            grad = float(np.sum(n_arr * expit(eta) - s_arr)) + l2 * delta
-            return loss, np.array([grad], dtype=np.float64)
-
-        res = minimize(shift_obj, x0=np.array([0.0]), jac=True, method="BFGS")
-        delta_hat = float(res.x[0]) if isfinite(float(res.x[0])) else 0.0
-        for idx, (n_b, s_b) in enumerate(zip(counts, masses, strict=True)):
-            shifted_prior = float(expit(base_logits[idx] + delta_hat))
-            posteriors.append((prior_strength * shifted_prior + s_b) / (prior_strength + n_b))
     elif mode == "kernel":
         for i in range(n_parts):
             num = prior_strength * priors[i]
@@ -947,29 +935,36 @@ def estimate_partition_rates(
                 num += w_ij * masses[j]
                 den += w_ij * counts[j]
             posteriors.append(num / den)
-    else:  # mode == "linear_logit"
-        base_logits = np.array([_logit(pi0, 1e-4) for pi0 in priors], dtype=np.float64)
-        x_centered = np.array(coords, dtype=np.float64) - float(np.mean(coords))
-        n_arr = np.array(counts, dtype=np.float64)
-        s_arr = np.array(masses, dtype=np.float64)
+    else:
+        # Fit the transferred prior without the receiving bucket. Its own
+        # observations then enter exactly once in the local posterior.
+        logits = np.array([_logit(pi0, 1e-4) for pi0 in priors])
+        design = np.ones((n_parts, 2 if mode == "linear_logit" else 1))
+        if mode == "linear_logit":
+            design[:, 1] = np.asarray(coords) - np.mean(coords)
 
-        def trend_obj(params: np.ndarray) -> tuple[float, np.ndarray]:
-            b0, b1 = float(params[0]), float(params[1])
-            eta = base_logits + b0 + b1 * x_centered
-            loss = float(np.sum(n_arr * np.logaddexp(0.0, eta) - s_arr * eta)) + 0.5 * l2 * (
-                b0**2 + b1**2
-            )
-            residual = n_arr * expit(eta) - s_arr
-            g0 = float(np.sum(residual)) + l2 * b0
-            g1 = float(np.sum(residual * x_centered)) + l2 * b1
-            return loss, np.array([g0, g1], dtype=np.float64)
+        def transferred_prior(idx):
+            n = np.array(counts, dtype=float)
+            s = np.array(masses, dtype=float)
+            n[idx] = s[idx] = 0
+            if not n.any():
+                return priors[idx]
 
-        res = minimize(trend_obj, x0=np.array([0.0, 0.0]), jac=True, method="BFGS")
-        b0_hat = float(res.x[0]) if isfinite(float(res.x[0])) else 0.0
-        b1_hat = float(res.x[1]) if isfinite(float(res.x[1])) else 0.0
+            def objective(params):
+                eta = logits + design @ params
+                loss = n @ np.logaddexp(0.0, eta) - s @ eta + 0.5 * l2 * (params @ params)
+                grad = design.T @ (n * expit(eta) - s) + l2 * params
+                return float(loss), grad
+
+            res = minimize(objective, x0=np.zeros(design.shape[1]), jac=True, method="BFGS")
+            if not np.isfinite(res.x).all():
+                return priors[idx]
+            return float(expit(logits[idx] + design[idx] @ res.x))
+
         for idx, (n_b, s_b) in enumerate(zip(counts, masses, strict=True)):
-            trend_prior = float(expit(base_logits[idx] + b0_hat + b1_hat * x_centered[idx]))
-            posteriors.append((prior_strength * trend_prior + s_b) / (prior_strength + n_b))
+            posteriors.append(
+                (prior_strength * transferred_prior(idx) + s_b) / (prior_strength + n_b)
+            )
 
     return {
         b_name: PartitionRateEstimate(

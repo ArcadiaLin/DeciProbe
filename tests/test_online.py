@@ -397,3 +397,12 @@ def test_cross_partition_policy_is_reproducible_and_reads_only_dispatched():
     assert runs[0].decisions == runs[1].decisions == runs[2].decisions
     assert runs[0].traces[0].reason == "partition probe:kernel"
     assert runs[0].cost <= 10
+
+
+@pytest.mark.parametrize("mode", ["global_shift", "linear_logit"])
+def test_only_other_buckets_inform_transferred_prior(mode):
+    state = observed_state()
+    independent = estimate_partition_rates(state)
+    cross = estimate_partition_rates(state, mode=mode)
+    assert cross["p0"].posterior_rate == pytest.approx(independent["p0"].posterior_rate)
+    assert cross["p1"].posterior_rate > independent["p1"].posterior_rate
