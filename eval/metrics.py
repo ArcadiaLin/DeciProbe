@@ -188,7 +188,11 @@ def evaluate(
     if q.utility_floor is not None:
         gap = None if unknown else max(0.0, q.utility_floor - u)
     over = max(0.0, outcome.cost - q.budget)
-    feasible = False if over > 1e-12 else (None if gap is None else gap == 0)
+    feasible = (
+        False
+        if over > 1e-12 or outcome.stop_reason == "bound violated"
+        else (None if gap is None else gap == 0)
+    )
     return Metrics(
         tp,
         fp,

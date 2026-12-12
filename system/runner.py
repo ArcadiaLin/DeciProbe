@@ -315,6 +315,9 @@ def run(
         **(codecs or {}),
     }
     backend = backend if backend is not None else ReplayBackend(bundle)
+    budget_mode = getattr(backend, "budget_mode", "replay_estimate")
+    if budget_mode == "measured_bounded" and curves:
+        raise ValueError("cannot replace certified cost bounds")
     catalog = Catalog(
         bundle.actions,
         rates=bundle.rates,
@@ -423,7 +426,9 @@ def run(
         if tuple(o.key for o in observations) != tuple(a.key for a in actions):
             raise ValueError("backend did not fulfill dispatched wave")
         for a, o in zip(actions, observations, strict=True):
-            ledger.settle(a.key, a.cost)
+            if (o.card_seconds is not None) != budget_mode.startswith("measured"):
+                raise ValueError("backend measurement does not match budget mode")
+            ledger.settle(a.key, a.cost if o.card_seconds is None else o.card_seconds)
             catalog.record(o)
             state.requested.add(a.key)
         for a, o in zip(actions, observations, strict=True):
@@ -473,6 +478,9 @@ def run(
         )
         state.updates.clear()
         state.wave += 1
+        if getattr(backend, "breached", False):
+            reason = "bound violated"
+            break
         if len(state.requested) == before:
             reason = (
                 "budget exhausted"
@@ -504,10 +512,12 @@ def run(
     )
     cost = fsum(ledger.charges.values())
     feasible = state.approved if contract.has_floor else cost <= contract.budget + 1e-12
-    if reason in ("no coverage", "S4 not admitted", "no progress"):
+    if reason in ("no coverage", "S4 not admitted", "no progress", "bound violated"):
         feasible = False
     if reason == "unknown utility" or (reason == "budget exhausted" and contract.has_floor):
         feasible = None
+    if callable(getattr(backend, "provenance", None)):
+        components += backend.provenance()
     return RunOutcome(
         contract,
         state.returned,
@@ -518,6 +528,7 @@ def run(
         feasible,
         bundle.provenance,
         tuple(state.pending),
+        budget_mode=budget_mode,
         components=components,
         unfulfilled=tuple(state.unfulfilled),
         unverified_reasons=unverified_reasons,

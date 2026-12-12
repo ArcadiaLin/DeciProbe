@@ -238,9 +238,29 @@ def audit_trace(
         _require_fields(d, REQUIRED_DECISION_FIELDS, "final decisions")
 
     initial_rules: dict[str, dict[str, Any]] = {}
+
+    def check_screening(update, previous, paid):
+        source = update["source"]
+        deps = tuple(update["dependencies"])
+        p = update["probability"]
+        if (
+            previous["source"] != "prior"
+            or update.get("triggered_by")
+            or p is None
+            or not 0 <= p <= 1
+            or (not update["eligible"] and (source != "proxy" or p != 0))
+            or (source == "proxy" and (not deps or not deps[0].startswith("proxy:")))
+            or any(key not in paid for key in deps[int(source == "proxy") :])
+        ):
+            raise ValueError(f"invalid {source} evidence on {update['candidate_id']}")
+
     rule_records = doc["traces"][0].get("updates", ()) if doc["traces"] else doc["decisions"]
     for r in rule_records:
         _require_fields(r, REQUIRED_DECISION_FIELDS, "initial rule decisions")
+        if r["source"] == "proxy" and not doc["traces"]:
+            cid = r["candidate_id"]
+            check_screening(r, decisions[cid], set())
+            decisions[cid] = dict(r, dependencies=tuple(r["dependencies"]), triggered_by=())
         if r["source"] == "rule":
             cid = r["candidate_id"]
             if cid not in candidates or cid in initial_rules:
@@ -322,6 +342,11 @@ def audit_trace(
                     or tuple(o_dict["probabilities"]) != expected_obs.probabilities
                     or bool(o_dict["invalid"]) != expected_obs.invalid
                     or bool(o_dict["overflow"]) != expected_obs.overflow
+                    or o_dict.get("card_seconds") != expected_obs.card_seconds
+                    or o_dict.get("error", "") != expected_obs.error
+                    or o_dict.get("label_mass") != expected_obs.label_mass
+                    or (expected_obs.card_seconds is not None)
+                    != doc.get("budget_mode", "").startswith("measured")
                 ):
                     raise ValueError(f"wave[{idx}] tampered observation for {p_key}")
                 if spec.kind in ("S1", "S2") and covered_in_wave.intersection(spec.members):
@@ -448,7 +473,8 @@ def audit_trace(
             new_map.pop(key)
             paid_keys.add(key)
             requested_keys.add(key)
-            paid_charges.append(spec.cost)
+            actual = obs_by_key[spec.key].card_seconds
+            paid_charges.append(spec.cost if actual is None else actual)
 
         # Index wave updates and validate no group closure overwrites an established S0/rule
         updates_by_cid: dict[str, dict[str, Any]] = {}
@@ -551,6 +577,8 @@ def audit_trace(
                         raise ValueError(
                             f"wave[{idx}] invalid or unseparated triggered_by {t_key} on {cid}"
                         )
+            elif src in ("proxy", "prior"):
+                check_screening(u, prev, paid_keys)
             elif src == "invalid":
                 if (
                     len(deps) != 1

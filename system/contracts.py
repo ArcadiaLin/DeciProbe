@@ -84,6 +84,9 @@ class Observation:
     probabilities: tuple[float, ...]
     invalid: bool = False
     overflow: bool = False
+    card_seconds: float | None = None
+    error: str = ""
+    label_mass: float | None = None
 
 
 @dataclass(frozen=True)
@@ -164,6 +167,8 @@ class WaveTrace:
     pilot_ratio: float | None = None
     thresholds: tuple[float, ...] | None = None
     unfulfilled: tuple[UnfulfilledCommitment, ...] = ()
+    purpose: str = ""
+    control_log: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
