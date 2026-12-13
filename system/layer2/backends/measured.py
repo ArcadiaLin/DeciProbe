@@ -11,9 +11,11 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from math import exp, fsum, isfinite
 from time import perf_counter
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 from ...contracts import Observation
+
+_LOCAL_HTTP = build_opener(ProxyHandler({}))
 
 
 @dataclass(frozen=True)
@@ -26,10 +28,8 @@ class EncodedRequest:
 
 def _post(port, body):
     url = f"http://127.0.0.1:{port}/generate"
-    with urlopen(
-        Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}),
-        timeout=600,
-    ) as r:
+    req = Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    with _LOCAL_HTTP.open(req, timeout=600) as r:
         return json.load(r)
 
 

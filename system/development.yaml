@@ -1,0 +1,9 @@
+# Run from the repository root. The source inventory covers both cal and test.
+dataset:
+  name: e16_e17_development
+  sha256: 0dfa76fbb1fdbac4a9163273fae766b49e9e5e4259a090aa6d0ba2cc5107527d
+models: [tdec_0p8b, tdec_2b, tdec_4b, tdec_9b]
+structures: {S0: true, S1: [4, 8], S2: [4, 8], S4: true}
+store: runs/acquisition/observations.sqlite
+snapshot: runs/acquisition/development-v1
+runtime: {gpu: 0, port: 30012, batch_size: 128, concurrency: 32}

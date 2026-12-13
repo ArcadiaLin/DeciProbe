@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
+from system.layer2.acquisition.snapshot import Snapshot
 from system.layer2.backends.loaders.e16_e17 import frozen_bundle, read_rates
 from system.layer2.backends.loaders.schema import build_bundle
 
@@ -83,11 +84,14 @@ ENTITY = STRUCTURE + " entity_key probs"
 
 def load_custom_bundle(
     candidates_df,
-    s0_df,
+    s0_df=None,
     groups_df=None,
     entities_df=None,
     *,
-    rates,
+    rates=None,
+    snapshot=None,
+    split="test",
+    tiers=None,
     feature_columns=(),
     calibration=(),
     bucket_specs=(),
@@ -102,6 +106,28 @@ def load_custom_bundle(
         raise ValueError("forbidden online feature")
     for r, item in zip(rows, items, strict=True):
         item["features"] = {k: r[k] for k in feature_columns}
+    if snapshot is not None:
+        if any(source is not None for source in (s0_df, groups_df, entities_df, rates)):
+            raise ValueError("snapshot already contains observations and rates")
+        frozen = Snapshot(snapshot)
+        if frozen.meta["source"] != "custom":
+            raise ValueError("expected a custom snapshot")
+        (task,) = frozen.meta["files"]
+        by_id = {str(item["candidate_id"]): item for item in items}
+        if len(by_id) != len(items):
+            raise ValueError("duplicate candidate")
+        bundle = frozen.bundle(
+            task,
+            split,
+            tiers,
+            items=by_id,
+            calibration=calibration,
+            bucket_specs=bucket_specs,
+            provenance=(("task", task), ("split", split)),
+        )
+        return bundle, truth_for(rows)
+    if s0_df is None or rates is None:
+        raise ValueError("provide s0_df and rates or a snapshot")
     bundle = build_bundle(
         items,
         project(records(s0_df), POINT),
@@ -186,24 +212,30 @@ def group_rows(e17, path, task, tier, kind, split, calibrate):
                 for r in records(f)
                 if r["split"] == "cal"
             ]
-        for bucket in sorted({r["bucket_id"] for r in active}):
-            sample = [r for r in training if r["bucket_id"] == bucket] or training
-            pairs = [
-                (r["p_group_positive"], r["group_label"])
-                for r in sample
-                if r["p_group_positive"] is not None
-                and r["group_label"] is not None
-                and not r["invalid"]
-                and not r["overflow"]
-            ]
-            if pairs:
-                priors.append(
-                    ("S1", tier, f"{active[0]['requested_k']}:{bucket}", *fit_platt(pairs))
-                )
+        priors = group_priors(active, training, tier)
     return project(active, GROUP), priors
 
 
-def load_e16_e17_bundle(task_id, split="test", *, root=ROOT, tiers=TIERS, calibrate=True):
+def group_priors(active, training, tier):
+    priors = []
+    for bucket in sorted({r["bucket_id"] for r in active}):
+        sample = [r for r in training if r["bucket_id"] == bucket] or training
+        pairs = [
+            (r["p_group_positive"], r["group_label"])
+            for r in sample
+            if r["p_group_positive"] is not None
+            and r["group_label"] is not None
+            and not r["invalid"]
+            and not r["overflow"]
+        ]
+        if pairs:
+            priors.append(("S1", tier, f"{active[0]['requested_k']}:{bucket}", *fit_platt(pairs)))
+    return priors
+
+
+def load_e16_e17_bundle(
+    task_id, split="test", *, root=ROOT, tiers=TIERS, calibrate=True, snapshot=None
+):
     """Load a development task. S4 self-joins use their internal disjoint manifest."""
     if split not in ("cal", "test") or not re.fullmatch(r"[a-z0-9_]+|semceb_Q\d{3}", task_id):
         raise ValueError("expected a development task and split")
@@ -235,6 +267,49 @@ def load_e16_e17_bundle(task_id, split="test", *, root=ROOT, tiers=TIERS, calibr
         if r["candidate_id"] in items:
             items[r["candidate_id"]]["features"] = {k: r[k] for k in features if r[k] is not None}
     rates = read_rates(e16 / "cost_ledger.jsonl", "task_segment")
+    bucket_specs = []
+    bdefs_path = e16 / "bucket_definitions.json"
+    if bdefs_path.exists():
+        for name, spec in json.loads(bdefs_path.read_text()).get(task_id, {}).items():
+            m = re.search(r"__k(\d+)$", name)
+            if spec.get("kind") == "1d" and m and spec.get("feat_name") in features:
+                bucket_specs.append(
+                    (
+                        str(spec["feat_name"]),
+                        spec.get("variant") == "zero_bucket_then_quantile",
+                        int(m.group(1)),
+                        bool(spec.get("has_zero_bucket")),
+                        tuple(map(float, spec["edges"])),
+                    )
+                )
+    meta = (
+        ("task", task_id),
+        ("split", split),
+        ("config_sha256", protocol["config_sha256"]),
+        ("protocol", protocol["base_protocol"]),
+        ("templates", protocol["structure_version"]),
+    )
+    if snapshot is not None:
+        from system.layer2.acquisition.development import source_digest
+
+        from .acquired import calibration_for
+
+        frozen = Snapshot(snapshot)
+        if frozen.meta["source"] != "e16_e17_development" or frozen.meta[
+            "inventory"
+        ] != source_digest(root):
+            raise ValueError("snapshot does not match development files")
+        calibration = calibration_for(frozen, e16, e17, task_id, tiers, split) if calibrate else ()
+        return frozen.bundle(
+            task_id,
+            split,
+            tiers,
+            items=items,
+            calibration=calibration,
+            bucket_specs=bucket_specs,
+            provenance=meta,
+            rates={t: rates[t] for t in tiers},
+        ), truth_for(rows)
     segments = read_rates(e17 / "cost_ledger.jsonl", "structure_segment")
     s0, groups, entities, calibration = [], [], [], []
     for tier in tiers:
@@ -298,28 +373,6 @@ def load_e16_e17_bundle(task_id, split="test", *, root=ROOT, tiers=TIERS, calibr
             entities.extend(atoms)
     if any(r["task_id"] != task_id for r in s0 + groups):
         raise ValueError("task mismatch")
-    bucket_specs = []
-    bdefs_path = e16 / "bucket_definitions.json"
-    if bdefs_path.exists():
-        for name, spec in json.loads(bdefs_path.read_text()).get(task_id, {}).items():
-            m = re.search(r"__k(\d+)$", name)
-            if spec.get("kind") == "1d" and m and spec.get("feat_name") in features:
-                bucket_specs.append(
-                    (
-                        str(spec["feat_name"]),
-                        spec.get("variant") == "zero_bucket_then_quantile",
-                        int(m.group(1)),
-                        bool(spec.get("has_zero_bucket")),
-                        tuple(map(float, spec["edges"])),
-                    )
-                )
-    meta = (
-        ("task", task_id),
-        ("split", split),
-        ("config_sha256", protocol["config_sha256"]),
-        ("protocol", protocol["base_protocol"]),
-        ("templates", protocol["structure_version"]),
-    )
     return frozen_bundle(
         list(items.values()),
         s0,

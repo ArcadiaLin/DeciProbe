@@ -81,5 +81,8 @@ def test_dependency_direction():
                 continue
             for name in names:
                 assert name.split(".")[0] != "eval"
+                # Only the command-line entry may delegate to the layer 2 collector.
+                if module == "system.acquisition" and name == "system.layer2.acquisition.engine":
+                    continue
                 if name.startswith("system.") and module != "system.runner":
                     assert name.split(".")[1] in {module.split(".")[1], "contracts"}

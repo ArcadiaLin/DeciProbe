@@ -9,6 +9,52 @@ uv run --locked pytest -q
 
 合成回归用例只依赖代码。真实数据回归需要本地 `runs/e16-bucket-criteria/active_e02_semceb` 和 `runs/e17-operator-structure`。没有 E17 产物时测试会标记跳过。整个流程无需模型服务。
 
+## 一份配置完成清点、补采与冻结
+
+从根目录执行。[`development.yaml`](development.yaml) 固定 E16/E17 开发输入、历史预测和费率文件的联合 SHA-256。包括两个 split、四档 S0、已有分组的 S1/S2 和已定义标尺的 S4，保留 BioDEX 前 250 篇和 S4 内部实体切分。原始文件只读。
+
+```bash
+uv run --locked python -m system.acquisition plan system/development.yaml
+uv run --locked --extra collect python -m system.acquisition collect system/development.yaml
+uv run --locked python -m system.acquisition verify system/development.yaml
+uv run --locked python -m system.acquisition freeze system/development.yaml
+```
+
+只有 `collect` 会启动模型。先用 `plan` 核对缺口。原始开发清单预期缺 4B 的 S1、S2 各 12,102 次和 S4 4,817 次，单成员组走已有 S0。输入量来自同请求的其他档位，卡时按 E16 速率粗估。没有可比长度时单列 `unknown_lengths`。估计不构成硬预算保证。
+
+- `collect` 按档串行，默认独占 GPU 0，用本地 Docker 和固定镜像运行 SGLang。按需在配置中指定 `runtime.gpu`、`port`、`model_root`、`batch_size` 和 `concurrency`，或在命令行传入 `--gpu` / `--port` 临时覆盖。启动前预检目标 GPU 空闲独占状态、端口可用性及权重与分词器摘要，执行后停止并移除本次容器。只有已核对的本地四档 DM 可用。
+- SQLite 保存批次、失败及成功观测。单写者锁避免并发重复采集。中断后重跑同一命令，已提交的成功项跳过，失败项重新请求。崩溃时尚未提交的批次可能再次执行，未知费用保留在 `store_totals.unsettled_batches`。模拟执行使用单独的库。采集账本与每次重放的查询预算相互独立。
+- `verify` 要求零缺口，已有快照时同时验证文件摘要。`freeze` 发布到新的 `snapshot` 目录，保留每个任务的无标签观测和版本清单，拒绝覆盖。后续扩充时沿用 `store` 并指定新快照目录。历史 S0 缺逐条输入摘要，依据整份清单摘要、模型、协议和来源键复用。历史权重以冻结模型标识为依据，本次固定的检查点摘要用于新服务。
+- 在 `eval.study` 的 `data` 和对应训练项中加入相同的 `snapshot: runs/acquisition/development-v1` 即可选用新版本。默认仍读历史数据。离线校准和评价继续从原始清单取得标签。
+
+```python
+from eval import load_e16_e17_bundle
+
+bundle, truth = load_e16_e17_bundle("semceb_Q064", snapshot="runs/acquisition/development-v1")
+```
+
+### 新任务
+
+复用上面的命令和配置格式。以下示例的输入 JSONL 每行形如 `{"id":"a","split":"test","inputs":{"a":{"text":"Example"}}}`。按文件顺序在各 split 和可选的 `bucket` 内组装，Join 还按 `shared_alias` 的记录内容隔离。用 `sha256sum` 取得输入摘要。若启用 S4，另提供 `dataset.rubric`、五个有序的 `dataset.levels` 和每行一到两个待评分文本组成的 `scores`，同一标尺下按输入去重。
+
+```yaml
+dataset:
+  name: custom
+  task_id: example
+  dataset: reviews
+  path: data/example.jsonl
+  sha256: <输入文件的 SHA-256>
+  op: filter
+  predicate: "The review {a.text} expresses a positive opinion."
+  bindings: {a: {fields: [text]}}
+models: [tdec_4b]
+structures: {S0: true, S1: [4, 8], S2: [4, 8]}
+store: runs/acquisition/observations.sqlite
+snapshot: runs/acquisition/example-v1
+```
+
+用 `load_custom_bundle(candidates_df, snapshot="runs/acquisition/example-v1", split="test")` 接入离线评测。`candidates_df` 仅提供该 split 的候选和评测字段，`candidate_id` 对应采集输入的 `id`。采集文件不携带评测标签。
+
 ## 用两条自定义数据跑通
 
 ```python
