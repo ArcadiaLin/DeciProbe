@@ -6,7 +6,9 @@ from typing import Literal
 
 Kind = Literal["S0", "S1", "S2", "S4"]
 ReservationMode = Literal["lock_min_followup", "cover_max_branch", "best_effort"]
-VerificationOrder = Literal["insertion", "cheapest_first", "gain_per_cost"]
+VerificationOrder = Literal[
+    "insertion", "cheapest_first", "gain_per_cost", "posterior_gain_per_cost"
+]
 
 
 @dataclass(frozen=True)
@@ -100,6 +102,8 @@ class ReplayBundle:
     provenance: tuple[tuple[str, str], ...] = ()
     # Frozen 1D partition specs: (feature, zero_variant, bins, has_zero_bucket, edges).
     bucket_specs: tuple[tuple[str, bool, int, bool, tuple[float, ...]], ...] = ()
+    # Optional online feature/view materialization costs in GPU card-seconds: (feature_name, card_s).
+    feature_costs: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -169,6 +173,7 @@ class WaveTrace:
     unfulfilled: tuple[UnfulfilledCommitment, ...] = ()
     purpose: str = ""
     control_log: tuple[tuple[str, str], ...] = ()
+    auxiliary_charges: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True)

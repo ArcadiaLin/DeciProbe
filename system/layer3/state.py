@@ -1,6 +1,6 @@
 from collections import defaultdict
 from dataclasses import dataclass, field
-from math import inf
+from math import inf, isfinite
 
 from ..contracts import ActionSpec, Decision
 
@@ -29,14 +29,32 @@ class ControllerState:
     approved: bool | None = None
     unfulfilled: list = field(default_factory=list)
     unverified: dict[str, str] = field(default_factory=dict)
+    pending_priors: dict[str, float] = field(default_factory=dict)
+    queued_auxiliary: list[tuple[str, float]] = field(default_factory=list)
 
     def __post_init__(self):
-        covered = [x for ids in self.partitions.values() for x in ids]
-        if set(covered) != self.candidates.keys() or len(covered) != len(self.candidates):
-            raise ValueError("partition must be disjoint and exhaustive")
+        self._validate_partitions(self.partitions)
         self.decisions = {
             cid: Decision(cid, c.prior, "prior", ()) for cid, c in self.candidates.items()
         }
+
+    def _validate_partitions(self, partitions: dict) -> None:
+        covered = [x for ids in partitions.values() for x in ids]
+        if set(covered) != self.candidates.keys() or len(covered) != len(self.candidates):
+            raise ValueError("partition must be disjoint and exhaustive")
+
+    def repartition(self, partitions: dict[str, tuple[str, ...]]) -> None:
+        """Rebind candidate partitions online while preserving all paid decisions and dependencies."""
+        normalized = {str(b): tuple(ids) for b, ids in partitions.items() if ids}
+        self._validate_partitions(normalized)
+        self.partitions = normalized
+
+    def queue_auxiliary_charge(self, key: str, cost: float) -> None:
+        if not key or not isfinite(cost) or cost < 0:
+            raise ValueError(f"invalid auxiliary charge {key!r}={cost}")
+        if any(k == key for k, _ in self.queued_auxiliary):
+            return
+        self.queued_auxiliary.append((str(key), float(cost)))
 
     def update(self, d):
         cid = d.candidate_id

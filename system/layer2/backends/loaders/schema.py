@@ -17,6 +17,7 @@ def build_bundle(
     calibration=(),
     provenance=(),
     bucket_specs=(),
+    feature_costs=(),
 ):
     items = []
     for r in candidates:
@@ -122,6 +123,13 @@ def build_bundle(
         if any((str(row["tier"]), x) not in points for x in affected[key]):
             raise ValueError("missing S4 same-tier residual path")
         add(row, "S4", tuple(affected[key]), key)
+    raw_fc = feature_costs.items() if hasattr(feature_costs, "items") else feature_costs
+    norm_fc = []
+    for k, v in raw_fc:
+        fv = float(v)
+        if not k or not isfinite(fv) or fv < 0:
+            raise ValueError(f"invalid feature cost {k!r}={v}")
+        norm_fc.append((str(k), fv))
     return ReplayBundle(
         tuple(items),
         tuple(specs),
@@ -130,4 +138,5 @@ def build_bundle(
         tuple(calibration),
         tuple(provenance),
         tuple(bucket_specs),
+        tuple(norm_fc),
     )

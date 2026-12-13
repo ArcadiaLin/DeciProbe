@@ -26,6 +26,30 @@ class FrozenGroups:
                 yield g
 
 
+@dataclass(frozen=True)
+class ResidualFrozenGroups:
+    """Assemble non-overlapping frozen groups with at least `min_fresh` unresolved members in `ids`.
+
+    Allows CPU replay of frozen S1/S2 groups after Wave-1 item-level S0 sampling has already
+    resolved a subset of group members, while callers enforce partition containment so no
+    group crosses a partition boundary.
+    """
+
+    min_fresh: int = 2
+
+    def __post_init__(self):
+        if self.min_fresh < 2:
+            raise ValueError("min_fresh must be >= 2")
+
+    def assemble(self, ids, groups):
+        known = set(ids)
+        used = set()
+        for g in groups:
+            if len(known.intersection(g.members)) >= self.min_fresh and used.isdisjoint(g.members):
+                used.update(g.members)
+                yield g
+
+
 class SinglePartition:
     def partition(self, candidates, features, catalog):
         return {"all": tuple(c.candidate_id for c in candidates)}

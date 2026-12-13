@@ -22,6 +22,7 @@ from .layer1.partitions import (
     FrozenGroups,
     LengthComplexityPartition,
     QuantilePartition,
+    ResidualFrozenGroups,
     SinglePartition,
     SparseClusterPartition,
     ZeroBucketPartition,
@@ -35,6 +36,7 @@ from .layer2.structures import (
     S2_Witness,
     S4_Score1D,
     StrictOrderConvolution,
+    UtilityBoundaryConvolution,
 )
 from .layer3 import certification
 from .layer3.admission import FixedCutoffAdmission, MarginalAdmission, QueryConstraints
@@ -50,7 +52,12 @@ from .layer3.closure import ClosureSpec
 from .layer3.controls import AdmissionSpec, ControlRuntime, RuntimeControls, SpotAuditSpec
 from .layer3.forecast import EmpiricalForecast, EmpiricalVOI
 from .layer3.gates import ExistenceGate, SelectiveVerifyGate
-from .layer3.online import CrossPartitionPolicy, IPWPlattEstimator, OnlineCalibrationPolicy
+from .layer3.online import (
+    CrossPartitionPolicy,
+    IPWPlattEstimator,
+    OnlineCalibrationPolicy,
+    OnlinePartitionSelector,
+)
 from .layer3.policies import (
     AdaptiveWaveJoint,
     GlobalWaveJoint,
@@ -61,8 +68,8 @@ from .layer3.policies import (
     WavePolicy,
 )
 from .layer3.state import ControllerState
-from .layer3.valuation import PointwiseVOI
-from .layer3.voi import ActionFeasibility, ConditionalCost
+from .layer3.valuation import EscalationBin, PairedEscalationVOI, PointwiseVOI, _replacement_gain
+from .layer3.voi import ActionFeasibility, ConditionalCost, DensityAwareGroupCost, GroupRiskStats
 from .registry import Registry
 from .trace_audit import TraceAuditReport, audit_trace
 
@@ -81,6 +88,7 @@ for component in (
     CrossPartitionPolicy,
     IPWPlattEstimator,
     OnlineCalibrationPolicy,
+    OnlinePartitionSelector,
     SpotAuditSpec,
     StaticS0,
     StaticGroups,
@@ -88,9 +96,12 @@ for component in (
     ProbeThenFreeze,
     AdaptiveWaveJoint,
     GlobalWaveJoint,
+    EscalationBin,
+    PairedEscalationVOI,
     PointwiseVOI,
     ActionBucketPartition,
     FrozenGroups,
+    ResidualFrozenGroups,
     SinglePartition,
     QuantilePartition,
     ZeroBucketPartition,
@@ -101,11 +112,14 @@ for component in (
     FrozenPlatt,
     RawProbability,
     StrictOrderConvolution,
+    UtilityBoundaryConvolution,
     FixedCutoffAdmission,
     MarginalAdmission,
     QueryConstraints,
     ActionFeasibility,
     ConditionalCost,
+    DensityAwareGroupCost,
+    GroupRiskStats,
     ScoreVecView,
 ):
     registry.register(component.__name__, component)
@@ -130,15 +144,32 @@ def _commit_followups(actions, catalog, ledger, reservation_mode: ReservationMod
 
 def _apply_group(a, obs, state, catalog, ledger, codec, estimator, s1, s2, reservation_mode):
     thresholds = state.memory.get("thresholds")
+    member_hints: dict[int, float] = {}
     if obs.invalid:
         indices = range(len(a.members))
     elif a.kind == "S1":
         gate = ExistenceGate(thresholds[0]) if thresholds and len(thresholds) == 1 else s1
         p = estimator.estimate(codec.decode((obs,)), a, catalog)
         indices = gate.decide(p, len(a.members))
+        if indices:
+            m_eff = max(
+                1,
+                sum(1 for x in a.members if state.decisions[x].source not in ("rule", "S0")),
+            )
+            p_clamped = max(0.0, min(1.0, float(p)))
+            p_each = 1.0 - ((1.0 - p_clamped) ** (1.0 / m_eff))
+            for j in indices:
+                member_hints[j] = p_each
     else:
         gate = SelectiveVerifyGate(*thresholds) if thresholds and len(thresholds) == 2 else s2
-        indices = gate.decide(*codec.decode((obs,)))
+        p_none, p_only, p_multi = codec.decode((obs,))
+        indices = gate.decide(p_none, p_only, p_multi)
+        m_all = max(1, len(a.members))
+        for j in indices:
+            if j < len(p_only):
+                member_hints[j] = min(
+                    1.0, max(0.0, float(p_only[j]) + float(p_multi) / m_all)
+                )
     follow = []
     queued_actions = []
     for j, x in enumerate(a.members):
@@ -146,11 +177,14 @@ def _apply_group(a, obs, state, catalog, ledger, codec, estimator, s1, s2, reser
         if point.key in catalog.paid or state.decisions[x].source in ("rule", "S0"):
             continue
         if j in indices:
+            if j in member_hints:
+                state.pending_priors[x] = member_hints[j]
             act = _enqueue_pending(state, catalog, x, a.tier, (a.key,), a.kind + ":pending")
             if act is not None:
                 queued_actions.append(act)
             follow.append(point.key)
         else:
+            state.pending_priors.pop(x, None)
             state.update(Decision(x, 0.0, a.kind + ":closed", (a.key,), False))
     _commit_followups(queued_actions, catalog, ledger, reservation_mode)
     state.fallbacks[a.key] = tuple(follow)
@@ -170,21 +204,54 @@ def _apply_scores(a, state, catalog, ledger, codec, estimator, reservation_mode)
         obs = tuple(catalog.paid[k] for k in keys)
         p, tie = (None, True) if any(o.invalid for o in obs) else codec.decode(obs)
         if tie:
+            if p is not None:
+                state.pending_priors[cid] = float(estimator.estimate(p, a, catalog))
             act = _enqueue_pending(state, catalog, cid, a.tier, keys, "S4:pending")
             if act is not None:
                 queued_actions.append(act)
         else:
+            state.pending_priors.pop(cid, None)
             state.update(Decision(cid, estimator.estimate(p, a, catalog), "S4", keys))
     _commit_followups(queued_actions, catalog, ledger, reservation_mode)
+
+
+def _bucket_posterior_hint(cid: str, state) -> float | None:
+    post = state.memory.get("partition_posteriors")
+    if not post:
+        return None
+    for b_name, ids in state.partitions.items():
+        if cid in ids and b_name in post:
+            return float(post[b_name])
+    return None
 
 
 def _pending_item_risk(action, state, contract) -> float:
     cid = action.members[0]
     p = state.candidates[cid].prior
     if p is None:
+        p = state.pending_priors.get(cid)
+    if p is None:
+        p = _bucket_posterior_hint(cid, state)
+    if p is None:
         p = 0.5
     r, f, n = contract.weights
     return min((r + n) * p, f * (1.0 - p))
+
+
+def _pending_confirmation_gain(action, state, contract) -> float:
+    cid = action.members[0]
+    p = state.pending_priors.get(cid)
+    if p is None:
+        p = state.candidates[cid].prior
+    if p is None:
+        p = _bucket_posterior_hint(cid, state)
+    if p is None:
+        p = 0.5
+    if contract.limit == 0:
+        return 0.0
+    mu = _replacement_gain(cid, state, contract)
+    r, _f, n = contract.weights
+    return float(p) * max(0.0, float(r + n) - mu)
 
 
 def _propose_verification(
@@ -221,6 +288,14 @@ def _propose_verification(
         optional_exec.sort(
             key=lambda a: (
                 -_pending_item_risk(a, state, contract) / max(catalog.estimate(a), 1e-12),
+                catalog.estimate(a),
+                a.members[0],
+            )
+        )
+    elif verification_order == "posterior_gain_per_cost":
+        optional_exec.sort(
+            key=lambda a: (
+                -_pending_confirmation_gain(a, state, contract) / max(catalog.estimate(a), 1e-12),
                 catalog.estimate(a),
                 a.members[0],
             )
@@ -317,7 +392,12 @@ def run(
     curves=None,
     controls=None,
 ) -> RunOutcome:
-    if verification_order not in ("insertion", "cheapest_first", "gain_per_cost"):
+    if verification_order not in (
+        "insertion",
+        "cheapest_first",
+        "gain_per_cost",
+        "posterior_gain_per_cost",
+    ):
         raise ValueError(f"unknown verification_order {verification_order!r}")
     policy = registry.build(policy)
     partitioner = registry.build(partitioner)
@@ -334,6 +414,10 @@ def run(
     ):
         admission = FixedCutoffAdmission(policy.threshold)
     combiner = registry.build(combiner)
+    if isinstance(combiner, UtilityBoundaryConvolution) and combiner.threshold is None:
+        r_tp, l_fp, l_fn = contract.weights
+        denom = float(r_tp + l_fp + l_fn)
+        combiner = combiner.with_threshold((float(l_fp) / denom) if denom > 0 else 0.5)
     score_view = registry.build(score_view)
     checker = registry.build(checker)
     controls = registry.build(controls)
@@ -363,6 +447,7 @@ def run(
         admissions=admissions,
         curves=curves,
         bucket_specs=bundle.bucket_specs,
+        feature_costs=bundle.feature_costs,
     )
     ledger = BudgetLedger(contract.budget)
     items = {c.candidate_id: c for c in bundle.candidates}
@@ -396,6 +481,14 @@ def run(
     )
     traces = []
     state.memory["score_decoder"] = codecs["S4"]
+    state.memory["partition_builder"] = registry.build
+    state.memory["default_partition_candidates"] = (
+        ("single", SinglePartition(), ()),
+        ("bm25_z4", ZeroBucketPartition("bm25", 4), ("bm25",)),
+        ("keyword_z4", ZeroBucketPartition("keyword_overlap", 4), ("keyword_overlap",)),
+        ("tfidf_z4", ZeroBucketPartition("tfidf_cos", 4), ("tfidf_cos",)),
+        ("bge_q4", QuantilePartition("bge_m3_cos", 4), ("bge_m3_cos",)),
+    )
     runtime = None
     if controls is not None:
         runtime = ControlRuntime(controls, state, catalog, contract, estimator, codecs)
@@ -450,6 +543,7 @@ def run(
             )
             verifying = True
         if not proposal.actions:
+            state.queued_auxiliary.clear()
             reason = proposal.reason or "complete"
             if state.pending and reason == "complete":
                 reason = "budget exhausted"
@@ -471,14 +565,26 @@ def run(
                 else (estimate.paired_delta if contract.epsilon is not None else estimate.utility)
             )
             if value is None:
+                state.queued_auxiliary.clear()
                 reason = "unknown utility"
                 break
             if checker.select([estimate], state, contract) is None:
+                state.queued_auxiliary.clear()
                 reason = "infeasible"
                 state.approved = False
                 break
             state.approved = True
         before = len(state.requested)
+        queued_aux = list(state.queued_auxiliary)
+        state.queued_auxiliary.clear()
+        wave_aux_charges: list[tuple[str, float]] = []
+        for aux_key, aux_cost in queued_aux:
+            if aux_cost == 0.0:
+                if aux_key.startswith("feature:"):
+                    catalog.mark_materialized(aux_key.removeprefix("feature:"))
+                continue
+            if ledger.reserve_auxiliary(aux_key, aux_cost):
+                wave_aux_charges.append((aux_key, aux_cost))
         actions, rejected = _reserve(
             proposal, state, catalog, ledger, contract, feas, reservation_mode, wave_unfulfilled
         )
@@ -487,6 +593,10 @@ def run(
         observations = backend.execute(actions) if actions else ()
         if tuple(o.key for o in observations) != tuple(a.key for a in actions):
             raise ValueError("backend did not fulfill dispatched wave")
+        for aux_key, aux_cost in wave_aux_charges:
+            ledger.settle(aux_key, aux_cost)
+            if aux_key.startswith("feature:"):
+                catalog.mark_materialized(aux_key.removeprefix("feature:"))
         for a, o in zip(actions, observations, strict=True):
             if (o.card_seconds is not None) != budget_mode.startswith("measured"):
                 raise ValueError("backend measurement does not match budget mode")
@@ -504,6 +614,7 @@ def run(
                         sorted(set(parents) | set(runtime.trigger_parents.pop(a.key, ())))
                     )
                 state.unverified.pop(cid, None)
+                state.pending_priors.pop(cid, None)
                 p = None if o.invalid else estimator.estimate(codec.decode((o,)), a, catalog)
                 state.update(
                     Decision(
@@ -549,6 +660,7 @@ def run(
                 tuple(wave_unfulfilled),
                 purpose=runtime.wave_purpose if runtime else "",
                 control_log=tuple(runtime.wave_log) if runtime else (),
+                auxiliary_charges=tuple(wave_aux_charges),
             )
         )
         state.updates.clear()
@@ -556,7 +668,7 @@ def run(
         if getattr(backend, "breached", False):
             reason = "bound violated"
             break
-        if len(state.requested) == before:
+        if len(state.requested) == before and not wave_aux_charges:
             reason = (
                 "budget exhausted"
                 if any(r == "insufficient balance" for _, r in rejected)
@@ -592,6 +704,13 @@ def run(
                 json.dumps(
                     [asdict(r) for r in state.memory["calibration_records"]], sort_keys=True
                 ),
+            ),
+        )
+    if "partition_selection" in state.memory:
+        components += (
+            (
+                "partition_selection",
+                json.dumps(asdict(state.memory["partition_selection"]), sort_keys=True),
             ),
         )
     if callable(getattr(backend, "provenance", None)):

@@ -9,7 +9,7 @@ approximation, especially for correlated joins. It provides no certificate.
 from collections import Counter
 from dataclasses import dataclass, replace
 from functools import cached_property
-from math import fsum, isfinite
+from math import fsum, isfinite, prod
 
 from scipy.stats import binom
 
@@ -21,9 +21,13 @@ def _gate(action, scores, state, thresholds):
     if not scores:
         return range(len(action.members))
     if action.kind == "S1":
-        gate = ExistenceGate(*thresholds) if thresholds else state.s1_gate
+        gate = ExistenceGate(*thresholds) if thresholds else (state.s1_gate or ExistenceGate())
         return gate.decide(scores[0], len(action.members))
-    gate = SelectiveVerifyGate(*thresholds) if thresholds else state.s2_gate
+    gate = (
+        SelectiveVerifyGate(*thresholds)
+        if thresholds
+        else (state.s2_gate or SelectiveVerifyGate())
+    )
     return gate.decide(scores[0], scores[1:-1], scores[-1])
 
 
@@ -46,6 +50,7 @@ class EmpiricalForecast:
     reference: str = "tdec_9b"
     prior_strength: float = 16
     origins: tuple = ()
+    reweight_groups_by_prior: bool = False
 
     def __post_init__(self):
         if not isfinite(self.prior_strength) or self.prior_strength <= 0:
@@ -89,6 +94,24 @@ class EmpiricalForecast:
         state.memory[key] = (state.wave, buckets, prior, target, {})
         return state.memory[key][1:]
 
+    def _group_scenario_weights(self, members, rows, prior) -> list[float]:
+        n_rows = len(rows)
+        if not self.reweight_groups_by_prior or not rows or any(prior.get(m) is None for m in members):
+            return [1.0 / n_rows] * n_rows
+        q_target_empty = prod(max(0.0, min(1.0, 1.0 - float(prior[m]))) for m in members)
+        row_empty = [
+            prod(max(0.0, min(1.0, 1.0 - float(pt))) for pt in points) for _scores, points in rows
+        ]
+        mean_empty = fsum(row_empty) / n_rows
+        if not (1e-9 < mean_empty < 1.0 - 1e-9):
+            return [1.0 / n_rows] * n_rows
+        raw_w = [
+            pe * (q_target_empty / mean_empty) + (1.0 - pe) * ((1.0 - q_target_empty) / (1.0 - mean_empty))
+            for pe in row_empty
+        ]
+        tot = fsum(raw_w)
+        return [w / tot for w in raw_w] if tot > 1e-12 else [1.0 / n_rows] * n_rows
+
     def estimate_stop(self, state, catalog, contract):
         _, _, target, _ = self._snapshot(state, catalog, contract)
         if target is None:
@@ -98,11 +121,13 @@ class EmpiricalForecast:
             - contract.weights[2] * target
         )
 
-    def _continuation(self, option, state, catalog, q, scope=None, reference=False):
+    def _continuation(
+        self, option, state, catalog, q, scope=None, reference=False, upgrade_bucket=None
+    ):
         _, prior, _, cache = self._snapshot(state, catalog, q)
         tier = self.reference if reference else option.tier
         kind = "S0" if reference else option.structure
-        key = (tier, kind, option.k, option.thresholds, scope, reference)
+        key = (tier, kind, option.k, option.thresholds, scope, reference, upgrade_bucket)
         if key in cache:
             return cache[key]
         hist = Counter()
@@ -112,7 +137,25 @@ class EmpiricalForecast:
             todo = set()
             for i in ids:
                 d = state.decisions[i]
-                if reference or (d.source == "prior" and (scope is None or b == scope)):
+                is_upgrade_item = (
+                    not reference
+                    and upgrade_bucket is not None
+                    and b == upgrade_bucket
+                    and d.source == "S0"
+                    and len(d.dependencies) == 1
+                    and catalog.actions[d.dependencies[0]].tier != tier
+                    and (tier, i) in catalog.point
+                    and catalog.point[tier, i].key not in state.requested
+                )
+                if (
+                    reference
+                    or is_upgrade_item
+                    or (
+                        upgrade_bucket is None
+                        and d.source == "prior"
+                        and (scope is None or b == scope)
+                    )
+                ):
                     if (tier, i) not in catalog.point:
                         return None
                     point = catalog.point[tier, i]
@@ -132,19 +175,27 @@ class EmpiricalForecast:
             if not todo:
                 continue
             if kind in ("S1", "S2"):
-                groups = catalog.groups.get((tier, kind, option.k), ())
+                part_scope = set(ids)
+                groups = [
+                    grp
+                    for grp in catalog.groups.get((tier, kind, option.k), ())
+                    if part_scope.issuperset(grp.members)
+                ]
                 for g in state.assembler.assemble(todo, groups):
                     if g.key in state.requested or len(g.members) == 1:
                         continue
                     rows = self.scenarios(tier, kind, len(g.members), b)
                     if not rows:
                         return None
+                    fresh_members = todo.intersection(g.members)
                     todo.difference_update(g.members)
                     cost += catalog.estimate(g)
-                    for scores, points in rows:
+                    row_weights = self._group_scenario_weights(g.members, rows, prior)
+                    for w_row, (scores, points) in zip(row_weights, rows, strict=True):
                         for j in _gate(g, scores, state, option.thresholds):
-                            cost += catalog.estimate(catalog.point[tier, g.members[j]]) / len(rows)
-                            hist[points[j]] += 1 / len(rows)
+                            if g.members[j] in fresh_members:
+                                cost += catalog.estimate(catalog.point[tier, g.members[j]]) * w_row
+                                hist[points[j]] += w_row
             for i in sorted(todo):
                 entities = state.candidates[i].entities
                 score = (
@@ -180,7 +231,10 @@ class EmpiricalForecast:
         return cache[key]
 
     def estimate_global(self, plan, option, state, catalog, contract):
-        result = self._continuation(option, state, catalog, contract)
+        up_bucket = plan.name.split("/", 1)[0] if plan.name.endswith("/upgrade") else None
+        result = self._continuation(
+            option, state, catalog, contract, upgrade_bucket=up_bucket
+        )
         if result is None:
             return None
         value, cost = result
@@ -303,10 +357,15 @@ class EmpiricalVOI:
             positions.sort(
                 key=lambda item: (catalog.estimate(catalog.point[tier, item[1]]), item[1])
             )
+        group_weights = (
+            self.forecast._group_scenario_weights(ids, rows, prior)
+            if kind in ("S1", "S2")
+            else None
+        )
         for branch, (scores, points) in enumerate(rows):
             changes = {}
             rem = state.available - cost
-            weight = 1 / len(rows)
+            weight = group_weights[branch] if group_weights is not None else 1 / len(rows)
             if kind == "S0":
                 i = ids[0]
                 p = points[0]

@@ -1,7 +1,7 @@
 """Deployable controls for §§5.2, 5.6 and 5.7. All fits are external or paid."""
 
 from dataclasses import dataclass, replace
-from math import isfinite
+from math import fsum, isfinite
 from random import Random
 
 from ..contracts import Decision, Plan, Proposal
@@ -24,14 +24,44 @@ class BandCascade:
     low: float
     high: float
     upgrade: str = "tdec_9b"
+    enforce_cost_break_even: bool = False
+    cost_margin: float = 1.0
+    order_by_risk_per_cost: bool = False
 
     def __post_init__(self):
-        if not 0 <= self.low <= self.high <= 1 or self.tier == self.upgrade:
+        if (
+            not 0 <= self.low <= self.high <= 1
+            or self.tier == self.upgrade
+            or not isfinite(self.cost_margin)
+            or self.cost_margin <= 0
+        ):
             raise ValueError("invalid escalation band or tier")
+
+    def _break_even_allowance(self, state, catalog) -> float:
+        domain = [
+            cid
+            for cid, d in state.decisions.items()
+            if d.source != "rule"
+            and (self.tier, cid) in catalog.point
+            and (self.upgrade, cid) in catalog.point
+        ]
+        if not domain:
+            return 0.0
+        c_low = fsum(catalog.price(catalog.point[self.tier, cid]) for cid in domain)
+        c_high = fsum(catalog.price(catalog.point[self.upgrade, cid]) for cid in domain)
+        cap = max(0.0, self.cost_margin * (c_high - c_low))
+        spent_up = fsum(
+            catalog.price(catalog.point[self.upgrade, cid])
+            for cid in domain
+            if catalog.point[self.upgrade, cid].key in state.requested
+            and catalog.point[self.tier, cid].key in state.requested
+        )
+        return max(0.0, cap - spent_up)
 
     def propose_wave(self, state, catalog, contract):
         # Interleave escalation with scanning so upgrades can be paid at tight budgets.
-        actions = []
+        candidates = []
+        r, f, n = contract.weights
         for i, d in state.decisions.items():
             if d.source != "S0" or not self.low <= d.probability <= self.high:
                 continue
@@ -41,7 +71,26 @@ class BandCascade:
             if p is None:
                 return Proposal(reason="no coverage")
             if p.key not in state.requested and catalog.estimate(p) <= state.available + 1e-12:
-                actions.append(p)
+                candidates.append((i, d.probability, p))
+        if self.order_by_risk_per_cost or self.enforce_cost_break_even:
+            candidates.sort(
+                key=lambda item: (
+                    -min((r + n) * item[1], f * (1.0 - item[1]))
+                    / max(catalog.estimate(item[2]), 1e-12),
+                    catalog.estimate(item[2]),
+                    item[0],
+                )
+            )
+        actions = []
+        if self.enforce_cost_break_even:
+            rem_cap = self._break_even_allowance(state, catalog)
+            for _cid, _prob, p in candidates:
+                est = catalog.estimate(p)
+                if est < rem_cap - 1e-12:
+                    actions.append(p)
+                    rem_cap -= est
+        else:
+            actions = [p for _cid, _prob, p in candidates]
         if actions:
             return batch(state, contract, actions, "band upgrade")
         return StaticS0(self.tier).propose_wave(state, catalog, contract)

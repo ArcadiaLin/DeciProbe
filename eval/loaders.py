@@ -3,8 +3,8 @@
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
-from math import isnan
+from dataclasses import dataclass, replace
+from math import isfinite, isnan
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -93,6 +93,7 @@ def load_custom_bundle(
     split="test",
     tiers=None,
     feature_columns=(),
+    feature_costs=(),
     calibration=(),
     bucket_specs=(),
 ):
@@ -125,6 +126,12 @@ def load_custom_bundle(
             bucket_specs=bucket_specs,
             provenance=(("task", task), ("split", split)),
         )
+        if feature_costs:
+            raw_fc = feature_costs.items() if hasattr(feature_costs, "items") else feature_costs
+            norm_fc = tuple((str(k), float(v)) for k, v in raw_fc)
+            if any(not k or not isfinite(v) or v < 0 for k, v in norm_fc):
+                raise ValueError("invalid feature_costs")
+            bundle = replace(bundle, feature_costs=norm_fc)
         return bundle, truth_for(rows)
     if s0_df is None or rates is None:
         raise ValueError("provide s0_df and rates or a snapshot")
@@ -136,6 +143,7 @@ def load_custom_bundle(
         rates=rates,
         calibration=calibration,
         bucket_specs=bucket_specs,
+        feature_costs=feature_costs,
     )
     return bundle, truth_for(rows)
 

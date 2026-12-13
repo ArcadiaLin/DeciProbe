@@ -1188,10 +1188,12 @@ class CrossPartitionPolicy:
         ):
             groups = catalog.groups.get((self.tier, self.group_structure, self.k), ())
             if groups and state.assembler is not None:
+                part_scope = set(state.partitions[chosen_b])
+                scoped_groups = [g for g in groups if part_scope.issuperset(g.members)]
                 rem_set = set(unjudged_by_part[chosen_b])
                 feas_groups = [
                     g
-                    for g in state.assembler.assemble(rem_set, groups)
+                    for g in state.assembler.assemble(rem_set, scoped_groups)
                     if g.key not in state.requested
                     and feas.check(g, state, catalog, contract).feasible
                 ]
@@ -1211,12 +1213,403 @@ class CrossPartitionPolicy:
         )
 
 
+_DEFAULT_S1_EMPTY_OPEN: dict[str, float] = {
+    "tdec_0p8b": 0.4485,
+    "tdec_2b": 0.4013,
+    "tdec_4b": 0.3516,
+    "tdec_9b": 0.3424,
+}
+
+
+class _SingleFallbackPartitioner:
+    def partition(self, candidates, features, catalog):
+        return {"all": tuple(c.candidate_id for c in candidates)}
+
+
+def _infer_partitioner_features(partitioner) -> tuple[str, ...]:
+    feat = getattr(partitioner, "feature", None)
+    if feat == "__length_complexity__" or type(partitioner).__name__ == "LengthComplexityPartition":
+        return ("total_char_len", "constraint_cnt")
+    feats = getattr(partitioner, "features", None)
+    if isinstance(feats, (tuple, list)):
+        return tuple(str(f) for f in feats if f)
+    if isinstance(feat, str) and feat and not feat.startswith("__"):
+        return (feat,)
+    return ()
+
+
+@dataclass(frozen=True)
+class PartitionSelectionRecord:
+    """Auditable record of Wave-1 S0-as-sampling online partition selection (§3.1, §3.3)."""
+
+    probe_tier: str
+    sample_ids: tuple[str, ...]
+    observed_count: int
+    global_posterior_rate: float
+    chosen_name: str
+    feature_fee: float
+    expected_baseline_cost: float
+    expected_chosen_exec_cost: float
+    expected_net_saving: float
+    candidates_evaluated: tuple[tuple[str, float, float, float], ...]
+    bucket_posteriors: tuple[tuple[str, int, float], ...]
+
+
+@dataclass(frozen=True)
+class OnlinePartitionSelector:
+    """Zero-waste Wave-1 S0-as-sampling online partition selector with feature fee accounting.
+
+    Executes pointwise S0 on a uniform sample of candidates (which directly resolves those
+    candidates without wasted calls), evaluates candidate partitioners by expected remaining
+    execution cost + feature materialization fee, rebinds ControllerState partitions online,
+    and delegates subsequent waves to `inner`.
+    """
+
+    inner: WavePolicy
+    probe_tier: str = ""
+    sample_size: int = 32
+    candidates: tuple | None = None
+    default_prior: float = 0.25
+    prior_strength: float = 2.0
+    group_k: int = 4
+    group_overhead: float = 0.30
+    empty_open_rate: float | None = None
+    min_net_gain: float = 0.0
+    stop_when_quota_met: bool = True
+    seed: int = 20261212
+
+    def __post_init__(self):
+        if self.sample_size < 0:
+            raise ValueError("sample_size must be non-negative")
+        if not (0.0 < self.default_prior < 1.0) or self.prior_strength <= 0.0:
+            raise ValueError("invalid prior settings")
+        if self.group_k < 2 or not (0.0 <= self.group_overhead <= 2.0):
+            raise ValueError("invalid group pricing settings")
+        if self.empty_open_rate is not None and not (0.0 <= self.empty_open_rate <= 1.0):
+            raise ValueError("empty_open_rate must lie in [0, 1]")
+
+    def _resolve_tier(self, catalog) -> str:
+        if self.probe_tier:
+            return self.probe_tier
+        inner_tier = getattr(self.inner, "tier", "")
+        if inner_tier:
+            return str(inner_tier)
+        tiers = sorted({t for t, _ in catalog.point})
+        return tiers[0] if tiers else ""
+
+    def _candidate_specs(self, state) -> tuple[tuple[str, object, tuple[str, ...]], ...]:
+        builder = state.memory.get("partition_builder")
+        if self.candidates is None:
+            raw = state.memory.get("default_partition_candidates") or (
+                ("single", _SingleFallbackPartitioner(), ()),
+            )
+        else:
+            raw = self.candidates
+        specs: list[tuple[str, object, tuple[str, ...]]] = []
+        has_single = False
+        for entry in raw:
+            if len(entry) == 2:
+                name, part_obj = entry
+                if isinstance(part_obj, (str, dict)) and callable(builder):
+                    part_obj = builder(part_obj)
+                req = _infer_partitioner_features(part_obj)
+            elif len(entry) == 3:
+                name, part_obj, req_raw = entry
+                if isinstance(part_obj, (str, dict)) and callable(builder):
+                    part_obj = builder(part_obj)
+                req = tuple(str(f) for f in req_raw if f)
+            else:
+                raise ValueError(f"invalid partition candidate entry {entry!r}")
+            if str(name) == "single" or type(part_obj).__name__ in (
+                "SinglePartition",
+                "_SingleFallbackPartitioner",
+            ):
+                has_single = True
+            specs.append((str(name), part_obj, req))
+        if not has_single:
+            specs.insert(0, ("single", _SingleFallbackPartitioner(), ()))
+        return tuple(specs)
+
+    def _init_plan(self, state, catalog, contract) -> dict:
+        key = ("online_part_select", id(self))
+        if key in state.memory:
+            return state.memory[key]
+        tier = self._resolve_tier(catalog)
+        pool = [
+            cid
+            for cid, d in state.decisions.items()
+            if d.source != "rule" and (tier, cid) in catalog.point
+        ]
+        ranked = sorted(pool, key=lambda cid: _rank_bytes("part_select_probe", self.seed, cid))
+        m_eff = min(self.sample_size, len(ranked))
+        info = {
+            "tier": tier,
+            "sample_ids": tuple(ranked[:m_eff]),
+            "selected": False,
+        }
+        state.memory[key] = info
+        return info
+
+    def _confirmed_qualifying(self, state, contract) -> int:
+        return sum(
+            1
+            for d in state.decisions.values()
+            if d.eligible
+            and d.probability is not None
+            and d.source not in ("prior",)
+            and not d.source.startswith(("S1", "S2"))
+            and contract.gain(d.probability) >= -1e-15
+        )
+
+    def _rel_group_cost(self, p_b: float, gamma_k: float, alpha_0: float) -> float:
+        q_empty = (1.0 - _clip_prob(p_b, 1e-6)) ** self.group_k
+        return min(1.0, gamma_k + 1.0 - (1.0 - alpha_0) * q_empty)
+
+    def _select_partition(self, info: dict, state, catalog, contract) -> None:
+        info["selected"] = True
+        tier = info["tier"]
+        paid_probs = {
+            cid: float(state.decisions[cid].probability)
+            for cid in info["sample_ids"]
+            if state.decisions[cid].source in ("S0", "S4", "rule")
+            and state.decisions[cid].probability is not None
+        }
+        n_obs = len(paid_probs)
+        s_obs = fsum(paid_probs.values())
+        p_bar = _clip_prob(
+            (self.prior_strength * self.default_prior + s_obs) / (self.prior_strength + n_obs),
+            1e-6,
+        )
+
+        rem_all = [
+            cid
+            for cid, d in state.decisions.items()
+            if d.source == "prior" and (tier, cid) in catalog.point
+        ]
+        c0_map = {cid: catalog.estimate(catalog.point[tier, cid]) for cid in rem_all}
+        c0_mean = (fsum(c0_map.values()) / len(c0_map)) if c0_map else 0.0
+        min_act_cost = min(c0_map.values()) if c0_map else 0.0
+
+        has_groups = any(t == tier and kind in ("S1", "S2") for t, kind, _ in catalog.groups)
+        alpha_0 = (
+            float(self.empty_open_rate)
+            if self.empty_open_rate is not None
+            else _DEFAULT_S1_EMPTY_OPEN.get(tier, 0.35)
+        )
+        gamma_k = self.group_overhead
+        grp_specs = catalog.groups.get((tier, "S1", self.group_k), ())
+        if grp_specs and c0_mean > 1e-12:
+            per_item_grp = fsum(catalog.estimate(g) / max(len(g.members), 1) for g in grp_specs) / len(
+                grp_specs
+            )
+            gamma_k = per_item_grp / c0_mean
+
+        k_rem = None
+        if contract.limit is not None:
+            k_rem = max(0, int(contract.limit) - self._confirmed_qualifying(state, contract))
+
+        items_list = list(state.candidates.values())
+        fmap = {cid: dict(c.features) for cid, c in state.candidates.items()}
+        evaluated_raw: list[
+            tuple[str, dict[str, tuple[str, ...]], dict[str, float], tuple[str, ...], float, float]
+        ] = []
+
+        for name, part_obj, req_feats in self._candidate_specs(state):
+            if any(
+                all(_feature_value(c, feat) is None for c in items_list) for feat in req_feats
+            ):
+                continue
+            fee = fsum(catalog.feature_fee(feat) for feat in dict.fromkeys(req_feats))
+            if fee > 0.0 and (not rem_all or fee + min_act_cost > state.available + 1e-12):
+                continue
+            try:
+                raw_parts = part_obj.partition(items_list, fmap, catalog)
+            except (KeyError, ValueError):
+                continue
+            parts = {str(b): tuple(ids) for b, ids in raw_parts.items() if ids}
+            if not parts:
+                continue
+
+            post_b: dict[str, float] = {}
+            bucket_rows: list[tuple[float, int, float, float]] = []
+            for b_name, ids in parts.items():
+                j_b = [paid_probs[cid] for cid in ids if cid in paid_probs]
+                p_b = _clip_prob(
+                    (self.prior_strength * p_bar + fsum(j_b)) / (self.prior_strength + len(j_b)),
+                    1e-6,
+                )
+                post_b[b_name] = p_b
+                rem_b = [cid for cid in ids if cid in c0_map]
+                if not rem_b:
+                    continue
+                c_b = fsum(c0_map[cid] for cid in rem_b) / len(rem_b)
+                rel_c = self._rel_group_cost(p_b, gamma_k, alpha_0) if has_groups else 1.0
+                eff_unit_cost = c_b * rel_c
+                yield_per_cost = p_b / max(eff_unit_cost, 1e-12)
+                bucket_rows.append((yield_per_cost, len(rem_b), p_b, eff_unit_cost))
+
+            if not rem_all or k_rem == 0:
+                exec_cost = 0.0
+            elif k_rem is None:
+                exec_cost = fsum(n_rem * unit_c for _, n_rem, _, unit_c in bucket_rows)
+            else:
+                need = float(k_rem)
+                cost_acc = 0.0
+                for _, n_rem, p_b, unit_c in sorted(bucket_rows, reverse=True):
+                    if need <= 1e-12:
+                        break
+                    avail_pos = n_rem * p_b
+                    take_items = float(n_rem) if avail_pos <= need + 1e-12 else need / max(p_b, 1e-12)
+                    cost_acc += take_items * unit_c
+                    need -= take_items * p_b
+                exec_cost = cost_acc
+
+            evaluated_raw.append((name, parts, post_b, req_feats, exec_cost, fee))
+
+        single_parts = {"all": tuple(c.candidate_id for c in items_list)}
+        single_post = {"all": p_bar}
+        baseline_cost = next(
+            (ec for nm, _, _, _, ec, _ in evaluated_raw if nm == "single"),
+            float(len(rem_all)) * c0_mean,
+        )
+
+        chosen_name = "single"
+        chosen_parts = single_parts
+        chosen_post = single_post
+        chosen_feats: tuple[str, ...] = ()
+        chosen_exec_cost = baseline_cost
+        chosen_fee = 0.0
+        best_saving = 0.0
+
+        summary_rows: list[tuple[str, float, float, float]] = []
+        for name, parts, post_b, req_feats, exec_cost, fee in evaluated_raw:
+            net_saving = baseline_cost - (exec_cost + fee)
+            summary_rows.append((name, exec_cost, fee, net_saving))
+            threshold = 0.0 if name == "single" else max(0.0, float(self.min_net_gain))
+            if net_saving > best_saving + 1e-12 and net_saving >= threshold - 1e-12:
+                best_saving = net_saving
+                chosen_name = name
+                chosen_parts = parts
+                chosen_post = post_b
+                chosen_feats = req_feats
+                chosen_exec_cost = exec_cost
+                chosen_fee = fee
+
+        state.repartition(chosen_parts)
+        state.memory["partition_posteriors"] = dict(chosen_post)
+        queued_now: list[tuple[str, float]] = []
+        for feat in dict.fromkeys(chosen_feats):
+            f_cost = catalog.feature_fee(feat)
+            if f_cost > 0.0:
+                state.queue_auxiliary_charge(f"feature:{feat}", f_cost)
+                queued_now.append((feat, f_cost))
+            else:
+                catalog.mark_materialized(feat)
+        if chosen_fee > 0.0:
+            state.available = max(0.0, state.available - chosen_fee)
+
+        if hasattr(self.inner, "prepare"):
+            self.inner.prepare(state, catalog, contract)
+
+        record = PartitionSelectionRecord(
+            probe_tier=tier,
+            sample_ids=info["sample_ids"],
+            observed_count=n_obs,
+            global_posterior_rate=p_bar,
+            chosen_name=chosen_name,
+            feature_fee=chosen_fee,
+            expected_baseline_cost=baseline_cost,
+            expected_chosen_exec_cost=chosen_exec_cost,
+            expected_net_saving=best_saving if chosen_name != "single" else 0.0,
+            candidates_evaluated=tuple(summary_rows),
+            bucket_posteriors=tuple(
+                (b_name, len(chosen_parts[b_name]), chosen_post[b_name]) for b_name in chosen_parts
+            ),
+        )
+        state.memory["partition_selection"] = record
+        info["queued_features"] = tuple(queued_now)
+        info["fallback_single"] = (single_parts, single_post, baseline_cost)
+
+    def prepare(self, state, catalog, contract) -> None:
+        self._init_plan(state, catalog, contract)
+        if hasattr(self.inner, "prepare"):
+            self.inner.prepare(state, catalog, contract)
+
+    def after_wave(self, state, catalog, contract) -> None:
+        info = self._init_plan(state, catalog, contract)
+        if info["selected"] and hasattr(self.inner, "after_wave"):
+            self.inner.after_wave(state, catalog, contract)
+
+    def propose_wave(self, state, catalog, contract) -> Proposal:
+        info = self._init_plan(state, catalog, contract)
+        tier = info["tier"]
+        just_selected = False
+        if not info["selected"]:
+            if (
+                self.stop_when_quota_met
+                and contract.limit is not None
+                and self._confirmed_qualifying(state, contract) >= contract.limit
+            ):
+                self._select_partition(info, state, catalog, contract)
+                return Proposal(reason="quota met")
+
+            feas = getattr(state, "feasibility", None) or ActionFeasibility()
+            left = state.available
+            probe_todo = []
+            for cid in info["sample_ids"]:
+                if state.decisions[cid].source != "prior":
+                    continue
+                act = catalog.point[tier, cid]
+                if act.key in state.requested:
+                    continue
+                est = catalog.estimate(act)
+                if est > left + 1e-12 or not feas.check(act, state, catalog, contract).feasible:
+                    break
+                probe_todo.append(act)
+                left -= est
+            if probe_todo:
+                return batch(state, contract, probe_todo, f"partition probe:{tier}")
+
+            self._select_partition(info, state, catalog, contract)
+            just_selected = True
+
+        prop = self.inner.propose_wave(state, catalog, contract)
+        if just_selected and not prop.actions and info.get("queued_features"):
+            # Do not pay a feature materialization fee if no post-selection action can run.
+            queued_keys = {f"feature:{feat}" for feat, _ in info["queued_features"]}
+            refund = fsum(cost for key, cost in state.queued_auxiliary if key in queued_keys)
+            state.queued_auxiliary = [
+                (k, c) for k, c in state.queued_auxiliary if k not in queued_keys
+            ]
+            state.available += refund
+            single_parts, single_post, baseline_cost = info["fallback_single"]
+            state.repartition(single_parts)
+            state.memory["partition_posteriors"] = dict(single_post)
+            prev_rec: PartitionSelectionRecord = state.memory["partition_selection"]
+            state.memory["partition_selection"] = PartitionSelectionRecord(
+                probe_tier=prev_rec.probe_tier,
+                sample_ids=prev_rec.sample_ids,
+                observed_count=prev_rec.observed_count,
+                global_posterior_rate=prev_rec.global_posterior_rate,
+                chosen_name="single",
+                feature_fee=0.0,
+                expected_baseline_cost=baseline_cost,
+                expected_chosen_exec_cost=baseline_cost,
+                expected_net_saving=0.0,
+                candidates_evaluated=prev_rec.candidates_evaluated,
+                bucket_posteriors=(("all", len(single_parts["all"]), single_post["all"]),),
+            )
+        return prop
+
+
 __all__ = [
     "CalibrationRecord",
     "CrossPartitionPolicy",
     "IPWPlattEstimator",
     "OnlineCalibrationPolicy",
+    "OnlinePartitionSelector",
     "PartitionRateEstimate",
+    "PartitionSelectionRecord",
     "PropagationMode",
     "SamplingScheme",
     "apply_platt",

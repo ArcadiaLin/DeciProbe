@@ -192,11 +192,13 @@ def audit_trace(
         return val
 
     paid_keys: set[str] = set()
+    paid_aux_keys: set[str] = set()
     requested_keys: set[str] = set()
     paid_charges: list[float] = []
     spent = 0.0
     predicted_total = 0.0
     s4_entities_seen: set[tuple[str, str]] = set()
+    feature_cost_map = {str(k): float(v) for k, v in (bundle.feature_costs or ())}
 
     # Independent four-term ledger state carried across waves
     committed_map: dict[str, float] = {}
@@ -310,8 +312,32 @@ def audit_trace(
                         expected_wave_unfulfilled.append(rec_uf)
                         expected_all_unfulfilled.append(rec_uf)
 
-        # Step B: Reconstruct pre-dispatch reservation across proposed -> dispatched / rejected
+        # Step B: Reconstruct pre-dispatch reservation across auxiliary charges + proposed actions
         new_map: dict[str, float] = {}
+        aux_charges = [tuple(pair) for pair in w.get("auxiliary_charges", ())]
+        for aux_key, aux_cost_raw in aux_charges:
+            aux_cost = float(aux_cost_raw)
+            if (
+                not isinstance(aux_key, str)
+                or not aux_key
+                or aux_key in actions_by_key
+                or aux_key in paid_aux_keys
+                or aux_key in new_map
+                or not isfinite(aux_cost)
+                or aux_cost < 0
+            ):
+                raise ValueError(f"wave[{idx}] invalid or duplicate auxiliary charge {aux_key!r}")
+            if aux_key.startswith("feature:"):
+                feat_name = aux_key.removeprefix("feature:")
+                if feat_name in feature_cost_map and not isclose(
+                    aux_cost, feature_cost_map[feat_name], rel_tol=1e-12, abs_tol=1e-12
+                ):
+                    raise ValueError(
+                        f"wave[{idx}] feature charge {aux_cost} != declared {feature_cost_map[feat_name]}"
+                    )
+            if available_budget(new_map) + 1e-12 < aux_cost:
+                raise ValueError(f"wave[{idx}] auxiliary charge {aux_key} exceeded budget")
+            new_map[aux_key] = aux_cost
         disp_idx = 0
         rej_idx = 0
         covered_in_wave: set[str] = set()
@@ -457,7 +483,7 @@ def audit_trace(
         total_reserved = fsum(
             (res_bal["settled"], res_bal["inflight"], res_bal["committed"], res_bal["new"])
         )
-        if dispatched and total_reserved > contract.budget + 1e-9:
+        if (dispatched or aux_charges) and total_reserved > contract.budget + 1e-9:
             raise ValueError(
                 f"wave[{idx}] violated budget reservation inequality: "
                 f"{total_reserved} > {contract.budget}"
@@ -465,6 +491,11 @@ def audit_trace(
         predicted_total += expected_res_new
 
         # Step C: Settle actual charges and reconstruct post-wave followup commitments
+        for aux_key, _ in aux_charges:
+            c_aux = new_map.pop(aux_key)
+            paid_aux_keys.add(aux_key)
+            paid_charges.append(c_aux)
+            spent += c_aux
         for a_dict in dispatched:
             key = a_dict["key"]
             spec = actions_by_key[key]

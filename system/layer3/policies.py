@@ -71,7 +71,9 @@ class StaticGroups:
             state.memory[key] = tuple(
                 g
                 for ids in state.partitions.values()
-                for g in state.assembler.assemble(ids, groups)
+                for g in state.assembler.assemble(
+                    ids, [grp for grp in groups if set(ids).issuperset(grp.members)]
+                )
             )
         return state.memory[key]
 
@@ -325,7 +327,8 @@ def _build_bucket_candidates(
                 continue
             exec_actions.extend(exec_atoms)
         elif opt.structure != "S0":
-            sample = [g for g in groups if g.key in catalog.paid and scope.issuperset(g.members)]
+            scoped_groups = [g for g in groups if scope.issuperset(g.members)]
+            sample = [g for g in scoped_groups if g.key in catalog.paid]
             if sample:
                 baseline = fsum(catalog.point[opt.tier, c].cost for a in sample for c in a.members)
                 fb = fsum(_paid_group_fallback_cost(opt, a, state, catalog) for a in sample)
@@ -335,7 +338,7 @@ def _build_bucket_candidates(
                     fraction = fb / baseline
             raw_groups = []
             exec_groups = []
-            for a in state.assembler.assemble(current, groups):
+            for a in state.assembler.assemble(current, scoped_groups):
                 if a.key in state.requested:
                     continue
                 res = gate_feas.check(a, state, catalog, contract)
@@ -581,6 +584,7 @@ class GlobalWaveJoint:
 
     # Paid direct S0s may compete for a strictly higher tier, never downgrade.
     upgrade_order: tuple[str, ...] = ()
+    enforce_upgrade_break_even: bool = False
     shortlist: int | None = None
     score_seed_tier: str | None = None
 
@@ -588,7 +592,8 @@ class GlobalWaveJoint:
         if self.shortlist is not None and self.shortlist < 1:
             raise ValueError("invalid per-option shortlist")
         if self.upgrade_order and (
-            self.valuer is None or len(set(self.upgrade_order)) != len(self.upgrade_order)
+            (self.valuer is None and self.forecaster is None)
+            or len(set(self.upgrade_order)) != len(self.upgrade_order)
         ):
             raise ValueError("explicit tier order and action valuer required")
         if self.schedule not in ("gain_over_cost", "sequential", "round_robin"):
@@ -606,11 +611,32 @@ class GlobalWaveJoint:
             return [(cursor + 1 + offset) % n_parts for offset in range(n_parts)]
         return list(range(n_parts))
 
+    def _pair_upgrade_allowance(self, low_tier: str, high_tier: str, state, catalog) -> float:
+        domain = [
+            cid
+            for cid, d in state.decisions.items()
+            if d.source != "rule"
+            and (low_tier, cid) in catalog.point
+            and (high_tier, cid) in catalog.point
+        ]
+        if not domain:
+            return 0.0
+        c_low = fsum(catalog.price(catalog.point[low_tier, cid]) for cid in domain)
+        c_high = fsum(catalog.price(catalog.point[high_tier, cid]) for cid in domain)
+        spent_up = fsum(
+            catalog.price(catalog.point[high_tier, cid])
+            for cid in domain
+            if catalog.point[high_tier, cid].key in state.requested
+            and catalog.point[low_tier, cid].key in state.requested
+        )
+        return max(0.0, (c_high - c_low) - spent_up)
+
     def propose_wave(self, state, catalog, contract):
         options = _resolve_options(self.options, catalog)
         remaining = {x for x, d in state.decisions.items() if d.source == "prior"}
         upgrades = {}
-        if self.upgrade_order and not contract.has_floor:
+        pair_caps: dict[tuple[str, str], float] = {}
+        if self.upgrade_order and (not contract.has_floor or self.forecaster is not None):
             ranks = {t: j for j, t in enumerate(self.upgrade_order)}
             for i, d in state.decisions.items():
                 if d.source != "S0":
@@ -623,6 +649,13 @@ class GlobalWaveJoint:
                         continue
                     p = catalog.point.get((opt.tier, i))
                     if p and p.key not in state.requested:
+                        if self.enforce_upgrade_break_even:
+                            cap = pair_caps.get((prev, opt.tier))
+                            if cap is None:
+                                cap = self._pair_upgrade_allowance(prev, opt.tier, state, catalog)
+                                pair_caps[prev, opt.tier] = cap
+                            if catalog.estimate(p) >= cap - 1e-12:
+                                continue
                         upgrades.setdefault(j, {})[i] = p
         if not remaining and not upgrades:
             return Proposal(reason="complete")
@@ -661,6 +694,18 @@ class GlobalWaveJoint:
                 acts = tuple(
                     p for p in acts if gate_feas.check(p, state, catalog, contract).feasible
                 )
+                if acts and self.enforce_upgrade_break_even and self.valuer is None:
+                    trimmed = []
+                    used_by_pair: dict[tuple[str, str], float] = {}
+                    for p in acts:
+                        cid = p.members[0]
+                        prev = catalog.actions[state.decisions[cid].dependencies[0]].tier
+                        cap = pair_caps.get((prev, p.tier), 0.0)
+                        est = catalog.estimate(p)
+                        if used_by_pair.get((prev, p.tier), 0.0) + est < cap - 1e-12:
+                            trimmed.append(p)
+                            used_by_pair[prev, p.tier] = used_by_pair.get((prev, p.tier), 0.0) + est
+                    acts = tuple(trimmed)
                 if acts:
                     opt = options[j]
                     plan = Plan(
