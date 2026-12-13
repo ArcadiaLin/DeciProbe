@@ -61,12 +61,16 @@ def fit_forecast(
                 points[tier, i] = p
                 add(tier, "S0", 1, (i,), ((), (p,)))
         for a in b.actions:
-            if a.kind not in ("S1", "S2") or not all((a.tier, i) in points for i in a.members):
+            if (
+                a.kind not in ("S1", "S2")
+                or len(a.members) <= 1
+                or not all((a.tier, i) in points for i in a.members)
+            ):
                 continue
             o = obs[a.key]
             scores = (
                 ()
-                if o.invalid
+                if o.invalid or not o.probabilities
                 else (
                     (est.estimate(o.probabilities[1], a, cat),)
                     if a.kind == "S1"
