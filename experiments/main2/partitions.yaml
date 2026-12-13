@@ -1,0 +1,76 @@
+# Stage 1 (§2.1) full development-set 1D & 2D bucketing study and persistent store config.
+# Operates strictly offline without modifying or invoking `system/`.
+# Sealed confirmation sets (`sealed_fresh_holdout`, `old_V`) are strictly excluded.
+
+schema_version: main2-partitions-v1
+e17_config: experiments/e17-operator-structure/config/default.yaml
+main2_config: experiments/main2/development.yaml
+
+bge_m3:
+  model_dir: /srv/models/BAAI/bge-m3
+  python_bin: experiments/semstats-semceb-sf1000/.venv/bin/python
+  gpus: [0, 1]
+  max_length: 1024
+  batch_size: 64
+
+splits:
+  cal_only_tasks: [semceb_Q000, semceb_Q047, semceb_Q071]
+  entity_split_parquets:
+    semceb_Q063: runs/e17-operator-structure/sample_manifest/items/semceb_Q063__S4_score_1d.parquet
+    semceb_Q064: runs/e17-operator-structure/sample_manifest/items/semceb_Q064__S4_score_1d.parquet
+
+grouping:
+  group_sizes: [4, 8]
+  seed: 20261211
+  probe_min_groups: 8
+  fallback_min_groups: 4
+
+random_controls:
+  repetitions: 200
+  seed: 20261213
+  beat_quantile: 0.975
+  strong_v_share: 0.10
+
+fitting:
+  zero_min_share: 0.05
+  # Match E16 strictly for B <= 4; scale floor proportionally for finer B in {6, 8} and 2D cells
+  e16_min_items: 100
+  e16_min_groups: 20
+  fine_min_items_floor: 25
+  fine_min_groups_floor: 5
+  cell_2d_min_items_floor: 20
+
+bucket_counts_1d: [2, 3, 4, 6, 8]
+
+features_1d:
+  bge_m3_cos: [quantile]
+  total_char_len: [quantile]
+  bm25: [quantile, zero_bucket_then_quantile]
+  keyword_overlap: [quantile, zero_bucket_then_quantile]
+  tfidf_cos: [quantile, zero_bucket_then_quantile]
+
+features_2d:
+  - feat1: total_char_len
+    var1: quantile
+    feat2: bge_m3_cos
+    var2: quantile
+    grids: [[2, 2], [2, 3], [2, 4]]
+  - feat1: total_char_len
+    var1: quantile
+    feat2: bm25
+    var2: zero_bucket_then_quantile
+    grids: [[2, 2], [2, 3], [2, 4]]
+  - feat1: bge_m3_cos
+    var1: quantile
+    feat2: bm25
+    var2: zero_bucket_then_quantile
+    grids: [[2, 2], [2, 3], [2, 4]]
+  - feat1: bge_m3_cos
+    var1: quantile
+    feat2: keyword_overlap
+    var2: zero_bucket_then_quantile
+    grids: [[2, 2], [2, 3], [2, 4]]
+
+paired_predicates:
+  - [fever_supports, fever_refutes]
+  - [movie_positive, movie_negative]

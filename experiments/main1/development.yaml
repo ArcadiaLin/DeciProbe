@@ -1,0 +1,36 @@
+# Frozen development configuration for Main1 (Premise, Accounting & Fallback Risk).
+# Independent confirmation sets remain strictly sealed.
+e16_dir: runs/e16-bucket-criteria/active_e02_semceb
+e17_dir: runs/e17-operator-structure
+e14_dir: runs/e14-gold-loss-ladder
+snapshot: runs/acquisition/development-v1
+main2_audited: runs/main2/audited
+
+dm_tiers: [tdec_0p8b, tdec_2b, tdec_4b, tdec_9b]
+extended_dm_tiers: [tdec_0p8b, tdec_2b, tdec_4b, tdec_9b, tdec_27b]
+llm_tiers: [qwen4_off, qwen4_low, qwen4_high]
+
+gold_tasks:
+  - movie_positive
+  - fever_supports
+  - enron_entity
+  - enron_pipeline
+  - rotowire_points20
+  - esci_exact
+
+self_join_tasks:
+  - semceb_Q063
+  - semceb_Q064
+  - semceb_Q068
+  - semceb_Q070
+  - semceb_Q083
+
+partial_label_tasks:
+  - rotowire_points20
+  - enron_nonnews
+
+escalation_fractions: [0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50, 0.60, 0.80, 1.00]
+risk_ratio_grid: [0.005, 0.01, 0.02, 0.05, 0.10, 0.20, 0.50, 1.00, 2.00, 5.00, 10.00, 25.00, 50.00]
+bootstrap:
+  n_boot: 1000
+  seed: 20261213
