@@ -1,0 +1,39 @@
+# Development regression. Independent confirmation remains sealed.
+snapshot: runs/acquisition/development-v1
+version: 576fc85d4f8306f01783183dd2142acddd9d88a8383027006d7070d26b09da70
+tiers: [tdec_0p8b, tdec_2b, tdec_4b, tdec_9b]
+k: [4, 8]
+# E17 load strata fixed independently of the controller under test.
+# Null means unclassified and excluded from property error denominators.
+groups:
+  biodex_reaction: {b0: true}
+  enron_entity: {b0+b1+b2: null}
+  enron_pipeline: {b0+b1+b2: null}
+  esci_exact: {b3: false}
+  fever_supports: {b2: false, b3: false}
+  movie_negative: {b2: false, b3: false}
+  semceb_Q023: {b0: true, b1: true, b2: true, b3: null}
+  semceb_Q068: {b0: null, b1: null, b2: null, b3: null}
+  semceb_Q083: {b0: null, b1: null, b2: null, b3: null}
+# S4 requires both a scalar rubric and reuse.
+S4: {semceb_Q064: true, semceb_Q063: false, rotowire_points20: false}
+equivalence: {semceb_Q068: true, semceb_Q083: false}
+strict_order: {semceb_Q064: true, semceb_Q083: false}
+objective: U_bal
+epsilon_per_candidate: 0.01
+bootstrap: {n_boot: 1000, seed: 20261213}
+wave_size: 128
+s1_threshold: 0.5
+s2_thresholds: [0.9, 0.95]
+edge_threshold: 0.95
+probes:
+  sizes: [4, 16, 32]
+  primary: 16
+  seeds: [20261213, 20261214, 20261215]
+  rules: {min_valid: 2, max_cost_ratio: 0.95, max_violation_rate: 0, audit_closed: true}
+sensitivity:
+  closure_waves: [32, 512]
+  closure_thresholds: [0.8, 0.99]
+  s1: [0.01, 0.05, 0.1, 0.2, 0.35, 0.5, 0.7, 0.9]
+  theta0: [0.5, 0.7, 0.8, 0.9, 0.95, 0.99, 0.999]
+  theta1: [0.5, 0.7, 0.8, 0.9, 0.95, 0.99, 0.999]
