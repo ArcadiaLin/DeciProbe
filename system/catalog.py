@@ -56,7 +56,13 @@ class BudgetLedger:
 
     def reserve_auxiliary(self, key: str, cost: float) -> bool:
         """Reserve a one-off auxiliary charge (e.g. feature/view materialization) in this wave."""
-        if not key or key in self.charges or key in self.new or key in self.inflight or key in self.committed:
+        if (
+            not key
+            or key in self.charges
+            or key in self.new
+            or key in self.inflight
+            or key in self.committed
+        ):
             raise ValueError(f"invalid or duplicate auxiliary reservation {key!r}")
         if not isfinite(cost) or cost < 0:
             raise ValueError("invalid auxiliary cost")
@@ -117,7 +123,10 @@ class Catalog:
         for k, v in self.feature_costs.items():
             if not isfinite(v) or v < 0:
                 raise ValueError(f"invalid feature cost {k}={v}")
+        self.registered_features: set[str] = set(self.feature_costs)
         self.materialized_features: set[str] = set()
+        self.sampled_features: dict[str, set[str]] = defaultdict(set)
+        self.paid_feature_charges: dict[str, float] = defaultdict(float)
         self.paid: dict[str, Observation] = {}
         self.actions: dict[str, ActionSpec] = {}
         self.point = {}
@@ -148,10 +157,61 @@ class Catalog:
             raise ValueError(obs.key)
         self.paid[obs.key] = obs
 
-    def feature_fee(self, feature: str) -> float:
-        if feature in self.materialized_features:
-            return 0.0
-        return float(self.feature_costs.get(feature, 0.0))
+    def has_feature(self, feature: str) -> bool:
+        return str(feature) in self.registered_features
 
-    def mark_materialized(self, feature: str) -> None:
-        self.materialized_features.add(str(feature))
+    def feature_state(self, feature: str) -> str:
+        feat = str(feature)
+        if feat in self.materialized_features or self.feature_costs.get(feat, 0.0) <= 0.0:
+            return "full_materialized"
+        if self.sampled_features.get(feat):
+            return "sample_materialized"
+        return "unmaterialized"
+
+    def feature_fee(self, feature: str) -> float:
+        feat = str(feature)
+        if feat in self.materialized_features:
+            return 0.0
+        total = float(self.feature_costs.get(feat, 0.0))
+        return max(0.0, total - self.paid_feature_charges.get(feat, 0.0))
+
+    def sample_feature_fee(self, feature: str, sample_ids, candidates) -> float:
+        feat = str(feature)
+        if feat in self.materialized_features:
+            return 0.0
+        total = float(self.feature_costs.get(feat, 0.0))
+        if total <= 0.0 or not candidates:
+            return 0.0
+        already = self.sampled_features.get(feat, set())
+        new_ids = [
+            str(cid)
+            for cid in dict.fromkeys(sample_ids)
+            if str(cid) in candidates and str(cid) not in already
+        ]
+        if not new_ids:
+            return 0.0
+        if all(bool(c.entities) for c in candidates.values()):
+            all_units = {e for c in candidates.values() for e in c.entities}
+            paid_units = {
+                e for cid in already if cid in candidates for e in candidates[cid].entities
+            }
+            new_units = {e for cid in new_ids for e in candidates[cid].entities} - paid_units
+            frac = (len(new_units) / len(all_units)) if all_units else 0.0
+        else:
+            frac = len(new_ids) / len(candidates)
+        return min(self.feature_fee(feat), total * frac)
+
+    def record_feature_sample(self, feature: str, sample_ids, charge: float) -> None:
+        feat = str(feature)
+        if not isfinite(charge) or charge < 0:
+            raise ValueError(f"invalid sample feature charge {charge}")
+        self.sampled_features[feat].update(map(str, sample_ids))
+        self.paid_feature_charges[feat] += float(charge)
+
+    def mark_materialized(self, feature: str, charge: float = 0.0) -> None:
+        feat = str(feature)
+        if not isfinite(charge) or charge < 0:
+            raise ValueError(f"invalid feature charge {charge}")
+        if feat not in self.materialized_features:
+            self.materialized_features.add(feat)
+            self.paid_feature_charges[feat] += float(charge)

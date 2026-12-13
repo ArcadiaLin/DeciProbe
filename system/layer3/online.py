@@ -84,6 +84,9 @@ class CalibrationRecord:
     supported_strata: tuple[str, ...] = ()
     covered_size: int = -1  # -1 means the whole query (no scope restriction)
     phase1_probabilities: tuple[tuple[str, float], ...] = ()
+    requested_size: int = 0
+    paid_target_count: int = 0
+    paid_reference_count: int = 0
 
 
 def fit_ipw_platt(
@@ -458,6 +461,7 @@ class OnlineCalibrationPolicy:
     l2: float = 1e-2
     use_prior_coeff: bool = True
     use_reference_prior: bool = True
+    apply_calibration: bool = True
     seed: int = 20261212
 
     def __post_init__(self):
@@ -576,7 +580,7 @@ class OnlineCalibrationPolicy:
             "covered_cids": covered_cids,
             "orig_prior": orig_prior,
             "probe_cap": probe_cap,
-            "fitted": len(sample_ids) == 0,
+            "fitted": False,
             "coeff": None,
             "swept": True,
         }
@@ -584,7 +588,9 @@ class OnlineCalibrationPolicy:
         return info
 
     def prepare(self, state, catalog, contract) -> None:
-        self._init_plan(state, catalog, contract)
+        info = self._init_plan(state, catalog, contract)
+        if not info["fitted"] and not info["sample_ids"]:
+            self._try_fit(info, state, catalog, contract)
         if hasattr(self.inner, "prepare"):
             self.inner.prepare(state, catalog, contract)
 
@@ -667,31 +673,40 @@ class OnlineCalibrationPolicy:
                 prior_coeff=info["orig_prior"],
                 l2=self.l2,
             )
-            info["coeff"] = fitted_coeff
-            info["swept"] = False
+            if self.apply_calibration:
+                info["coeff"] = fitted_coeff
+                info["swept"] = False
 
-            online_store = getattr(catalog, "_online_ipw_platt", None)
-            if online_store is None:
-                online_store = {}
-                catalog._online_ipw_platt = online_store
-            online_store[(self.target_kind, self.target_tier)] = (
-                fitted_coeff,
-                info["covered_cids"],
-            )
+                online_store = getattr(catalog, "_online_ipw_platt", None)
+                if online_store is None:
+                    online_store = {}
+                    catalog._online_ipw_platt = online_store
+                online_store[(self.target_kind, self.target_tier)] = (
+                    fitted_coeff,
+                    info["covered_cids"],
+                )
 
-            # When all partitions are covered, also populate catalog.calibration so default
-            # FrozenPlatt works
-            if info["covered_cids"] is None:
-                catalog.calibration[(self.target_kind, self.target_tier, "")] = fitted_coeff
-                for cid in state.candidates:
-                    act = catalog.point.get((self.target_tier, cid))
-                    if act is not None and act.bucket:
-                        catalog.calibration[(self.target_kind, self.target_tier, act.bucket)] = (
-                            fitted_coeff
-                        )
+                # When all partitions are covered, also populate catalog.calibration so default
+                # FrozenPlatt works
+                if info["covered_cids"] is None:
+                    catalog.calibration[(self.target_kind, self.target_tier, "")] = fitted_coeff
+                    for cid in state.candidates:
+                        act = catalog.point.get((self.target_tier, cid))
+                        if act is not None and act.bucket:
+                            catalog.calibration[
+                                (self.target_kind, self.target_tier, act.bucket)
+                            ] = fitted_coeff
+            else:
+                status = "probe_only"
 
-        if not evidence_keys:
-            return status == "fitted"
+        paid_t_cnt = sum(
+            1 for cid in sample_ids if catalog.point[self.target_tier, cid].key in catalog.paid
+        )
+        paid_r_cnt = sum(
+            1 for cid in sample_ids if catalog.point[self.reference_tier, cid].key in catalog.paid
+        )
+        if not sample_ids or not evidence_keys:
+            status = "not_started"
         record = CalibrationRecord(
             target_kind=self.target_kind,
             target_tier=self.target_tier,
@@ -712,6 +727,9 @@ class OnlineCalibrationPolicy:
             planned_inclusion_probs=tuple((cid, info["pi_map"][cid]) for cid in sample_ids),
             supported_strata=supported,
             covered_size=-1 if info["covered_cids"] is None else len(info["covered_cids"]),
+            requested_size=self.sample_size,
+            paid_target_count=paid_t_cnt,
+            paid_reference_count=paid_r_cnt,
         )
         records = list(state.memory.get("calibration_records", ()))
         records.append(record)
@@ -782,6 +800,8 @@ class OnlineCalibrationPolicy:
     def propose_wave(self, state, catalog, contract) -> Proposal:
         info = self._init_plan(state, catalog, contract)
         sample_ids = info["sample_ids"]
+        if not info["fitted"] and not sample_ids:
+            self._try_fit(info, state, catalog, contract)
         if not info["fitted"] and sample_ids:
             feas = getattr(state, "feasibility", None) or ActionFeasibility()
             left = info["probe_cap"] - self._probe_spent(info, catalog)
@@ -1213,12 +1233,7 @@ class CrossPartitionPolicy:
         )
 
 
-_DEFAULT_S1_EMPTY_OPEN: dict[str, float] = {
-    "tdec_0p8b": 0.4485,
-    "tdec_2b": 0.4013,
-    "tdec_4b": 0.3516,
-    "tdec_9b": 0.3424,
-}
+_COLD_START_S1_EMPTY_OPEN: float = 0.35
 
 
 class _SingleFallbackPartitioner:
@@ -1240,7 +1255,7 @@ def _infer_partitioner_features(partitioner) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class PartitionSelectionRecord:
-    """Auditable record of Wave-1 S0-as-sampling online partition selection (§3.1, §3.3)."""
+    """Auditable record of reusable Wave-1 S0 sampling & online partition selection (§3.1, §3.3)."""
 
     probe_tier: str
     sample_ids: tuple[str, ...]
@@ -1253,16 +1268,21 @@ class PartitionSelectionRecord:
     expected_net_saving: float
     candidates_evaluated: tuple[tuple[str, float, float, float], ...]
     bucket_posteriors: tuple[tuple[str, int, float], ...]
+    selection_objective: str = "budgeted_utility"
+    feature_access: str = "sample_then_full"
+    sample_feature_fee: float = 0.0
+    expected_baseline_utility: float = 0.0
+    expected_chosen_utility: float = 0.0
 
 
 @dataclass(frozen=True)
 class OnlinePartitionSelector:
-    """Zero-waste Wave-1 S0-as-sampling online partition selector with feature fee accounting.
+    """Reusable Wave-1 S0-sampling online partition selector with causal 3-state feature billing.
 
-    Executes pointwise S0 on a uniform sample of candidates (which directly resolves those
-    candidates without wasted calls), evaluates candidate partitioners by expected remaining
-    execution cost + feature materialization fee, rebinds ControllerState partitions online,
-    and delegates subsequent waves to `inner`.
+    Enforces three feature states (`unmaterialized` -> `sample_materialized` -> `full_materialized`):
+    paid features are invisible on unsampled items until irrevocably committed, and selection can
+    optimize either budget-constrained expected utility (`budgeted_utility`, default) or full-scan
+    cost reduction (`cost_saving`).
     """
 
     inner: WavePolicy
@@ -1275,6 +1295,10 @@ class OnlinePartitionSelector:
     group_overhead: float = 0.30
     empty_open_rate: float | None = None
     min_net_gain: float = 0.0
+    selection_objective: Literal["budgeted_utility", "cost_saving"] = "budgeted_utility"
+    feature_access: Literal["sample_then_full", "free_only"] = "sample_then_full"
+    max_sample_feature_fraction: float = 0.15
+    allow_group_pruning: bool = True
     stop_when_quota_met: bool = True
     seed: int = 20261212
 
@@ -1287,6 +1311,12 @@ class OnlinePartitionSelector:
             raise ValueError("invalid group pricing settings")
         if self.empty_open_rate is not None and not (0.0 <= self.empty_open_rate <= 1.0):
             raise ValueError("empty_open_rate must lie in [0, 1]")
+        if self.selection_objective not in ("budgeted_utility", "cost_saving"):
+            raise ValueError(f"unknown selection_objective {self.selection_objective!r}")
+        if self.feature_access not in ("sample_then_full", "free_only"):
+            raise ValueError(f"unknown feature_access {self.feature_access!r}")
+        if not (0.0 <= self.max_sample_feature_fraction <= 1.0):
+            raise ValueError("max_sample_feature_fraction must lie in [0, 1]")
 
     def _resolve_tier(self, catalog) -> str:
         if self.probe_tier:
@@ -1346,6 +1376,7 @@ class OnlinePartitionSelector:
             "tier": tier,
             "sample_ids": tuple(ranked[:m_eff]),
             "selected": False,
+            "sample_feature_spent": 0.0,
         }
         state.memory[key] = info
         return info
@@ -1390,145 +1421,325 @@ class OnlinePartitionSelector:
         c0_mean = (fsum(c0_map.values()) / len(c0_map)) if c0_map else 0.0
         min_act_cost = min(c0_map.values()) if c0_map else 0.0
 
-        has_groups = any(t == tier and kind in ("S1", "S2") for t, kind, _ in catalog.groups)
+        has_groups = self.allow_group_pruning and any(
+            t == tier and kind in ("S1", "S2") for t, kind, _ in catalog.groups
+        )
         alpha_0 = (
             float(self.empty_open_rate)
             if self.empty_open_rate is not None
-            else _DEFAULT_S1_EMPTY_OPEN.get(tier, 0.35)
+            else _COLD_START_S1_EMPTY_OPEN
         )
         gamma_k = self.group_overhead
-        grp_specs = catalog.groups.get((tier, "S1", self.group_k), ())
+        grp_specs = catalog.groups.get((tier, "S1", self.group_k), ()) if has_groups else ()
         if grp_specs and c0_mean > 1e-12:
-            per_item_grp = fsum(catalog.estimate(g) / max(len(g.members), 1) for g in grp_specs) / len(
-                grp_specs
-            )
+            per_item_grp = fsum(
+                catalog.estimate(g) / max(len(g.members), 1) for g in grp_specs
+            ) / len(grp_specs)
             gamma_k = per_item_grp / c0_mean
 
         k_rem = None
         if contract.limit is not None:
             k_rem = max(0, int(contract.limit) - self._confirmed_qualifying(state, contract))
 
+        a_pos = float(contract.weights[0] + contract.weights[2])
         items_list = list(state.candidates.values())
         fmap = {cid: dict(c.features) for cid, c in state.candidates.items()}
+        # (name, part_obj, full_parts_if_free, post_b, req_feats, full_exec_cost, bud_cost, bud_util, rem_fee)
         evaluated_raw: list[
-            tuple[str, dict[str, tuple[str, ...]], dict[str, float], tuple[str, ...], float, float]
+            tuple[
+                str,
+                object,
+                dict[str, tuple[str, ...]] | None,
+                dict[str, float],
+                tuple[str, ...],
+                float,
+                float,
+                float,
+                float,
+            ]
         ] = []
 
         for name, part_obj, req_feats in self._candidate_specs(state):
             if any(
-                all(_feature_value(c, feat) is None for c in items_list) for feat in req_feats
+                not catalog.has_feature(feat)
+                and all(_feature_value(c, feat) is None for c in items_list)
+                for feat in req_feats
             ):
                 continue
-            fee = fsum(catalog.feature_fee(feat) for feat in dict.fromkeys(req_feats))
-            if fee > 0.0 and (not rem_all or fee + min_act_cost > state.available + 1e-12):
-                continue
-            try:
-                raw_parts = part_obj.partition(items_list, fmap, catalog)
-            except (KeyError, ValueError):
-                continue
-            parts = {str(b): tuple(ids) for b, ids in raw_parts.items() if ids}
-            if not parts:
-                continue
-
-            post_b: dict[str, float] = {}
-            bucket_rows: list[tuple[float, int, float, float]] = []
-            for b_name, ids in parts.items():
-                j_b = [paid_probs[cid] for cid in ids if cid in paid_probs]
-                p_b = _clip_prob(
-                    (self.prior_strength * p_bar + fsum(j_b)) / (self.prior_strength + len(j_b)),
-                    1e-6,
-                )
-                post_b[b_name] = p_b
-                rem_b = [cid for cid in ids if cid in c0_map]
-                if not rem_b:
+            rem_fee = fsum(catalog.feature_fee(feat) for feat in dict.fromkeys(req_feats))
+            if rem_fee > 0.0:
+                if self.feature_access == "free_only":
                     continue
-                c_b = fsum(c0_map[cid] for cid in rem_b) / len(rem_b)
-                rel_c = self._rel_group_cost(p_b, gamma_k, alpha_0) if has_groups else 1.0
-                eff_unit_cost = c_b * rel_c
-                yield_per_cost = p_b / max(eff_unit_cost, 1e-12)
-                bucket_rows.append((yield_per_cost, len(rem_b), p_b, eff_unit_cost))
-
-            if not rem_all or k_rem == 0:
-                exec_cost = 0.0
-            elif k_rem is None:
-                exec_cost = fsum(n_rem * unit_c for _, n_rem, _, unit_c in bucket_rows)
+                if not rem_all or rem_fee + min_act_cost > state.available + 1e-12:
+                    continue
+                # Evaluate strictly on already sample-materialized items (never reading unsampled items)
+                sample_items = [
+                    state.candidates[cid]
+                    for cid in paid_probs
+                    if all(
+                        _feature_value(state.candidates[cid], feat) is not None
+                        for feat in req_feats
+                    )
+                ]
+                if len(sample_items) < 2:
+                    continue
+                sample_fmap = {c.candidate_id: dict(c.features) for c in sample_items}
+                try:
+                    raw_sample_parts = part_obj.partition(sample_items, sample_fmap, catalog)
+                except (KeyError, ValueError):
+                    continue
+                sample_parts = {str(b): tuple(ids) for b, ids in raw_sample_parts.items() if ids}
+                if not sample_parts:
+                    continue
+                post_b: dict[str, float] = {}
+                bucket_rows: list[tuple[float, float, float, float, float]] = []
+                n_vis = float(len(sample_items))
+                for b_name, s_ids in sample_parts.items():
+                    j_b = [paid_probs[cid] for cid in s_ids if cid in paid_probs]
+                    p_b = _clip_prob(
+                        (self.prior_strength * p_bar + fsum(j_b))
+                        / (self.prior_strength + len(j_b)),
+                        1e-6,
+                    )
+                    post_b[b_name] = p_b
+                    n_rem_est = (len(s_ids) / n_vis) * float(len(rem_all))
+                    if n_rem_est <= 1e-12:
+                        continue
+                    rel_c = self._rel_group_cost(p_b, gamma_k, alpha_0) if has_groups else 1.0
+                    eff_unit_cost = c0_mean * rel_c
+                    eff_unit_util = p_b * a_pos
+                    bucket_rows.append(
+                        (
+                            eff_unit_util / max(eff_unit_cost, 1e-12),
+                            n_rem_est,
+                            p_b,
+                            eff_unit_cost,
+                            eff_unit_util,
+                        )
+                    )
+                cached_parts = None
             else:
-                need = float(k_rem)
-                cost_acc = 0.0
-                for _, n_rem, p_b, unit_c in sorted(bucket_rows, reverse=True):
-                    if need <= 1e-12:
-                        break
-                    avail_pos = n_rem * p_b
-                    take_items = float(n_rem) if avail_pos <= need + 1e-12 else need / max(p_b, 1e-12)
-                    cost_acc += take_items * unit_c
-                    need -= take_items * p_b
-                exec_cost = cost_acc
+                try:
+                    raw_parts = part_obj.partition(items_list, fmap, catalog)
+                except (KeyError, ValueError):
+                    continue
+                cached_parts = {str(b): tuple(ids) for b, ids in raw_parts.items() if ids}
+                if not cached_parts:
+                    continue
+                post_b = {}
+                bucket_rows = []
+                for b_name, ids in cached_parts.items():
+                    j_b = [paid_probs[cid] for cid in ids if cid in paid_probs]
+                    p_b = _clip_prob(
+                        (self.prior_strength * p_bar + fsum(j_b))
+                        / (self.prior_strength + len(j_b)),
+                        1e-6,
+                    )
+                    post_b[b_name] = p_b
+                    rem_b = [cid for cid in ids if cid in c0_map]
+                    if not rem_b:
+                        continue
+                    c_b = fsum(c0_map[cid] for cid in rem_b) / len(rem_b)
+                    rel_c = self._rel_group_cost(p_b, gamma_k, alpha_0) if has_groups else 1.0
+                    eff_unit_cost = c_b * rel_c
+                    eff_unit_util = p_b * a_pos
+                    bucket_rows.append(
+                        (
+                            eff_unit_util / max(eff_unit_cost, 1e-12),
+                            float(len(rem_b)),
+                            p_b,
+                            eff_unit_cost,
+                            eff_unit_util,
+                        )
+                    )
 
-            evaluated_raw.append((name, parts, post_b, req_feats, exec_cost, fee))
+            sorted_rows = sorted(bucket_rows, reverse=True)
+            if not rem_all or k_rem == 0:
+                full_exec_cost = 0.0
+                bud_cost = 0.0
+                bud_util = 0.0
+            else:
+                if k_rem is None:
+                    full_exec_cost = fsum(n_r * uc for _, n_r, _, uc, _ in sorted_rows)
+                else:
+                    need = float(k_rem)
+                    full_acc = 0.0
+                    for _, n_r, p_b, uc, _ in sorted_rows:
+                        if need <= 1e-12:
+                            break
+                        avail_pos = n_r * p_b
+                        take_items = n_r if avail_pos <= need + 1e-12 else need / max(p_b, 1e-12)
+                        full_acc += take_items * uc
+                        need -= take_items * p_b
+                    full_exec_cost = full_acc
+
+                b_left = max(0.0, state.available - rem_fee)
+                pos_left = float("inf") if k_rem is None else float(k_rem)
+                bud_cost = 0.0
+                bud_util = 0.0
+                for _, n_r, p_b, uc, uu in sorted_rows:
+                    if b_left <= 1e-12 or pos_left <= 1e-12:
+                        break
+                    max_by_b = b_left / max(uc, 1e-12)
+                    max_by_q = (
+                        n_r
+                        if (k_rem is None or n_r * p_b <= pos_left + 1e-12)
+                        else pos_left / max(p_b, 1e-12)
+                    )
+                    take = min(n_r, max_by_b, max_by_q)
+                    bud_cost += take * uc
+                    bud_util += take * uu
+                    b_left -= take * uc
+                    if k_rem is not None:
+                        pos_left -= take * p_b
+
+            evaluated_raw.append(
+                (
+                    name,
+                    part_obj,
+                    cached_parts,
+                    post_b,
+                    req_feats,
+                    full_exec_cost,
+                    bud_cost,
+                    bud_util,
+                    rem_fee,
+                )
+            )
 
         single_parts = {"all": tuple(c.candidate_id for c in items_list)}
         single_post = {"all": p_bar}
-        baseline_cost = next(
-            (ec for nm, _, _, _, ec, _ in evaluated_raw if nm == "single"),
-            float(len(rem_all)) * c0_mean,
+        single_entry = next((row for row in evaluated_raw if row[0] == "single"), None)
+        baseline_full_cost = (
+            single_entry[5] if single_entry is not None else float(len(rem_all)) * c0_mean
+        )
+        baseline_bud_cost = (
+            single_entry[6]
+            if single_entry is not None
+            else min(state.available, baseline_full_cost)
+        )
+        baseline_bud_util = (
+            single_entry[7]
+            if single_entry is not None
+            else (baseline_bud_cost / max(c0_mean, 1e-12) * p_bar * a_pos if c0_mean > 0 else 0.0)
+        )
+        lam_base = (
+            baseline_bud_util / max(baseline_bud_cost, 1e-9)
+            if baseline_bud_cost > 1e-12 and baseline_bud_util > 1e-12
+            else 1.0
         )
 
         chosen_name = "single"
-        chosen_parts = single_parts
+        chosen_part_obj: object = _SingleFallbackPartitioner()
+        chosen_parts: dict[str, tuple[str, ...]] | None = single_parts
         chosen_post = single_post
         chosen_feats: tuple[str, ...] = ()
-        chosen_exec_cost = baseline_cost
+        chosen_exec_cost = (
+            baseline_bud_cost
+            if self.selection_objective == "budgeted_utility"
+            else baseline_full_cost
+        )
+        chosen_util = baseline_bud_util
         chosen_fee = 0.0
-        best_saving = 0.0
+        best_score = 0.0
 
         summary_rows: list[tuple[str, float, float, float]] = []
-        for name, parts, post_b, req_feats, exec_cost, fee in evaluated_raw:
-            net_saving = baseline_cost - (exec_cost + fee)
-            summary_rows.append((name, exec_cost, fee, net_saving))
+        for (
+            name,
+            part_obj,
+            cached_parts,
+            post_b,
+            req_feats,
+            full_exec_cost,
+            bud_cost,
+            bud_util,
+            rem_fee,
+        ) in evaluated_raw:
+            if self.selection_objective == "cost_saving":
+                net_score = baseline_full_cost - (full_exec_cost + rem_fee)
+                rep_cost = full_exec_cost
+            else:
+                delta_u = bud_util - baseline_bud_util
+                delta_c = baseline_bud_cost - (bud_cost + rem_fee)
+                net_score = (delta_u / lam_base) + delta_c
+                rep_cost = bud_cost
+            summary_rows.append((name, rep_cost, rem_fee, net_score))
             threshold = 0.0 if name == "single" else max(0.0, float(self.min_net_gain))
-            if net_saving > best_saving + 1e-12 and net_saving >= threshold - 1e-12:
-                best_saving = net_saving
+            if net_score > best_score + 1e-12 and net_score >= threshold - 1e-12:
+                best_score = net_score
                 chosen_name = name
-                chosen_parts = parts
+                chosen_part_obj = part_obj
+                chosen_parts = cached_parts
                 chosen_post = post_b
                 chosen_feats = req_feats
-                chosen_exec_cost = exec_cost
-                chosen_fee = fee
+                chosen_exec_cost = rep_cost
+                chosen_util = bud_util
+                chosen_fee = rem_fee
 
-        state.repartition(chosen_parts)
-        state.memory["partition_posteriors"] = dict(chosen_post)
+        commit_fn = state.memory.get("_commit_paid_feature")
         queued_now: list[tuple[str, float]] = []
         for feat in dict.fromkeys(chosen_feats):
             f_cost = catalog.feature_fee(feat)
             if f_cost > 0.0:
-                state.queue_auxiliary_charge(f"feature:{feat}", f_cost)
+                if callable(commit_fn):
+                    commit_fn(feat)
+                else:
+                    state.queue_auxiliary_charge(f"feature:{feat}", f_cost)
+                    catalog.mark_materialized(feat, f_cost)
+                    state.available = max(0.0, state.available - f_cost)
                 queued_now.append((feat, f_cost))
             else:
                 catalog.mark_materialized(feat)
-        if chosen_fee > 0.0:
-            state.available = max(0.0, state.available - chosen_fee)
+
+        if chosen_parts is None:
+            # Materialization just revealed the full feature column; partition full domain now.
+            full_items = list(state.candidates.values())
+            full_fmap = {cid: dict(c.features) for cid, c in state.candidates.items()}
+            raw_full = chosen_part_obj.partition(full_items, full_fmap, catalog)
+            chosen_parts = {str(b): tuple(ids) for b, ids in raw_full.items() if ids}
+            chosen_post = {}
+            for b_name, ids in chosen_parts.items():
+                j_b = [paid_probs[cid] for cid in ids if cid in paid_probs]
+                chosen_post[b_name] = _clip_prob(
+                    (self.prior_strength * p_bar + fsum(j_b)) / (self.prior_strength + len(j_b)),
+                    1e-6,
+                )
+
+        state.repartition(chosen_parts)
+        state.memory["partition_posteriors"] = dict(chosen_post)
 
         if hasattr(self.inner, "prepare"):
             self.inner.prepare(state, catalog, contract)
 
+        sample_feat_spent = float(info.get("sample_feature_spent", 0.0))
+        baseline_rep_cost = (
+            baseline_bud_cost
+            if self.selection_objective == "budgeted_utility"
+            else baseline_full_cost
+        )
         record = PartitionSelectionRecord(
             probe_tier=tier,
             sample_ids=info["sample_ids"],
             observed_count=n_obs,
             global_posterior_rate=p_bar,
             chosen_name=chosen_name,
-            feature_fee=chosen_fee,
-            expected_baseline_cost=baseline_cost,
+            feature_fee=chosen_fee + (sample_feat_spent if chosen_name != "single" else 0.0),
+            expected_baseline_cost=baseline_rep_cost,
             expected_chosen_exec_cost=chosen_exec_cost,
-            expected_net_saving=best_saving if chosen_name != "single" else 0.0,
+            expected_net_saving=best_score if chosen_name != "single" else 0.0,
             candidates_evaluated=tuple(summary_rows),
             bucket_posteriors=tuple(
                 (b_name, len(chosen_parts[b_name]), chosen_post[b_name]) for b_name in chosen_parts
             ),
+            selection_objective=self.selection_objective,
+            feature_access=self.feature_access,
+            sample_feature_fee=sample_feat_spent,
+            expected_baseline_utility=baseline_bud_util,
+            expected_chosen_utility=chosen_util,
         )
         state.memory["partition_selection"] = record
         info["queued_features"] = tuple(queued_now)
-        info["fallback_single"] = (single_parts, single_post, baseline_cost)
+        info["fallback_single"] = (single_parts, single_post, baseline_rep_cost)
 
     def prepare(self, state, catalog, contract) -> None:
         self._init_plan(state, catalog, contract)
@@ -1543,7 +1754,6 @@ class OnlinePartitionSelector:
     def propose_wave(self, state, catalog, contract) -> Proposal:
         info = self._init_plan(state, catalog, contract)
         tier = info["tier"]
-        just_selected = False
         if not info["selected"]:
             if (
                 self.stop_when_quota_met
@@ -1568,38 +1778,44 @@ class OnlinePartitionSelector:
                 probe_todo.append(act)
                 left -= est
             if probe_todo:
-                return batch(state, contract, probe_todo, f"partition probe:{tier}")
+                probe_prop = batch(state, contract, probe_todo, f"partition probe:{tier}")
+                if self.feature_access == "sample_then_full" and probe_prop.actions:
+                    disp_cids = tuple(a.members[0] for a in probe_prop.actions)
+                    probe_act_cost = fsum(catalog.estimate(a) for a in probe_prop.actions)
+                    rem_after_probe = state.available - probe_act_cost
+                    sample_cap = self.max_sample_feature_fraction * state.available
+                    paid_feats = []
+                    for _nm, _po, rfs in self._candidate_specs(state):
+                        for f in rfs:
+                            if (
+                                f not in paid_feats
+                                and catalog.has_feature(f)
+                                and catalog.feature_fee(f) > 0.0
+                            ):
+                                paid_feats.append(f)
+                    for f in paid_feats:
+                        unrevealed_cids = tuple(
+                            cid
+                            for cid in disp_cids
+                            if cid not in catalog.sampled_features.get(f, set())
+                        )
+                        if not unrevealed_cids:
+                            continue
+                        s_fee = catalog.sample_feature_fee(f, unrevealed_cids, state.candidates)
+                        if (
+                            0.0 <= s_fee <= rem_after_probe + 1e-12
+                            and info["sample_feature_spent"] + s_fee <= sample_cap + 1e-12
+                            and catalog.feature_fee(f) <= state.available - probe_act_cost + 1e-12
+                            and (s_fee > 0.0 or catalog.feature_state(f) == "sample_materialized")
+                        ):
+                            state.queue_feature_sample(f, unrevealed_cids, s_fee)
+                            rem_after_probe -= s_fee
+                            info["sample_feature_spent"] += s_fee
+                return probe_prop
 
             self._select_partition(info, state, catalog, contract)
-            just_selected = True
 
-        prop = self.inner.propose_wave(state, catalog, contract)
-        if just_selected and not prop.actions and info.get("queued_features"):
-            # Do not pay a feature materialization fee if no post-selection action can run.
-            queued_keys = {f"feature:{feat}" for feat, _ in info["queued_features"]}
-            refund = fsum(cost for key, cost in state.queued_auxiliary if key in queued_keys)
-            state.queued_auxiliary = [
-                (k, c) for k, c in state.queued_auxiliary if k not in queued_keys
-            ]
-            state.available += refund
-            single_parts, single_post, baseline_cost = info["fallback_single"]
-            state.repartition(single_parts)
-            state.memory["partition_posteriors"] = dict(single_post)
-            prev_rec: PartitionSelectionRecord = state.memory["partition_selection"]
-            state.memory["partition_selection"] = PartitionSelectionRecord(
-                probe_tier=prev_rec.probe_tier,
-                sample_ids=prev_rec.sample_ids,
-                observed_count=prev_rec.observed_count,
-                global_posterior_rate=prev_rec.global_posterior_rate,
-                chosen_name="single",
-                feature_fee=0.0,
-                expected_baseline_cost=baseline_cost,
-                expected_chosen_exec_cost=baseline_cost,
-                expected_net_saving=0.0,
-                candidates_evaluated=prev_rec.candidates_evaluated,
-                bucket_posteriors=(("all", len(single_parts["all"]), single_post["all"]),),
-            )
-        return prop
+        return self.inner.propose_wave(state, catalog, contract)
 
 
 __all__ = [

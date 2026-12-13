@@ -30,8 +30,12 @@ from experiments.main1.run import (
 
 
 def test_roc_auc_exact_with_ties():
-    assert roc_auc_score(np.array([0, 0, 1, 1]), np.array([0.1, 0.2, 0.8, 0.9])) == pytest.approx(1.0)
-    assert roc_auc_score(np.array([0, 1, 0, 1]), np.array([0.5, 0.5, 0.5, 0.5])) == pytest.approx(0.5)
+    assert roc_auc_score(np.array([0, 0, 1, 1]), np.array([0.1, 0.2, 0.8, 0.9])) == pytest.approx(
+        1.0
+    )
+    assert roc_auc_score(np.array([0, 1, 0, 1]), np.array([0.5, 0.5, 0.5, 0.5])) == pytest.approx(
+        0.5
+    )
 
 
 def test_sealed_confirmation_guard_rejects_holdout_paths():
@@ -73,8 +77,14 @@ def test_gold_alignment_joins_on_doc_pairs_and_catches_sequential_id_drift():
 
 def test_task_taxonomy_separates_external_entity_split_and_transfer():
     assert classify_task_group("movie_positive", True) == ("external_in_task", "natural_gold")
-    assert classify_task_group("semceb_Q064", True) == ("semceb_entity_split", "e02_qwen3_27b_reference")
-    assert classify_task_group("semceb_Q068", False) == ("semceb_transfer", "e02_qwen3_27b_reference")
+    assert classify_task_group("semceb_Q064", True) == (
+        "semceb_entity_split",
+        "e02_qwen3_27b_reference",
+    )
+    assert classify_task_group("semceb_Q068", False) == (
+        "semceb_transfer",
+        "e02_qwen3_27b_reference",
+    )
 
 
 def test_bayes_threshold_and_single_item_risk_peak_at_boundary():
@@ -123,7 +133,9 @@ def test_heterogeneous_token_cost_weighted_break_even_beats_item_fraction_bound(
     mask60 = rank_escalation_mask(p_low, c_high, OBJECTIVES["U_bal"], 0.60)
     assert mask60.tolist() == [True, True, True, False, False]
 
-    res = evaluate_two_stage_escalation(p_low, c_low, p_high, c_high, y, OBJECTIVES["U_bal"], mask60)
+    res = evaluate_two_stage_escalation(
+        p_low, c_low, p_high, c_high, y, OBJECTIVES["U_bal"], mask60
+    )
     assert res["cost_break_even_alpha"] == pytest.approx(0.40)
     assert res["alpha_items"] == pytest.approx(0.60)
     assert res["alpha_cost"] == pytest.approx(0.12)
@@ -250,7 +262,7 @@ def test_partial_labels_charge_full_candidate_cost_and_s4_windows_differ_around_
     # near tau* = 1/3 (|0.25 - 0.333| = 0.083 <= 0.15) but far from 0.5 (|0.25 - 0.50| = 0.25 > 0.15).
     vec_l = [0.50, 0.0, 0.0, 0.0, 0.50]  # mode index 0 (or tie at 0.50 -> make unambiguous mode!)
     vec_l = [0.75, 0.0, 0.0, 0.0, 0.25]  # mode = 0
-    vec_r = [0.0, 1.0, 0.0, 0.0, 0.0]    # mode = 1 (not a mode tie!), P(l > r) = 0.25 * 1.0 = 0.25
+    vec_r = [0.0, 1.0, 0.0, 0.0, 0.0]  # mode = 1 (not a mode tie!), P(l > r) = 0.25 * 1.0 = 0.25
     _, fb_mid = MidpointBand(0.15).combine(vec_l, vec_r)
     _, fb_tau = RawUtilityBand(0.15, 1.0 / 3.0).combine(vec_l, vec_r)
     assert not fb_mid
@@ -273,7 +285,9 @@ def test_audited_main1_csv_invariants_and_scope_consistency():
     assert int(timing_kind["batches"].sum()) == 243
 
     pairs = pd.read_csv(out / "escalation_pairs.csv")
-    assert np.allclose(pairs["utility_gained"] + pairs["utility_lost"], pairs["total_du"], atol=1e-9)
+    assert np.allclose(
+        pairs["utility_gained"] + pairs["utility_lost"], pairs["total_du"], atol=1e-9
+    )
 
     curves = pd.read_csv(out / "escalation_curves.csv")
     expected_exceeds = curves["alpha_cost"] > curves["cost_break_even_alpha"] + 1e-12

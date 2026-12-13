@@ -1,8 +1,10 @@
 """One-step values using only pre-dispatch information (paper §2.6, rule 2)."""
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import fsum, isfinite
+
+from .voi import DensityAwareGroupCost
 
 
 def _replacement_gain(cid, state, contract):
@@ -266,6 +268,244 @@ class PairedEscalationVOI:
                     mu = _replacement_gain(cid, state, contract)
                     return b.expected_delta(float(d.probability), contract, mu), cost
         return self._delegate(action, option, state, catalog, contract)
+
+    def estimate_step(self, action, state, catalog, contract):
+        return self.estimate_option(action, None, state, catalog, contract)
+
+
+@dataclass(frozen=True)
+class FirstTouchVOI:
+    """First-touch one-step action valuer across S0, S1, S2, and S4 (§3.2, §3.3).
+
+    Uses candidate prior or online bucket posterior p_hat_b when candidate.prior is None,
+    jointly caps multi-item group/S4 discovery against available LIMIT K replacement slots,
+    and prices S1/S2 expected follow-up confirmations via `cost_predictor`.
+    """
+
+    signal_rates: Mapping[str, tuple[float, float]] = field(default_factory=dict)
+    cost_predictor: DensityAwareGroupCost = field(default_factory=DensityAwareGroupCost)
+    default_prior: float = 0.20
+    prior_items: float = 2.0
+    s4_fallback_rate: float = 0.15
+    uncompleted_s4_amortization: float = 0.0
+
+    def __post_init__(self):
+        if not (0.0 < self.default_prior < 1.0) or self.prior_items <= 0.0:
+            raise ValueError("invalid FirstTouchVOI prior settings")
+        if not (0.0 <= self.s4_fallback_rate <= 1.0):
+            raise ValueError("s4_fallback_rate must lie in [0, 1]")
+        if not (0.0 <= self.uncompleted_s4_amortization <= 1.0):
+            raise ValueError("uncompleted_s4_amortization must lie in [0, 1]")
+        norm_sr: dict[str, tuple[float, float]] = {}
+        for tier, (tpr, fpr) in self.signal_rates.items():
+            t_v, f_v = float(tpr), float(fpr)
+            if not (0.0 <= t_v <= 1.0 and 0.0 <= f_v <= 1.0):
+                raise ValueError("invalid conditional signal rates")
+            norm_sr[str(tier)] = (t_v, f_v)
+        object.__setattr__(self, "signal_rates", norm_sr)
+
+    def _item_prior(self, cid: str, state) -> float:
+        d = state.decisions[cid]
+        if d.probability is not None:
+            return max(1e-6, min(1.0 - 1e-6, float(d.probability)))
+        c_prior = state.candidates[cid].prior
+        if c_prior is not None:
+            return max(1e-6, min(1.0 - 1e-6, float(c_prior)))
+        b_name, part_ids = self.cost_predictor._bucket_for_member(cid, state)
+        return self.cost_predictor.bucket_prevalence(b_name, part_ids, state)
+
+    def _single_discovery_gain(
+        self, p: float, tier: str, mu: float, contract, *, eligible_before: bool = False
+    ) -> float:
+        tpr, fpr = self.signal_rates.get(tier, (1.0, 0.0))
+        r_tp, l_fp, l_fn = contract.weights
+        a_pos = float(r_tp + l_fn)
+        f_neg = float(l_fp)
+        before = max(0.0, contract.gain(p) - mu) if eligible_before else 0.0
+        after = fsum(
+            max(0.0, p * tp * (a_pos - mu) - (1.0 - p) * fp * (f_neg + mu))
+            for tp, fp in ((tpr, fpr), (1.0 - tpr, 1.0 - fpr))
+        )
+        return max(0.0, after - before)
+
+    def _branch_gains(self, p: float, tier: str, contract) -> tuple[float, float, float]:
+        """Return `(q_hi, g_hi, g_lo)` with `g_hi >= g_lo >= 0` for the two signal branches."""
+        tpr, fpr = self.signal_rates.get(tier, (1.0, 0.0))
+        r_tp, l_fp, l_fn = contract.weights
+        a_pos = float(r_tp + l_fn)
+        f_neg = float(l_fp)
+        q1 = p * tpr + (1.0 - p) * fpr
+        g1 = max(0.0, (p * tpr * a_pos - (1.0 - p) * fpr * f_neg) / q1) if q1 > 1e-15 else 0.0
+        q0 = 1.0 - q1
+        g0 = (
+            max(0.0, (p * (1.0 - tpr) * a_pos - (1.0 - p) * (1.0 - fpr) * f_neg) / q0)
+            if q0 > 1e-15
+            else 0.0
+        )
+        if g0 > g1:
+            return q0, g0, g1
+        return q1, g1, g0
+
+    def _joint_discovery_gain(
+        self, target_cids: list[str] | tuple[str, ...], tier: str, keep_pos: float, state, contract
+    ) -> float:
+        """Exact Poisson-binomial Top-K expected discovery gain across competing candidates."""
+        if not target_cids or keep_pos <= 0.0 or contract.limit == 0:
+            return 0.0
+        if contract.limit is None:
+            return keep_pos * fsum(
+                self._single_discovery_gain(
+                    self._item_prior(cid, state),
+                    tier,
+                    0.0,
+                    contract,
+                    eligible_before=(
+                        state.decisions[cid].eligible
+                        and (state.decisions[cid].source != "prior" or contract.allow_prior)
+                    ),
+                )
+                for cid in target_cids
+            )
+
+        k_lim = int(contract.limit)
+        excluded = set(target_cids)
+        other_elig = sorted(
+            (
+                max(0.0, contract.gain(float(d.probability)))
+                for cid, d in state.decisions.items()
+                if cid not in excluded
+                and d.eligible
+                and d.probability is not None
+                and (contract.allow_prior or d.source != "prior")
+                and contract.gain(float(d.probability)) >= -1e-15
+            ),
+            reverse=True,
+        )[:k_lim]
+
+        branches = [
+            self._branch_gains(self._item_prior(cid, state), tier, contract) for cid in target_cids
+        ]
+        if not contract.allow_prior and all(g_lo == 0.0 for _q, _gh, g_lo in branches):
+            pos_items = sorted(
+                ((g_hi, q_hi) for q_hi, g_hi, _ in branches if g_hi > 0.0 and q_hi > 0.0),
+                key=lambda pair: -pair[0],
+            )
+            if not pos_items:
+                return 0.0
+            slot_mu = [0.0] * max(0, k_lim - len(other_elig)) + list(reversed(other_elig))
+            dist = [0.0] * (k_lim + 1)
+            dist[0] = 1.0
+            delta = 0.0
+            for idx_j, (g_val, q_val) in enumerate(pos_items):
+                max_s = min(idx_j, k_lim - 1)
+                contrib = fsum(dist[s] * max(0.0, g_val - slot_mu[s]) for s in range(max_s + 1))
+                if contrib <= 0.0 and g_val <= slot_mu[0] + 1e-15:
+                    break
+                delta += q_val * contrib
+                dist[k_lim] += q_val * dist[k_lim - 1]
+                for s in range(min(idx_j + 1, k_lim - 1), 0, -1):
+                    dist[s] = dist[s] * (1.0 - q_val) + dist[s - 1] * q_val
+                dist[0] *= 1.0 - q_val
+            return keep_pos * max(0.0, delta)
+
+        before_gains = list(other_elig)
+        if contract.allow_prior:
+            for cid in target_cids:
+                d = state.decisions[cid]
+                if d.eligible:
+                    g_pre = contract.gain(self._item_prior(cid, state))
+                    if g_pre >= -1e-15:
+                        before_gains.append(max(0.0, g_pre))
+            before_gains = sorted(before_gains, reverse=True)[:k_lim]
+        u_before = fsum(before_gains)
+
+        levels = sorted(
+            {v for v in other_elig if v > 0.0}
+            | {g_hi for _q, g_hi, _gl in branches if g_hi > 0.0}
+            | {g_lo for _q, _gh, g_lo in branches if g_lo > 0.0}
+        )
+        if not levels:
+            return 0.0
+        e_after = 0.0
+        prev_u = 0.0
+        for u in levels:
+            det_ones = sum(1 for v in other_elig if v >= u - 1e-15) + sum(
+                1 for _q, _gh, g_lo in branches if g_lo >= u - 1e-15
+            )
+            k_rem = k_lim - det_ones
+            if k_rem <= 0:
+                exp_min = float(k_lim)
+            else:
+                active_qs = [
+                    q_hi for q_hi, g_hi, g_lo in branches if g_lo < u - 1e-15 <= g_hi and q_hi > 0.0
+                ]
+                dp = [0.0] * (k_rem + 1)
+                dp[0] = 1.0
+                for idx_a, q_a in enumerate(active_qs):
+                    dp[k_rem] += q_a * dp[k_rem - 1]
+                    for s in range(min(idx_a + 1, k_rem - 1), 0, -1):
+                        dp[s] = dp[s] * (1.0 - q_a) + dp[s - 1] * q_a
+                    dp[0] *= 1.0 - q_a
+                exp_min = float(det_ones) + fsum(s * dp[s] for s in range(1, k_rem + 1))
+            e_after += (u - prev_u) * exp_min
+            prev_u = u
+        return keep_pos * max(0.0, e_after - u_before)
+
+    def estimate_option(self, action, option, state, catalog, contract):
+        if contract.limit == 0:
+            return 0.0, catalog.estimate(action)
+
+        if action.kind == "S0":
+            cid = action.members[0]
+            d = state.decisions[cid]
+            p = self._item_prior(cid, state)
+            mu = _replacement_gain(cid, state, contract)
+            elig = d.eligible and (d.source != "prior" or contract.allow_prior)
+            gain = self._single_discovery_gain(p, action.tier, mu, contract, eligible_before=elig)
+            return gain, catalog.estimate(action)
+
+        if action.kind in ("S1", "S2"):
+            fresh = [
+                cid
+                for cid in action.members
+                if state.decisions[cid].source == "prior"
+                and catalog.point[action.tier, cid].key not in catalog.paid
+                and catalog.point[action.tier, cid].key not in state.pending
+            ]
+            step_cost = self.cost_predictor.estimate_incremental(action, state, catalog)
+            if not fresh:
+                return 0.0, step_cost
+            st = self.cost_predictor._stats_for(action.kind, action.tier)
+            keep_pos = max(0.0, 1.0 - st.nonempty_close_rate)
+            total_gain = self._joint_discovery_gain(fresh, action.tier, keep_pos, state, contract)
+            return total_gain, step_cost
+
+        if action.kind == "S4":
+            unjudged = [cid for cid in action.members if state.decisions[cid].source == "prior"]
+            imm_cost = catalog.estimate(action)
+            if not unjudged:
+                return 0.0, imm_cost
+            completed = [
+                cid
+                for cid in unjudged
+                if all(
+                    e == action.entity_key or catalog.entities[action.tier, e].key in catalog.paid
+                    for e in state.candidates[cid].entities
+                )
+            ]
+            if not completed and self.uncompleted_s4_amortization <= 0.0:
+                return 0.0, imm_cost
+            target_cids = completed if completed else unjudged
+            amort = 1.0 if completed else self.uncompleted_s4_amortization
+            total_gain = self._joint_discovery_gain(
+                target_cids, action.tier, amort, state, contract
+            )
+            fb_cost = self.s4_fallback_rate * fsum(
+                catalog.estimate(catalog.point[action.tier, cid]) for cid in completed
+            )
+            return total_gain, imm_cost + fb_cost
+
+        return None
 
     def estimate_step(self, action, state, catalog, contract):
         return self.estimate_option(action, None, state, catalog, contract)

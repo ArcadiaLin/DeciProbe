@@ -1,7 +1,7 @@
 """Synchronous wave dispatcher. Policies never receive the replay bundle or backend."""
 
 import json
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from math import fsum
 from pathlib import Path
 
@@ -68,7 +68,13 @@ from .layer3.policies import (
     WavePolicy,
 )
 from .layer3.state import ControllerState
-from .layer3.valuation import EscalationBin, PairedEscalationVOI, PointwiseVOI, _replacement_gain
+from .layer3.valuation import (
+    EscalationBin,
+    FirstTouchVOI,
+    PairedEscalationVOI,
+    PointwiseVOI,
+    _replacement_gain,
+)
 from .layer3.voi import ActionFeasibility, ConditionalCost, DensityAwareGroupCost, GroupRiskStats
 from .registry import Registry
 from .trace_audit import TraceAuditReport, audit_trace
@@ -97,6 +103,7 @@ for component in (
     AdaptiveWaveJoint,
     GlobalWaveJoint,
     EscalationBin,
+    FirstTouchVOI,
     PairedEscalationVOI,
     PointwiseVOI,
     ActionBucketPartition,
@@ -167,14 +174,12 @@ def _apply_group(a, obs, state, catalog, ledger, codec, estimator, s1, s2, reser
         m_all = max(1, len(a.members))
         for j in indices:
             if j < len(p_only):
-                member_hints[j] = min(
-                    1.0, max(0.0, float(p_only[j]) + float(p_multi) / m_all)
-                )
+                member_hints[j] = min(1.0, max(0.0, float(p_only[j]) + float(p_multi) / m_all))
     follow = []
     queued_actions = []
     for j, x in enumerate(a.members):
         point = catalog.point[a.tier, x]
-        if point.key in catalog.paid or state.decisions[x].source in ("rule", "S0"):
+        if point.key in catalog.paid or state.decisions[x].source in ("rule", "S0", "invalid"):
             continue
         if j in indices:
             if j in member_hints:
@@ -306,6 +311,18 @@ def _propose_verification(
             state.unverified.setdefault(a.members[0], "insufficient balance")
     ordered = committed_exec + optional_exec
     return Proposal(tuple(ordered[: contract.wave_size]), "pointwise verification")
+
+
+def _required_partitioner_features(partitioner) -> tuple[str, ...]:
+    feat = getattr(partitioner, "feature", None)
+    if feat == "__length_complexity__" or isinstance(partitioner, LengthComplexityPartition):
+        return ("total_char_len", "constraint_cnt")
+    feats = getattr(partitioner, "features", None)
+    if isinstance(feats, (tuple, list)):
+        return tuple(str(f) for f in feats if f)
+    if isinstance(feat, str) and feat and not feat.startswith("__"):
+        return (feat,)
+    return ()
 
 
 def _reserve(
@@ -450,13 +467,67 @@ def run(
         feature_costs=bundle.feature_costs,
     )
     ledger = BudgetLedger(contract.budget)
-    items = {c.candidate_id: c for c in bundle.candidates}
-    partitions = partitioner.partition(
-        bundle.candidates, {x: dict(c.features) for x, c in items.items()}, catalog
+    catalog.registered_features.update(k for c in bundle.candidates for k, _ in c.features)
+    paid_feature_names = {k for k, v in catalog.feature_costs.items() if v > 0.0}
+    feature_vault: dict[str, dict[str, float]] = {feat: {} for feat in paid_feature_names}
+    items = {}
+    for c in bundle.candidates:
+        if paid_feature_names:
+            c_fmap = dict(c.features)
+            for feat in paid_feature_names:
+                if feat in c_fmap:
+                    feature_vault[feat][c.candidate_id] = c_fmap[feat]
+            vis_feats = tuple((k, v) for k, v in c.features if k not in paid_feature_names)
+            items[c.candidate_id] = replace(c, features=vis_feats)
+        else:
+            items[c.candidate_id] = c
+
+    init_paid_feats = tuple(
+        f
+        for f in dict.fromkeys(_required_partitioner_features(partitioner))
+        if f in paid_feature_names
+    )
+    upfront_partition_request = (partitioner, init_paid_feats) if init_paid_feats else None
+    init_partitioner = SinglePartition() if upfront_partition_request else partitioner
+    partitions = init_partitioner.partition(
+        list(items.values()), {x: dict(c.features) for x, c in items.items()}, catalog
     )
     state = ControllerState(
         items, partitions, contract.budget, assembler, score_view, estimator, s1, s2, feas
     )
+
+    revealed_by_feat: dict[str, set[str]] = {feat: set() for feat in paid_feature_names}
+
+    def reveal_feature(feat: str, target_cids) -> tuple[str, ...]:
+        seen_set = revealed_by_feat.setdefault(feat, set())
+        vault = feature_vault.get(feat, {})
+        newly = []
+        for raw_cid in target_cids:
+            cid = str(raw_cid)
+            if cid in items and cid not in seen_set:
+                seen_set.add(cid)
+                newly.append(cid)
+                if cid in vault:
+                    cur = items[cid]
+                    merged = dict(cur.features)
+                    merged[feat] = vault[cid]
+                    items[cid] = replace(cur, features=tuple(sorted(merged.items())))
+        return tuple(sorted(newly))
+
+    def commit_paid_feature(feat: str) -> float:
+        fname = str(feat)
+        rem_fee = catalog.feature_fee(fname)
+        if rem_fee > state.available + 1e-12:
+            raise PermissionError(f"insufficient balance to materialize feature {fname!r}")
+        newly_unlocked = reveal_feature(fname, tuple(items.keys()))
+        catalog.mark_materialized(fname, rem_fee)
+        if rem_fee > 0.0:
+            aux_key = f"feature:{fname}"
+            state.queue_auxiliary_charge(aux_key, rem_fee)
+            state.queued_sample_reveals[aux_key] = (fname, newly_unlocked)
+            state.available = max(0.0, state.available - rem_fee)
+        return rem_fee
+
     components = tuple(
         (slot, _describe(component))
         for slot, component in {
@@ -482,11 +553,11 @@ def run(
     traces = []
     state.memory["score_decoder"] = codecs["S4"]
     state.memory["partition_builder"] = registry.build
+    state.memory["_commit_paid_feature"] = commit_paid_feature
     state.memory["default_partition_candidates"] = (
         ("single", SinglePartition(), ()),
         ("bm25_z4", ZeroBucketPartition("bm25", 4), ("bm25",)),
         ("keyword_z4", ZeroBucketPartition("keyword_overlap", 4), ("keyword_overlap",)),
-        ("tfidf_z4", ZeroBucketPartition("tfidf_cos", 4), ("tfidf_cos",)),
         ("bge_q4", QuantilePartition("bge_m3_cos", 4), ("bge_m3_cos",)),
     )
     runtime = None
@@ -499,7 +570,7 @@ def run(
         _apply_scores(a, state, catalog, ledger, codecs["S4"], estimator, reservation_mode)
 
     if rule_view:
-        for c in bundle.candidates:
+        for c in state.candidates.values():
             d = rule_view.provide(c, None, catalog)
             if d is not None:
                 state.update(d)
@@ -507,11 +578,91 @@ def run(
         policy.prepare(state, catalog, contract)
     state.returned = admission.admit(state, contract)
     reason = "complete"
+
+    def settle_committed_auxiliary(
+        term_reason: str, term_estimate=None, term_unfulfilled: tuple = ()
+    ) -> None:
+        committed_aux = [
+            (k, c) for k, c in state.queued_auxiliary if not k.startswith("feature_sample:")
+        ]
+        for k in list(state.queued_sample_reveals):
+            if k.startswith("feature_sample:"):
+                state.queued_sample_reveals.pop(k, None)
+        state.queued_auxiliary.clear()
+        if not committed_aux:
+            return
+        aux_settled: list[tuple[str, float]] = []
+        aux_reveals: list[tuple[str, tuple[str, ...]]] = []
+        for aux_key, aux_cost in committed_aux:
+            if aux_cost == 0.0:
+                if aux_key.startswith("feature:"):
+                    catalog.mark_materialized(aux_key.removeprefix("feature:"))
+                continue
+            if ledger.reserve_auxiliary(aux_key, aux_cost):
+                aux_settled.append((aux_key, aux_cost))
+        if not aux_settled:
+            return
+        res_snap = ledger.balance
+        ledger.dispatch()
+        for aux_key, aux_cost in aux_settled:
+            ledger.settle(aux_key, aux_cost)
+            if aux_key.startswith("feature:"):
+                fname = aux_key.removeprefix("feature:")
+                popped = state.queued_sample_reveals.pop(aux_key, None)
+                catalog.mark_materialized(fname, aux_cost)
+                newly = reveal_feature(fname, tuple(items.keys()))
+                unlocked_cids = popped[1] if popped is not None else newly
+                if fname in paid_feature_names:
+                    aux_reveals.append((aux_key, tuple(sorted(unlocked_cids))))
+        state.returned = admission.admit(state, contract)
+        traces.append(
+            WaveTrace(
+                state.wave,
+                term_reason,
+                (),
+                (),
+                (),
+                tuple(state.updates.values()),
+                state.returned,
+                res_snap,
+                ledger.balance,
+                (),
+                term_estimate,
+                tuple(state.pending),
+                state.memory.pop("alternatives", ()),
+                state.memory.get("pilot_ratio"),
+                state.memory.get("thresholds"),
+                term_unfulfilled,
+                purpose=runtime.wave_purpose if runtime else "",
+                control_log=tuple(runtime.wave_log) if runtime else (),
+                auxiliary_charges=tuple(aux_settled),
+                feature_reveals=tuple(aux_reveals),
+            )
+        )
+        state.updates.clear()
+        state.wave += 1
+
     while True:
         state.available = ledger.available
         if contract.limit == 0:
             reason = "zero limit"
             break
+        if upfront_partition_request is not None:
+            up_part, up_feats = upfront_partition_request
+            upfront_partition_request = None
+            up_fee = fsum(catalog.feature_fee(f) for f in up_feats)
+            if up_fee > state.available + 1e-12:
+                reason = "budget exhausted"
+                break
+            for f in up_feats:
+                commit_paid_feature(f)
+            state.repartition(
+                up_part.partition(
+                    list(items.values()), {x: dict(c.features) for x, c in items.items()}, catalog
+                )
+            )
+            if hasattr(policy, "prepare"):
+                policy.prepare(state, catalog, contract)
         wave_unfulfilled: list[UnfulfilledCommitment] = []
         if runtime:
             runtime.refresh_before_wave(ledger, materialize)
@@ -543,7 +694,6 @@ def run(
             )
             verifying = True
         if not proposal.actions:
-            state.queued_auxiliary.clear()
             reason = proposal.reason or "complete"
             if state.pending and reason == "complete":
                 reason = "budget exhausted"
@@ -551,6 +701,9 @@ def run(
                 state.approved = False
             elif reason == "unknown utility":
                 state.approved = None
+            settle_committed_auxiliary(
+                reason, proposal.estimate or forecast, tuple(wave_unfulfilled)
+            )
             break
         estimate = proposal.estimate or forecast
         if (
@@ -565,21 +718,22 @@ def run(
                 else (estimate.paired_delta if contract.epsilon is not None else estimate.utility)
             )
             if value is None:
-                state.queued_auxiliary.clear()
                 reason = "unknown utility"
+                settle_committed_auxiliary(reason, estimate, tuple(wave_unfulfilled))
                 break
             if checker.select([estimate], state, contract) is None:
-                state.queued_auxiliary.clear()
                 reason = "infeasible"
                 state.approved = False
+                settle_committed_auxiliary(reason, estimate, tuple(wave_unfulfilled))
                 break
             state.approved = True
         before = len(state.requested)
         queued_aux = list(state.queued_auxiliary)
         state.queued_auxiliary.clear()
         wave_aux_charges: list[tuple[str, float]] = []
+        wave_feature_reveals: list[tuple[str, tuple[str, ...]]] = []
         for aux_key, aux_cost in queued_aux:
-            if aux_cost == 0.0:
+            if aux_cost == 0.0 and not aux_key.startswith("feature_sample:"):
                 if aux_key.startswith("feature:"):
                     catalog.mark_materialized(aux_key.removeprefix("feature:"))
                 continue
@@ -595,15 +749,35 @@ def run(
             raise ValueError("backend did not fulfill dispatched wave")
         for aux_key, aux_cost in wave_aux_charges:
             ledger.settle(aux_key, aux_cost)
-            if aux_key.startswith("feature:"):
-                catalog.mark_materialized(aux_key.removeprefix("feature:"))
+            if aux_key.startswith("feature_sample:"):
+                sample_meta = state.queued_sample_reveals.pop(aux_key, None)
+                if sample_meta is not None:
+                    fname, sample_cids = sample_meta
+                else:
+                    fname = aux_key.removeprefix("feature_sample:").split(":", 1)[0]
+                    sample_cids = ()
+                catalog.record_feature_sample(fname, sample_cids, aux_cost)
+                newly = reveal_feature(fname, sample_cids)
+                if fname in paid_feature_names:
+                    wave_feature_reveals.append((aux_key, newly))
+            elif aux_key.startswith("feature:"):
+                fname = aux_key.removeprefix("feature:")
+                popped = state.queued_sample_reveals.pop(aux_key, None)
+                catalog.mark_materialized(fname, aux_cost)
+                newly = reveal_feature(fname, tuple(items.keys()))
+                unlocked_cids = popped[1] if popped is not None else newly
+                if fname in paid_feature_names:
+                    wave_feature_reveals.append((aux_key, tuple(sorted(unlocked_cids))))
         for a, o in zip(actions, observations, strict=True):
             if (o.card_seconds is not None) != budget_mode.startswith("measured"):
                 raise ValueError("backend measurement does not match budget mode")
             ledger.settle(a.key, a.cost if o.card_seconds is None else o.card_seconds)
             catalog.record(o)
             state.requested.add(a.key)
-        for a, o in zip(actions, observations, strict=True):
+        for a, o in sorted(
+            zip(actions, observations, strict=True),
+            key=lambda pair: 0 if pair[0].kind == "S0" else 1,
+        ):
             ledger.release(a.key)
             codec = codecs[a.kind]
             if a.kind == "S0":
@@ -661,6 +835,7 @@ def run(
                 purpose=runtime.wave_purpose if runtime else "",
                 control_log=tuple(runtime.wave_log) if runtime else (),
                 auxiliary_charges=tuple(wave_aux_charges),
+                feature_reveals=tuple(wave_feature_reveals),
             )
         )
         state.updates.clear()
@@ -668,7 +843,9 @@ def run(
         if getattr(backend, "breached", False):
             reason = "bound violated"
             break
-        if len(state.requested) == before and not wave_aux_charges:
+        if len(state.requested) == before and (
+            not wave_aux_charges or any(r == "insufficient balance" for _, r in rejected)
+        ):
             reason = (
                 "budget exhausted"
                 if any(r == "insufficient balance" for _, r in rejected)

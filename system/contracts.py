@@ -174,6 +174,7 @@ class WaveTrace:
     purpose: str = ""
     control_log: tuple[tuple[str, str], ...] = ()
     auxiliary_charges: tuple[tuple[str, float], ...] = ()
+    feature_reveals: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)

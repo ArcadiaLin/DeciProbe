@@ -241,8 +241,25 @@ def group_priors(active, training, tier):
     return priors
 
 
+def _attach_feature_costs(bundle, feature_costs):
+    if not feature_costs:
+        return bundle
+    raw_fc = feature_costs.items() if hasattr(feature_costs, "items") else feature_costs
+    norm_fc = tuple((str(k), float(v)) for k, v in raw_fc)
+    if any(not k or not isfinite(v) or v < 0 for k, v in norm_fc):
+        raise ValueError("invalid feature_costs")
+    return replace(bundle, feature_costs=norm_fc)
+
+
 def load_e16_e17_bundle(
-    task_id, split="test", *, root=ROOT, tiers=TIERS, calibrate=True, snapshot=None
+    task_id,
+    split="test",
+    *,
+    root=ROOT,
+    tiers=TIERS,
+    calibrate=True,
+    snapshot=None,
+    feature_costs=(),
 ):
     """Load a development task. S4 self-joins use their internal disjoint manifest."""
     if split not in ("cal", "test") or not re.fullmatch(r"[a-z0-9_]+|semceb_Q\d{3}", task_id):
@@ -308,15 +325,18 @@ def load_e16_e17_bundle(
         ] != source_digest(root):
             raise ValueError("snapshot does not match development files")
         calibration = calibration_for(frozen, e16, e17, task_id, tiers, split) if calibrate else ()
-        return frozen.bundle(
-            task_id,
-            split,
-            tiers,
-            items=items,
-            calibration=calibration,
-            bucket_specs=bucket_specs,
-            provenance=meta,
-            rates={t: rates[t] for t in tiers},
+        return _attach_feature_costs(
+            frozen.bundle(
+                task_id,
+                split,
+                tiers,
+                items=items,
+                calibration=calibration,
+                bucket_specs=bucket_specs,
+                provenance=meta,
+                rates={t: rates[t] for t in tiers},
+            ),
+            feature_costs,
         ), truth_for(rows)
     segments = read_rates(e17 / "cost_ledger.jsonl", "structure_segment")
     s0, groups, entities, calibration = [], [], [], []
@@ -381,17 +401,20 @@ def load_e16_e17_bundle(
             entities.extend(atoms)
     if any(r["task_id"] != task_id for r in s0 + groups):
         raise ValueError("task mismatch")
-    return frozen_bundle(
-        list(items.values()),
-        s0,
-        groups,
-        entities,
-        protocol=protocol,
-        rates={t: rates[t] for t in tiers},
-        segments=segments,
-        calibration=calibration,
-        provenance=meta,
-        bucket_specs=bucket_specs,
+    return _attach_feature_costs(
+        frozen_bundle(
+            list(items.values()),
+            s0,
+            groups,
+            entities,
+            protocol=protocol,
+            rates={t: rates[t] for t in tiers},
+            segments=segments,
+            calibration=calibration,
+            provenance=meta,
+            bucket_specs=bucket_specs,
+        ),
+        feature_costs,
     ), truth_for(rows)
 
 

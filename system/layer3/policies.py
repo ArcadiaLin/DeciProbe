@@ -586,11 +586,14 @@ class GlobalWaveJoint:
     upgrade_order: tuple[str, ...] = ()
     enforce_upgrade_break_even: bool = False
     shortlist: int | None = None
+    max_actions_per_wave: int | None = 1
     score_seed_tier: str | None = None
 
     def __post_init__(self):
         if self.shortlist is not None and self.shortlist < 1:
             raise ValueError("invalid per-option shortlist")
+        if self.max_actions_per_wave is not None and self.max_actions_per_wave < 1:
+            raise ValueError("max_actions_per_wave must be >= 1 or None")
         if self.upgrade_order and (
             (self.valuer is None and self.forecaster is None)
             or len(set(self.upgrade_order)) != len(self.upgrade_order)
@@ -889,8 +892,48 @@ class GlobalWaveJoint:
                     return ac.plan.step_gain
                 return ac.plan.step_gain / max(ac.plan.step_cost, 1e-12)
 
+            wave_cap = (
+                contract.wave_size
+                if self.max_actions_per_wave is None
+                else min(int(self.max_actions_per_wave), contract.wave_size)
+            )
+            if wave_cap == 1:
+                if self.schedule == "gain_over_cost":
+                    chosen_act = max(
+                        improving_acts,
+                        key=lambda ac: (
+                            priority(ac),
+                            ac.plan.step_gain,
+                            -ac.plan.step_cost,
+                            -ac.bucket_index,
+                            -ac.option_index,
+                            -ac.action_index,
+                        ),
+                    )
+                else:
+                    chosen_act = None
+                    for p_idx in self._ordered_bucket_indices(state):
+                        b_acts = [ac for ac in improving_acts if ac.bucket_index == p_idx]
+                        if b_acts:
+                            chosen_act = max(
+                                b_acts,
+                                key=lambda ac: (
+                                    priority(ac),
+                                    ac.plan.step_gain,
+                                    -ac.plan.step_cost,
+                                    -ac.option_index,
+                                    -ac.action_index,
+                                ),
+                            )
+                            break
+                assert chosen_act is not None
+                if self.schedule == "round_robin":
+                    state.memory["global_rr_cursor"] = chosen_act.bucket_index
+                state.memory["thresholds"] = chosen_act.option.thresholds
+                return Proposal((chosen_act.action,), chosen_act.plan.name, chosen_act.plan)
+
             if self.schedule == "gain_over_cost":
-                chosen_act = max(
+                ordered_cands = sorted(
                     improving_acts,
                     key=lambda ac: (
                         priority(ac),
@@ -900,13 +943,14 @@ class GlobalWaveJoint:
                         -ac.option_index,
                         -ac.action_index,
                     ),
+                    reverse=True,
                 )
             else:
-                chosen_act = None
+                ordered_cands = []
                 for p_idx in self._ordered_bucket_indices(state):
                     b_acts = [ac for ac in improving_acts if ac.bucket_index == p_idx]
-                    if b_acts:
-                        chosen_act = max(
+                    ordered_cands.extend(
+                        sorted(
                             b_acts,
                             key=lambda ac: (
                                 priority(ac),
@@ -915,13 +959,66 @@ class GlobalWaveJoint:
                                 -ac.option_index,
                                 -ac.action_index,
                             ),
+                            reverse=True,
                         )
-                        break
-            assert chosen_act is not None
+                    )
+            selected_cands: list[_ActionCandidate] = []
+            seen_keys: set[str] = set()
+            touched_cids: set[str] = set()
+            rem_avail = state.available
+            used_pair_spend: dict[tuple[str, str], float] = {}
+            lead_thresholds = None
+            for ac in ordered_cands:
+                if len(selected_cands) >= wave_cap:
+                    break
+                act = ac.action
+                if act.key in seen_keys:
+                    continue
+                if act.kind != "S4" and touched_cids.intersection(act.members):
+                    continue
+                if selected_cands and ac.option.thresholds != lead_thresholds:
+                    continue
+                res = gate_feas.check(act, state, catalog, contract, available=rem_avail)
+                if not res.feasible:
+                    continue
+                if self.enforce_upgrade_break_even and act.kind == "S0":
+                    cid = act.members[0]
+                    d_cur = state.decisions[cid]
+                    if d_cur.source == "S0" and len(d_cur.dependencies) == 1:
+                        prev_t = catalog.actions[d_cur.dependencies[0]].tier
+                        cap = pair_caps.get((prev_t, act.tier))
+                        if (
+                            cap is not None
+                            and used_pair_spend.get((prev_t, act.tier), 0.0) + res.immediate_cost
+                            >= cap - 1e-12
+                        ):
+                            continue
+                        used_pair_spend[prev_t, act.tier] = (
+                            used_pair_spend.get((prev_t, act.tier), 0.0) + res.immediate_cost
+                        )
+                if not selected_cands:
+                    lead_thresholds = ac.option.thresholds
+                selected_cands.append(ac)
+                seen_keys.add(act.key)
+                if act.kind != "S4":
+                    touched_cids.update(act.members)
+                rem_avail -= res.immediate_cost + res.commit_cost
+            assert selected_cands
+            lead = selected_cands[0]
             if self.schedule == "round_robin":
-                state.memory["global_rr_cursor"] = chosen_act.bucket_index
-            state.memory["thresholds"] = chosen_act.option.thresholds
-            return Proposal((chosen_act.action,), chosen_act.plan.name, chosen_act.plan)
+                state.memory["global_rr_cursor"] = lead.bucket_index
+            state.memory["thresholds"] = lead.option.thresholds
+            agg_plan = Plan(
+                lead.plan.name if len(selected_cands) == 1 else f"batched/{lead.plan.name}",
+                fsum(ac.plan.cost for ac in selected_cands),
+                step_gain=fsum(ac.plan.step_gain or 0.0 for ac in selected_cands),
+                step_cost=fsum(ac.plan.step_cost or ac.plan.cost for ac in selected_cands),
+            )
+            return Proposal(
+                tuple(ac.action for ac in selected_cands),
+                agg_plan.name,
+                agg_plan,
+            )
 
         has_local_forecaster = self.forecaster is not None and hasattr(self.forecaster, "estimate")
         state.memory["alternatives"] = tuple(e.plan for e in all_entries)

@@ -2,6 +2,7 @@
 
 Requires zero local frozen datasets or GPUs.
 """
+
 from __future__ import annotations
 
 import json
@@ -81,8 +82,12 @@ def test_2d_cartesian_merges_sparse_corner_cells_deterministically():
     df = pd.DataFrame({"len": f1, "sim": f2})
     g = np.array([f"g{i}" for i in range(len(df))])
 
-    s1 = fit_1d_spec(f1, g, feature="len", n_buckets=2, variant="quantile", min_items=10, min_groups=5)
-    s2 = fit_1d_spec(f2, g, feature="sim", n_buckets=2, variant="quantile", min_items=10, min_groups=5)
+    s1 = fit_1d_spec(
+        f1, g, feature="len", n_buckets=2, variant="quantile", min_items=10, min_groups=5
+    )
+    s2 = fit_1d_spec(
+        f2, g, feature="sim", n_buckets=2, variant="quantile", min_items=10, min_groups=5
+    )
     s2d = fit_2d_spec(df, s1, s2, grid_shape=(2, 2), cell_min_items=15)
 
     assert s2d["status"] == "ok"
@@ -114,26 +119,48 @@ def test_precomputed_grouping_matches_e17_form_groups_exactly():
         for m_i in range(n_members):
             mem_text = ("member_" + str(m_i) + " ") * (6000 if (g_i == 3 and m_i < 4) else 5)
             lbl = np.nan if (g_i == 2 and m_i == 0) else int((g_i + m_i) % 3 == 0)
-            rows.append({
-                "candidate_id": f"c{idx:03d}",
-                "source_candidate_key": f"a{g_i}::b{m_i}",
-                "group_id": f"a{g_i}",
-                "split": "test",
-                "label": lbl,
-                "inputs_json": json.dumps({"a": {"text": sh_text}, "b": {"name": mem_text}}),
-            })
+            rows.append(
+                {
+                    "candidate_id": f"c{idx:03d}",
+                    "source_candidate_key": f"a{g_i}::b{m_i}",
+                    "group_id": f"a{g_i}",
+                    "split": "test",
+                    "label": lbl,
+                    "inputs_json": json.dumps({"a": {"text": sh_text}, "b": {"name": mem_text}}),
+                }
+            )
             idx += 1
     df = pd.DataFrame(rows)
-    sides = sl.resolve_group_sides(tmeta, df, sl.measure_sides(tmeta, df), allow_long_member_side=True)
+    sides = sl.resolve_group_sides(
+        tmeta, df, sl.measure_sides(tmeta, df), allow_long_member_side=True
+    )
     buckets = np.array([i % 2 for i in range(len(df))], dtype=np.int16)
 
-    pre = PrecomputedSplitGrouping.build(tmeta, df, sides=sides, seed=20261211, max_prefill_tokens=16384)
+    pre = PrecomputedSplitGrouping.build(
+        tmeta, df, sides=sides, seed=20261211, max_prefill_tokens=16384
+    )
     for k in (4, 8):
         agg, _per_b = pre.summarize_buckets(buckets, k=k)
-        ref_multi, ref_tail, ref_deg, ref_empty, ref_single, ref_skip_e, ref_skip_s = 0, 0, 0, 0, 0, 0, 0
+        ref_multi, ref_tail, ref_deg, ref_empty, ref_single, ref_skip_e, ref_skip_s = (
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
         for b_id in (0, 1):
             cell = df[buckets == b_id]
-            gs = sl.form_groups(tmeta, cell, bucket_id=str(b_id), k=k, seed=20261211, sides=sides, max_prefill_tokens=16384)
+            gs = sl.form_groups(
+                tmeta,
+                cell,
+                bucket_id=str(b_id),
+                k=k,
+                seed=20261211,
+                sides=sides,
+                max_prefill_tokens=16384,
+            )
             for g in gs:
                 if g["degraded_from_k"] is not None:
                     ref_deg += 1
@@ -165,7 +192,12 @@ def test_partition_store_roundtrip_integrity_and_zero_label_guard(tmp_path: Path
     specs = {
         "task_a": {
             "shared": {
-                "single__all__b1": {"kind": "single", "status": "ok", "n_requested_buckets": 1, "n_actual_buckets": 1},
+                "single__all__b1": {
+                    "kind": "single",
+                    "status": "ok",
+                    "n_requested_buckets": 1,
+                    "n_actual_buckets": 1,
+                },
                 "bm25__quantile__b2": {
                     "kind": "1d",
                     "feature": "bm25",
@@ -181,16 +213,20 @@ def test_partition_store_roundtrip_integrity_and_zero_label_guard(tmp_path: Path
         }
     }
     (tmp_path / "specs.json").write_text(json.dumps(specs), encoding="utf-8")
-    df_asgn = pd.DataFrame({
-        "candidate_id": ["c0", "c1"],
-        "source_candidate_key": ["k0", "k1"],
-        "split": ["cal", "test"],
-        "group_id": ["g0", "g1"],
-        "single__all__b1": np.array([0, 0], dtype=np.int16),
-        "bm25__quantile__b2": np.array([0, 1], dtype=np.int16),
-    })
+    df_asgn = pd.DataFrame(
+        {
+            "candidate_id": ["c0", "c1"],
+            "source_candidate_key": ["k0", "k1"],
+            "split": ["cal", "test"],
+            "group_id": ["g0", "g1"],
+            "single__all__b1": np.array([0, 0], dtype=np.int16),
+            "bm25__quantile__b2": np.array([0, 1], dtype=np.int16),
+        }
+    )
     df_asgn.to_parquet(assign_dir / "task_a.parquet", index=False)
-    (tmp_path / "manifest.json").write_text(json.dumps({"schema_version": SCHEMA_VERSION}), encoding="utf-8")
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"schema_version": SCHEMA_VERSION}), encoding="utf-8"
+    )
 
     files = sorted(p for p in tmp_path.rglob("*") if p.is_file() and p.name != "SHA256SUMS")
     (tmp_path / "SHA256SUMS").write_text(
@@ -202,7 +238,9 @@ def test_partition_store_roundtrip_integrity_and_zero_label_guard(tmp_path: Path
     assert store.tasks() == ["task_a"]
     assert store.schemes("task_a") == ["bm25__quantile__b2", "single__all__b1"]
     assert store.assignments("task_a", split="test")["bm25__quantile__b2"].tolist() == [1]
-    assert store.apply("task_a", "bm25__quantile__b2", pd.DataFrame({"bm25": [0.2, 3.4]})).tolist() == [0, 1]
+    assert store.apply(
+        "task_a", "bm25__quantile__b2", pd.DataFrame({"bm25": [0.2, 3.4]})
+    ).tolist() == [0, 1]
 
     # Injecting a forbidden label column into assignments must fail verification
     leaked = df_asgn.assign(label=[0, 1])

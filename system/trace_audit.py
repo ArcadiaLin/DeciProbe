@@ -8,6 +8,7 @@ from the query contract, public action catalog, wave trace, and paid observation
 """
 
 import json
+from collections import defaultdict
 from dataclasses import asdict, dataclass
 from math import fsum, inf, isclose, isfinite
 from pathlib import Path
@@ -55,6 +56,7 @@ class TraceAuditReport:
     pending_count: int
     unfulfilled_count: int
     stop_reason: str
+    auxiliary_charges_count: int = 0
 
 
 def _load_doc(trace_or_outcome: RunOutcome | dict[str, Any] | str | Path) -> dict[str, Any]:
@@ -193,12 +195,33 @@ def audit_trace(
 
     paid_keys: set[str] = set()
     paid_aux_keys: set[str] = set()
+    sample_paid_by_feat: dict[str, float] = defaultdict(float)
+    revealed_cids_by_feat: dict[str, set[str]] = defaultdict(set)
+    full_paid_feats: set[str] = set()
     requested_keys: set[str] = set()
     paid_charges: list[float] = []
     spent = 0.0
     predicted_total = 0.0
     s4_entities_seen: set[tuple[str, str]] = set()
     feature_cost_map = {str(k): float(v) for k, v in (bundle.feature_costs or ())}
+    has_all_entities = bool(candidates) and all(bool(c.entities) for c in candidates.values())
+    all_entity_units = (
+        {e for c in candidates.values() for e in c.entities} if has_all_entities else set()
+    )
+
+    def expected_sample_fee(feat_name: str, unlocked_cids: tuple[str, ...]) -> float:
+        total = float(feature_cost_map.get(feat_name, 0.0))
+        if total <= 0.0 or not candidates or not unlocked_cids:
+            return 0.0
+        already = revealed_cids_by_feat[feat_name]
+        rem_cap = max(0.0, total - sample_paid_by_feat[feat_name])
+        if has_all_entities:
+            paid_units = {e for cid in already for e in candidates[cid].entities}
+            new_units = {e for cid in unlocked_cids for e in candidates[cid].entities} - paid_units
+            frac = (len(new_units) / len(all_entity_units)) if all_entity_units else 0.0
+        else:
+            frac = len(unlocked_cids) / len(candidates)
+        return min(rem_cap, total * frac)
 
     # Independent four-term ledger state carried across waves
     committed_map: dict[str, float] = {}
@@ -315,6 +338,26 @@ def audit_trace(
         # Step B: Reconstruct pre-dispatch reservation across auxiliary charges + proposed actions
         new_map: dict[str, float] = {}
         aux_charges = [tuple(pair) for pair in w.get("auxiliary_charges", ())]
+        aux_key_set = {str(pair[0]) for pair in aux_charges}
+        raw_reveals = [tuple(pair) for pair in w.get("feature_reveals", ())]
+        wave_reveal_map: dict[str, tuple[str, ...]] = {}
+        for rev_key_raw, rev_cids_raw in raw_reveals:
+            rev_key = str(rev_key_raw)
+            if (
+                rev_key in wave_reveal_map
+                or rev_key not in aux_key_set
+                or not rev_key.startswith(("feature_sample:", "feature:"))
+                or not isinstance(rev_cids_raw, (list, tuple))
+            ):
+                raise ValueError(f"wave[{idx}] invalid or unbilled feature_reveals key {rev_key!r}")
+            rev_cids = tuple(str(x) for x in rev_cids_raw)
+            if len(set(rev_cids)) != len(rev_cids) or any(
+                cid not in candidates for cid in rev_cids
+            ):
+                raise ValueError(
+                    f"wave[{idx}] invalid candidate scope in feature_reveals {rev_key!r}"
+                )
+            wave_reveal_map[rev_key] = rev_cids
         for aux_key, aux_cost_raw in aux_charges:
             aux_cost = float(aux_cost_raw)
             if (
@@ -327,14 +370,55 @@ def audit_trace(
                 or aux_cost < 0
             ):
                 raise ValueError(f"wave[{idx}] invalid or duplicate auxiliary charge {aux_key!r}")
-            if aux_key.startswith("feature:"):
-                feat_name = aux_key.removeprefix("feature:")
-                if feat_name in feature_cost_map and not isclose(
-                    aux_cost, feature_cost_map[feat_name], rel_tol=1e-12, abs_tol=1e-12
-                ):
+            if aux_key.startswith("feature_sample:"):
+                parts = aux_key.removeprefix("feature_sample:").split(":")
+                if len(parts) != 2 or not parts[0] or parts[1] != f"w{idx}":
                     raise ValueError(
-                        f"wave[{idx}] feature charge {aux_cost} != declared {feature_cost_map[feat_name]}"
+                        f"wave[{idx}] feature_sample key {aux_key!r} must have ':w{idx}' suffix"
                     )
+                feat_name = parts[0]
+                if feat_name in full_paid_feats:
+                    raise ValueError(
+                        f"wave[{idx}] invalid or post-full feature_sample charge {aux_key!r}"
+                    )
+                if feat_name in feature_cost_map and feature_cost_map[feat_name] > 0.0:
+                    if aux_key not in wave_reveal_map:
+                        raise ValueError(
+                            f"wave[{idx}] missing feature_reveals record for {aux_key!r}"
+                        )
+                    unlocked = wave_reveal_map[aux_key]
+                    if not unlocked or revealed_cids_by_feat[feat_name].intersection(unlocked):
+                        raise ValueError(
+                            f"wave[{idx}] empty or overlapping feature_sample scope for {aux_key!r}"
+                        )
+                    exp_fee = expected_sample_fee(feat_name, unlocked)
+                    if not isclose(aux_cost, exp_fee, rel_tol=1e-9, abs_tol=1e-9):
+                        raise ValueError(
+                            f"wave[{idx}] feature_sample charge {aux_cost} != expected {exp_fee}"
+                        )
+            elif aux_key.startswith("feature:"):
+                feat_name = aux_key.removeprefix("feature:")
+                if not feat_name or feat_name in full_paid_feats:
+                    raise ValueError(f"wave[{idx}] duplicate full feature charge {aux_key!r}")
+                if feat_name in feature_cost_map and feature_cost_map[feat_name] > 0.0:
+                    expected_rem = max(
+                        0.0, feature_cost_map[feat_name] - sample_paid_by_feat[feat_name]
+                    )
+                    if not isclose(aux_cost, expected_rem, rel_tol=1e-9, abs_tol=1e-9):
+                        raise ValueError(
+                            f"wave[{idx}] feature charge {aux_cost} != remaining {expected_rem}"
+                        )
+                    if aux_key not in wave_reveal_map:
+                        raise ValueError(
+                            f"wave[{idx}] missing feature_reveals record for {aux_key!r}"
+                        )
+                    expected_unlocked = tuple(
+                        sorted(set(candidates) - revealed_cids_by_feat[feat_name])
+                    )
+                    if tuple(sorted(wave_reveal_map[aux_key])) != expected_unlocked:
+                        raise ValueError(
+                            f"wave[{idx}] full feature unlock scope mismatch for {aux_key!r}"
+                        )
             if available_budget(new_map) + 1e-12 < aux_cost:
                 raise ValueError(f"wave[{idx}] auxiliary charge {aux_key} exceeded budget")
             new_map[aux_key] = aux_cost
@@ -496,6 +580,14 @@ def audit_trace(
             paid_aux_keys.add(aux_key)
             paid_charges.append(c_aux)
             spent += c_aux
+            if aux_key.startswith("feature_sample:"):
+                feat_name = aux_key.removeprefix("feature_sample:").split(":", 1)[0]
+                sample_paid_by_feat[feat_name] += c_aux
+                revealed_cids_by_feat[feat_name].update(wave_reveal_map.get(aux_key, ()))
+            elif aux_key.startswith("feature:"):
+                feat_name = aux_key.removeprefix("feature:")
+                full_paid_feats.add(feat_name)
+                revealed_cids_by_feat[feat_name].update(wave_reveal_map.get(aux_key, ()))
         for a_dict in dispatched:
             key = a_dict["key"]
             spec = actions_by_key[key]
@@ -829,7 +921,7 @@ def audit_trace(
     )
     return TraceAuditReport(
         waves=len(doc["traces"]),
-        dispatched_calls=len(paid_charges),
+        dispatched_calls=len(paid_keys),
         distinct_s4_entities=len(s4_entities_seen),
         predicted_reserved_total=predicted_total,
         actual_settled_total=total_cost,
@@ -838,6 +930,7 @@ def audit_trace(
         pending_count=len(doc["pending"]),
         unfulfilled_count=len(doc.get("unfulfilled", ())),
         stop_reason=doc["stop_reason"],
+        auxiliary_charges_count=len(paid_aux_keys),
     )
 
 

@@ -19,7 +19,11 @@ from system.layer1.partitions import (
 from system.layer2.structures import StrictOrderConvolution, UtilityBoundaryConvolution
 from system.layer3.baselines import BandCascade
 from system.layer3.forecast import EmpiricalForecast
-from system.layer3.online import CrossPartitionPolicy, OnlinePartitionSelector
+from system.layer3.online import (
+    CrossPartitionPolicy,
+    OnlineCalibrationPolicy,
+    OnlinePartitionSelector,
+)
 from system.layer3.policies import (
     AdaptiveWaveJoint,
     GlobalWaveJoint,
@@ -29,11 +33,17 @@ from system.layer3.policies import (
 )
 from system.layer3.valuation import (
     EscalationBin,
+    FirstTouchVOI,
     PairedEscalationVOI,
     PointwiseVOI,
     fit_paired_escalation_profile,
 )
-from system.layer3.voi import DensityAwareGroupCost
+from system.layer3.voi import (
+    COLD_START_GROUP_RISK_STATS,
+    MAIN1_POOLED_GROUP_RISK_STATS,
+    DensityAwareGroupCost,
+    GroupRiskStats,
+)
 from system.runner import audit_trace, export_trace, run, verify_trace
 
 
@@ -95,15 +105,18 @@ def test_online_partition_selector_zero_waste_sampling_and_paid_feature_ledger(t
 
     assert out.stop_reason == "quota met"
     assert len(out.returned) == 12
-    # Wave 0 is pure S0 sampling (zero feature fee); Wave 1 settles the 0.15 feature fee
+    # Wave 0 settles sample encoding (16/80 * 0.15 = 0.03s); Wave 1 settles remaining 0.12s full fee
     assert out.traces[0].reason == "partition probe:tdec_0p8b"
-    assert out.traces[0].auxiliary_charges == ()
+    assert out.traces[0].auxiliary_charges == (
+        ("feature_sample:bge_m3_cos:w0", pytest.approx(0.03)),
+    )
     assert len(out.traces[0].dispatched) == 16
-    assert out.traces[1].auxiliary_charges == (("feature:bge_m3_cos", 0.15),)
+    assert out.traces[1].auxiliary_charges == (("feature:bge_m3_cos", pytest.approx(0.12)),)
 
     comp_map = dict(out.components)
     sel_doc = json.loads(comp_map["partition_selection"])
     assert sel_doc["chosen_name"] == "bge_q4"
+    assert sel_doc["sample_feature_fee"] == pytest.approx(0.03)
     assert sel_doc["feature_fee"] == pytest.approx(0.15)
     assert sel_doc["expected_net_saving"] > 0.05
 
@@ -202,7 +215,9 @@ def test_paired_escalation_voi_asymmetric_transitions_and_correlated_error_rejec
 
     valuer = PairedEscalationVOI(
         profiles=profiles,
-        fallback_valuer=PointwiseVOI({"low": (0.85, 0.15), "mid": (0.92, 0.08), "high": (0.93, 0.07)}),
+        fallback_valuer=PointwiseVOI(
+            {"low": (0.85, 0.15), "mid": (0.92, 0.08), "high": (0.93, 0.07)}
+        ),
     )
     policy = GlobalWaveJoint(
         options=(Option("low"), Option("mid"), Option("high")),
@@ -228,7 +243,9 @@ def test_paired_escalation_voi_asymmetric_transitions_and_correlated_error_rejec
                 "low->mid": (EscalationBin(0.0, 1.0, p_fn_to_tp=0.25, p_fp_to_tn=0.10),),
                 "mid->high": (EscalationBin(0.0, 1.0, p_fp_to_tn=0.15, p_tp_to_fn=0.10),),
             },
-            fallback_valuer=PointwiseVOI({"low": (0.90, 0.10), "mid": (0.91, 0.09), "high": (0.92, 0.08)}),
+            fallback_valuer=PointwiseVOI(
+                {"low": (0.90, 0.10), "mid": (0.91, 0.09), "high": (0.92, 0.08)}
+            ),
         ),
         upgrade_order=("low", "mid", "high"),
     )
@@ -282,9 +299,7 @@ def test_heterogeneous_token_cost_weighted_break_even_guard():
     out = run(QueryContract(budget=20.0, wave_size=5), guarded, bundle)
     audit_trace(out, bundle)
 
-    high_upgraded = [
-        a.members[0] for w in out.traces for a in w.dispatched if a.tier == "high"
-    ]
+    high_upgraded = [a.members[0] for w in out.traces for a in w.dispatched if a.tier == "high"]
     # All 3 short items (60% of candidate count!) upgrade for 3.0s < 6.5s, while the 5.0s long item is blocked
     assert sorted(high_upgraded) == ["i0", "i1", "i2"]
     assert out.cost == pytest.approx(6.5 + 3.0)
@@ -360,9 +375,7 @@ def test_density_aware_group_cost_and_residual_frozen_groups():
                     "bucket_id": "zero" if sparse else "1",
                     "prompt_tokens": tok + 20,
                     "choice_probs": (
-                        [0.96] + [0.004] * 8 + [0.008]
-                        if sparse
-                        else [0.02] + [0.075] * 8 + [0.38]
+                        [0.96] + [0.004] * 8 + [0.008] if sparse else [0.02] + [0.075] * 8 + [0.38]
                     ),
                 }
             )
@@ -476,16 +489,24 @@ def test_empirical_forecast_group_prevalence_reweighting_and_floor_upgrade():
     st_sparse.update(Decision("c1", 0.01, "S0", (cat.point["low", "c1"].key,)))
     q = QueryContract(budget=10.0)
     opt_s1 = Option("low", "S1", 4)
-    p_unw_sparse = f_unweighted.estimate_global(Plan("all/0/low/S1/4", 0.0), opt_s1, st_sparse, cat, q)
-    p_rew_sparse = f_reweighted.estimate_global(Plan("all/0/low/S1/4", 0.0), opt_s1, st_sparse, cat, q)
+    p_unw_sparse = f_unweighted.estimate_global(
+        Plan("all/0/low/S1/4", 0.0), opt_s1, st_sparse, cat, q
+    )
+    p_rew_sparse = f_reweighted.estimate_global(
+        Plan("all/0/low/S1/4", 0.0), opt_s1, st_sparse, cat, q
+    )
 
     st_dense = ControllerState(
         items, {"all": tuple(items)}, assembler=ResidualFrozenGroups(min_fresh=2)
     )
     st_dense.update(Decision("c0", 0.95, "S0", (cat.point["low", "c0"].key,)))
     st_dense.update(Decision("c1", 0.95, "S0", (cat.point["low", "c1"].key,)))
-    p_unw_dense = f_unweighted.estimate_global(Plan("all/0/low/S1/4", 0.0), opt_s1, st_dense, cat, q)
-    p_rew_dense = f_reweighted.estimate_global(Plan("all/0/low/S1/4", 0.0), opt_s1, st_dense, cat, q)
+    p_unw_dense = f_unweighted.estimate_global(
+        Plan("all/0/low/S1/4", 0.0), opt_s1, st_dense, cat, q
+    )
+    p_rew_dense = f_reweighted.estimate_global(
+        Plan("all/0/low/S1/4", 0.0), opt_s1, st_dense, cat, q
+    )
     assert p_rew_sparse.cost < p_unw_sparse.cost
     assert p_rew_dense.cost > p_unw_dense.cost
 
@@ -557,13 +578,16 @@ def test_s4_utility_boundary_convolution_tracks_contract_bayes_threshold(tmp_pat
 
     path = tmp_path / "s4_tau.json"
     export_trace(out_prec, path)
-    assert verify_trace(
-        path,
-        StaticScore("tdec_4b"),
-        bundle,
-        combiner={"name": "UtilityBoundaryConvolution", "width": 0.08},
-        admissions={"S4": "1d_order"},
-    ) == out_prec
+    assert (
+        verify_trace(
+            path,
+            StaticScore("tdec_4b"),
+            bundle,
+            combiner={"name": "UtilityBoundaryConvolution", "width": 0.08},
+            admissions={"S4": "1d_order"},
+        )
+        == out_prec
+    )
 
 
 def test_posterior_gain_per_cost_prioritizes_s2_single_witness_over_ambiguous_expansion():
@@ -588,7 +612,14 @@ def test_posterior_gain_per_cost_prioritizes_s2_single_witness_over_ambiguous_ex
             "member_item_ids": ["a0", "a1", "a2", "a3"],
             "requested_k": 4,
             "prompt_tokens": 100,  # 1.0s
-            "choice_probs": [0.60, 0.08, 0.08, 0.08, 0.08, 0.08],  # full expansion, low marginal ~0.10
+            "choice_probs": [
+                0.60,
+                0.08,
+                0.08,
+                0.08,
+                0.08,
+                0.08,
+            ],  # full expansion, low marginal ~0.10
         },
         {
             "tier": "tdec_4b",
@@ -659,3 +690,733 @@ def test_density_aware_group_cost_dynamic_mid_run_switch_to_s0():
     assert s1_dispatched == ["g0"]
     assert out.stop_reason == "complete"
 
+
+def test_codex_p0_1_unsampled_paid_feature_mutation_invariance():
+    """Mutating unpaid BGE-M3 values on unsampled candidates cannot alter online partition selection or fee decision."""
+    from system.layer3.online import _rank_bytes
+
+    all_ids = [f"c{idx:02d}" for idx in range(80)]
+    sampled_16 = set(
+        sorted(all_ids, key=lambda cid: _rank_bytes("part_select_probe", 17, cid))[:16]
+    )
+
+    def build_case(scramble_unsampled: bool):
+        rows, s0 = [], []
+        for idx in range(80):
+            cid = f"c{idx:02d}"
+            is_dense = idx >= 60
+            label = int(is_dense)
+            true_bge = 0.85 + 0.005 * (idx - 60) if is_dense else 0.05 + 0.003 * idx
+            if scramble_unsampled and cid not in sampled_16:
+                # Completely invert unsampled BGE scores: if selector peeked, net saving would flip negative!
+                bge_val = 0.01 if is_dense else 0.99
+            else:
+                bge_val = true_bge
+            rows.append({"candidate_id": cid, "label": label, "bge_m3_cos": bge_val})
+            s0.append(
+                {
+                    "candidate_id": cid,
+                    "tier": "tdec_0p8b",
+                    "prompt_tokens": 100,
+                    "prob_true": 0.92 if label else 0.03,
+                }
+            )
+        return load_custom_bundle(
+            rows,
+            s0,
+            rates={"tdec_0p8b": 1_000.0},
+            feature_columns=("bge_m3_cos",),
+            feature_costs={"bge_m3_cos": 0.15},
+        )[0]
+
+    policy = OnlinePartitionSelector(
+        inner=CrossPartitionPolicy("tdec_0p8b", feature="bge_m3_cos", seed=17),
+        probe_tier="tdec_0p8b",
+        sample_size=16,
+        candidates=(
+            ("single", SinglePartition(), ()),
+            ("bge_q4", QuantilePartition("bge_m3_cos", 4), ("bge_m3_cos",)),
+        ),
+        min_net_gain=0.05,
+        seed=17,
+    )
+    q = QueryContract(budget=6.0, limit=12, wave_size=16)
+
+    out_a = run(q, policy, build_case(False))
+    out_b = run(q, policy, build_case(True))
+    audit_trace(out_a, build_case(False))
+    audit_trace(out_b, build_case(True))
+
+    sel_a = json.loads(dict(out_a.components)["partition_selection"])
+    sel_b = json.loads(dict(out_b.components)["partition_selection"])
+    # Selection decision, predicted net saving, and settled feature charges are 100% identical!
+    assert sel_a["chosen_name"] == sel_b["chosen_name"] == "bge_q4"
+    assert sel_a["expected_net_saving"] == pytest.approx(sel_b["expected_net_saving"], abs=1e-12)
+    assert sel_a["feature_fee"] == sel_b["feature_fee"] == pytest.approx(0.15)
+
+
+def test_codex_p0_2_cold_start_default_and_conditional_s2_denominators():
+    """DensityAwareGroupCost defaults to label-free cold-start priors and separates empty vs nonempty single-witness rates."""
+    pred = DensityAwareGroupCost()
+    for (kind, tier), st in COLD_START_GROUP_RISK_STATS.items():
+        assert pred.risk_stats[f"{kind}:{tier}"] == st
+
+    # Build a synthetic 4-item S2 group: verify conditional empty vs nonempty single-witness formulas
+    rows = [{"candidate_id": f"x{i}", "prior": 0.0001} for i in range(4)]
+    s0 = [
+        {"candidate_id": f"x{i}", "tier": "t", "prompt_tokens": 100, "prob_true": 0.01}
+        for i in range(4)
+    ]
+    groups = [
+        {
+            "tier": "t",
+            "structure": "S2_count_witness",
+            "group_key": "g0",
+            "member_item_ids": ["x0", "x1", "x2", "x3"],
+            "requested_k": 4,
+            "prompt_tokens": 100,
+            "choice_probs": [0.95, 0.01, 0.01, 0.01, 0.01, 0.01],
+        }
+    ]
+    bundle, _ = load_custom_bundle(rows, s0, groups, rates={"t": 1_000.0})
+    from system.catalog import Catalog
+    from system.layer3.state import ControllerState
+
+    cat = Catalog(bundle.actions, rates=bundle.rates)
+    items = {c.candidate_id: c for c in bundle.candidates}
+    st_empty = ControllerState(items, {"all": tuple(items)})
+    g_act = cat.groups["t", "S2", 4][0]
+
+    custom_pred = DensityAwareGroupCost(
+        risk_stats={
+            ("S2", "t"): GroupRiskStats(
+                empty_open_rate=0.50,
+                nonempty_close_rate=0.05,
+                nonempty_single_rate=0.80,
+                empty_single_rate=0.10,
+            )
+        }
+    )
+    # Near-zero prevalence => q_empty ~ 1.0 => fallback fraction ~ 0.10*(1/4) + 0.40*1.0 = 0.425
+    assert custom_pred.fallback_rate_for(g_act, st_empty, cat) == pytest.approx(0.425, abs=1e-3)
+
+    # Near-certain positive prevalence => q_nonempty ~ 1.0 => fallback fraction ~ 0.80*(1/4) + 0.20*1.0 = 0.400
+    st_empty.memory["partition_posteriors"] = {"all": 0.99}
+    assert custom_pred.fallback_rate_for(g_act, st_empty, cat) == pytest.approx(0.400, abs=1e-3)
+
+
+def test_codex_p0_3_sub_scan_exhaustive_budgeted_utility_vs_cost_saving():
+    """On S0-only exhaustive queries with sub-table budget B < C_full, budgeted_utility selects dense-concentrating
+    partitions and multiplies discovered positives, whereas cost_saving sees zero full-table cost delta."""
+    rows, s0 = [], []
+    # 400 candidates, 10% prevalence (40 positives all concentrated in idx >= 320 where bge_m3_cos >= 0.85)
+    for idx in range(400):
+        cid = f"c{idx:03d}"
+        in_top = idx >= 320
+        label = int(in_top and (idx % 2 == 0))  # 40 positives in top 80 items (50% dense bucket!)
+        rows.append(
+            {
+                "candidate_id": cid,
+                "label": label,
+                "bge_m3_cos": 0.85 + 0.001 * (idx - 320) if in_top else 0.05 + 0.001 * idx,
+            }
+        )
+        s0.append(
+            {
+                "candidate_id": cid,
+                "tier": "tdec_0p8b",
+                "prompt_tokens": 100,  # 0.10s each => full table costs 40.0s
+                "prob_true": 0.94 if label else 0.02,
+            }
+        )
+    bundle, _ = load_custom_bundle(
+        rows,
+        s0,
+        rates={"tdec_0p8b": 1_000.0},
+        feature_columns=("bge_m3_cos",),
+        feature_costs={"bge_m3_cos": 0.20},
+    )
+    # Sub-scan exhaustive contract: limit=None, budget=8.0s (20% of full 40.0s table, matching Codex §3.3!)
+    contract = QueryContract(budget=8.0, limit=None, wave_size=20)
+    cands = (
+        ("single", SinglePartition(), ()),
+        ("bge_q4", QuantilePartition("bge_m3_cos", 4), ("bge_m3_cos",)),
+    )
+
+    pol_cost = OnlinePartitionSelector(
+        inner=CrossPartitionPolicy("tdec_0p8b", mode="global_shift", seed=9),
+        probe_tier="tdec_0p8b",
+        sample_size=20,
+        candidates=cands,
+        selection_objective="cost_saving",
+        allow_group_pruning=False,
+        min_net_gain=0.05,
+        seed=9,
+    )
+    pol_util = OnlinePartitionSelector(
+        inner=CrossPartitionPolicy("tdec_0p8b", mode="global_shift", seed=9),
+        probe_tier="tdec_0p8b",
+        sample_size=20,
+        candidates=cands,
+        selection_objective="budgeted_utility",
+        allow_group_pruning=False,
+        min_net_gain=0.05,
+        seed=9,
+    )
+
+    out_cost = run(contract, pol_cost, bundle)
+    out_util = run(contract, pol_util, bundle)
+    audit_trace(out_cost, bundle)
+    audit_trace(out_util, bundle)
+
+    sel_cost = json.loads(dict(out_cost.components)["partition_selection"])
+    sel_util = json.loads(dict(out_util.components)["partition_selection"])
+    assert sel_cost["chosen_name"] == "single"
+    assert sel_util["chosen_name"] == "bge_q4"
+    assert len(out_util.returned) > 2 * len(out_cost.returned)
+
+
+def test_first_touch_voi_batched_waves_and_probe_only_calibration():
+    """FirstTouchVOI + GlobalWaveJoint(max_actions_per_wave=4) handles None candidate priors across S0/S1,
+    and OnlineCalibrationPolicy(apply_calibration=False) isolates paid_probe_only from Platt update."""
+    rows = [{"candidate_id": f"c{i:02d}", "label": int(i >= 6)} for i in range(8)]
+    s0 = []
+    for i in range(8):
+        pos = i >= 6
+        s0.append(
+            {
+                "candidate_id": f"c{i:02d}",
+                "tier": "tdec_0p8b",
+                "prompt_tokens": 100,
+                # Deliberately miscalibrated upward (0.60 on negatives!) so Platt update changes admission
+                "prob_true": 0.92 if pos else 0.60,
+            }
+        )
+        s0.append(
+            {
+                "candidate_id": f"c{i:02d}",
+                "tier": "tdec_9b",
+                "prompt_tokens": 200,
+                "prob_true": 0.96 if pos else 0.02,
+            }
+        )
+    groups = [
+        {
+            "tier": "tdec_0p8b",
+            "structure": "S1_group_existence",
+            "group_key": "g0",
+            "member_item_ids": ["c00", "c01", "c02", "c03"],
+            "requested_k": 4,
+            "prompt_tokens": 120,
+            "p_group_positive": 0.05,
+        }
+    ]
+    bundle, _ = load_custom_bundle(
+        rows, s0, groups, rates={"tdec_0p8b": 1_000.0, "tdec_9b": 1_000.0}
+    )
+
+    # 1. Batched GlobalWaveJoint with FirstTouchVOI + PairedEscalationVOI on Candidate.prior == None
+    valuer = PairedEscalationVOI(
+        profiles={"tdec_0p8b->tdec_9b": (EscalationBin(0.0, 1.0, p_fp_to_tn=0.35),)},
+        fallback_valuer=FirstTouchVOI({"tdec_0p8b": (0.90, 0.25), "tdec_9b": (0.98, 0.02)}),
+    )
+    gwj = GlobalWaveJoint(
+        options=(Option("tdec_0p8b", "S0"), Option("tdec_0p8b", "S1", 4), Option("tdec_9b", "S0")),
+        valuer=valuer,
+        upgrade_order=("tdec_0p8b", "tdec_9b"),
+        max_actions_per_wave=4,
+    )
+    out_gwj = run(QueryContract(budget=5.0, wave_size=4), gwj, bundle)
+    audit_trace(out_gwj, bundle)
+    assert out_gwj.stop_reason != "unknown utility"
+    assert any(len(w.dispatched) > 1 for w in out_gwj.traces)
+
+    # 2. paid_probe_only vs paid_ipw_platt
+    from system.layer3.policies import StaticS0
+
+    probe_only = OnlineCalibrationPolicy(
+        inner=StaticS0("tdec_0p8b"),
+        target_tier="tdec_0p8b",
+        reference_tier="tdec_9b",
+        sample_size=4,
+        max_budget_fraction=0.60,
+        apply_calibration=False,
+        seed=3,
+    )
+    ipw_platt = OnlineCalibrationPolicy(
+        inner=StaticS0("tdec_0p8b"),
+        target_tier="tdec_0p8b",
+        reference_tier="tdec_9b",
+        sample_size=4,
+        max_budget_fraction=0.60,
+        apply_calibration=True,
+        seed=3,
+    )
+    out_po = run(QueryContract(budget=3.0, wave_size=4), probe_only, bundle)
+    out_ipw = run(QueryContract(budget=3.0, wave_size=4), ipw_platt, bundle)
+    audit_trace(out_po, bundle)
+    audit_trace(out_ipw, bundle)
+    rec_po = json.loads(dict(out_po.components)["calibration_records"])[0]
+    rec_ipw = json.loads(dict(out_ipw.components)["calibration_records"])[0]
+    assert rec_po["status"] == "probe_only"
+    assert rec_ipw["status"] == "fitted"
+    assert rec_po["probe_cost"] == pytest.approx(rec_ipw["probe_cost"])
+    # probe_only leaves unprobed 0.60 false positives admitted; ipw_platt shifts Platt downward and rejects them!
+    assert len(out_ipw.returned) < len(out_po.returned)
+
+
+def test_multi_wave_sample_feature_materialization_and_scope_audit():
+    """sample_size=64 across two wave_size=32 waves uses unique :w0/:w1 keys and exact scope billing audit."""
+    rows, s0 = [], []
+    for idx in range(160):
+        cid = f"c{idx:03d}"
+        is_dense = idx >= 120
+        label = int(is_dense)
+        rows.append(
+            {
+                "candidate_id": cid,
+                "label": label,
+                "bge_m3_cos": 0.88 + 0.002 * (idx - 120) if is_dense else 0.04 + 0.002 * idx,
+            }
+        )
+        s0.append(
+            {
+                "candidate_id": cid,
+                "tier": "tdec_0p8b",
+                "prompt_tokens": 100,  # 0.10s each => full table 16.0s
+                "prob_true": 0.93 if label else 0.02,
+            }
+        )
+    bundle, _ = load_custom_bundle(
+        rows,
+        s0,
+        rates={"tdec_0p8b": 1_000.0},
+        feature_columns=("bge_m3_cos",),
+        feature_costs={"bge_m3_cos": 0.40},
+    )
+    policy = OnlinePartitionSelector(
+        inner=CrossPartitionPolicy("tdec_0p8b", mode="global_shift", seed=21),
+        probe_tier="tdec_0p8b",
+        sample_size=64,
+        candidates=(
+            ("single", SinglePartition(), ()),
+            ("bge_q4", QuantilePartition("bge_m3_cos", 4), ("bge_m3_cos",)),
+        ),
+        min_net_gain=0.05,
+        seed=21,
+    )
+    out = run(QueryContract(budget=9.6, wave_size=32), policy, bundle)
+    rep = audit_trace(out, bundle)
+    assert out.traces[0].auxiliary_charges == (
+        ("feature_sample:bge_m3_cos:w0", pytest.approx(0.08)),
+    )
+    assert out.traces[1].auxiliary_charges == (
+        ("feature_sample:bge_m3_cos:w1", pytest.approx(0.08)),
+    )
+    assert out.traces[2].auxiliary_charges == (("feature:bge_m3_cos", pytest.approx(0.24)),)
+    assert len(out.traces[0].feature_reveals[0][1]) == 32
+    assert len(out.traces[1].feature_reveals[0][1]) == 32
+    assert len(out.traces[2].feature_reveals[0][1]) == 96
+    assert rep.auxiliary_charges_count == 3
+
+    # Tampering unlocked candidate scope without adjusting sample fee must fail audit_trace
+    bad_doc = json.loads(json.dumps(asdict(out)))
+    bad_doc["traces"][0]["feature_reveals"][0][1] = bad_doc["traces"][0]["feature_reveals"][0][1][
+        :16
+    ]
+    with pytest.raises(ValueError, match="feature_sample charge"):
+        audit_trace(bad_doc, bundle)
+
+
+def test_irrevocable_feature_unlock_and_rule_view_visibility_isolation():
+    """Unlocked paid features cannot be refunded on empty post-selection proposals, upfront exact-fee runs
+    settle auxiliary-only waves, and rule_view never sees unpaid features at zero budget."""
+    from system.contracts import Decision, Proposal
+    from system.layer3.policies import StaticS0
+
+    rows, s0 = [], []
+    for idx in range(80):
+        cid = f"c{idx:02d}"
+        is_dense = idx >= 60
+        rows.append(
+            {
+                "candidate_id": cid,
+                "label": int(is_dense),
+                "bge_m3_cos": 0.90 if is_dense else 0.05,
+            }
+        )
+        s0.append(
+            {
+                "candidate_id": cid,
+                "tier": "tdec_0p8b",
+                "prompt_tokens": 100,  # 0.10s each
+                "prob_true": 0.95 if is_dense else 0.02,
+            }
+        )
+    bundle, _ = load_custom_bundle(
+        rows,
+        s0,
+        rates={"tdec_0p8b": 1_000.0},
+        feature_columns=("bge_m3_cos",),
+        feature_costs={"bge_m3_cos": 0.15},
+    )
+
+    # 1. Counterexample 1: inner policy observes 80 unlocked BGE items then stops with empty actions;
+    #    full 0.15s (0.03s sample + 0.12s remaining) MUST be settled without refund.
+    seen_counts: list[int] = []
+
+    class InspectAndStopPolicy:
+        tier = "tdec_0p8b"
+
+        def propose_wave(self, state, catalog, contract):
+            seen_counts.append(
+                sum(1 for c in state.candidates.values() if "bge_m3_cos" in dict(c.features))
+            )
+            return Proposal((), reason="budget exhausted")
+
+    pol_inspect = OnlinePartitionSelector(
+        inner=InspectAndStopPolicy(),
+        probe_tier="tdec_0p8b",
+        sample_size=16,
+        candidates=(
+            ("single", SinglePartition(), ()),
+            ("bge_q4", QuantilePartition("bge_m3_cos", 4), ("bge_m3_cos",)),
+        ),
+        min_net_gain=0.05,
+        seed=17,
+    )
+    # 16 * 0.10s probe = 1.60s + 0.15s BGE = 1.75s + extra room so BGE is selected
+    out_irrev = run(QueryContract(budget=4.0, limit=12, wave_size=16), pol_inspect, bundle)
+    rep_irrev = audit_trace(out_irrev, bundle)
+    assert seen_counts == [80]
+    assert out_irrev.traces[-1].dispatched == ()
+    assert out_irrev.traces[-1].auxiliary_charges == (("feature:bge_m3_cos", pytest.approx(0.12)),)
+    assert out_irrev.cost == pytest.approx(1.60 + 0.03 + 0.12)
+    assert rep_irrev.dispatched_calls == 16 and rep_irrev.auxiliary_charges_count == 2
+
+    # 2. Counterexample 2: always_bge_upfront with budget == c_bge (0.15s) settles 0.15s (not 0.0s!)
+    out_upfront = run(
+        QueryContract(budget=0.15, wave_size=16),
+        StaticS0("tdec_0p8b"),
+        bundle,
+        partitioner=QuantilePartition("bge_m3_cos", 4),
+    )
+    rep_up = audit_trace(out_upfront, bundle)
+    assert out_upfront.cost == pytest.approx(0.15)
+    assert len(out_upfront.traces) == 1
+    assert out_upfront.traces[0].dispatched == ()
+    assert out_upfront.traces[0].auxiliary_charges == (("feature:bge_m3_cos", pytest.approx(0.15)),)
+    assert rep_up.dispatched_calls == 0 and rep_up.auxiliary_charges_count == 1
+
+    # 3. Counterexample 3: rule_view cannot read unpaid bge_m3_cos at zero budget
+    class BgePeekingRule:
+        def provide(self, candidate, query, catalog):
+            val = dict(candidate.features).get("bge_m3_cos")
+            if val is not None and val > 0.5:
+                return Decision(candidate.candidate_id, 1.0, "rule", ("rule:bge_peek",))
+            return None
+
+    out_rule = run(
+        QueryContract(budget=0.0, wave_size=16),
+        StaticS0("tdec_0p8b"),
+        bundle,
+        rule_view=BgePeekingRule(),
+    )
+    audit_trace(out_rule, bundle)
+    assert out_rule.returned == ()
+    assert out_rule.cost == 0.0
+
+
+def test_first_touch_voi_limit_k_joint_upper_bound_and_strict_s4_step():
+    """FirstTouchVOI respects exact Top-K Poisson-binomial bounds (never exceeding K*A) and strict 0-gain uncompleted S4."""
+    from itertools import product
+
+    from system.catalog import Catalog
+    from system.layer3.state import ControllerState
+
+    rows = [
+        {"candidate_id": f"c{i}", "prior": 0.99, "entity_keys": [f"L{i}", "R0"]} for i in range(4)
+    ]
+    s0 = [
+        {"candidate_id": f"c{i}", "tier": "tdec_4b", "prompt_tokens": 100, "prob_true": 0.99}
+        for i in range(4)
+    ]
+    groups = [
+        {
+            "tier": "tdec_4b",
+            "structure": "S1_group_existence",
+            "group_key": "g4",
+            "member_item_ids": ["c0", "c1", "c2", "c3"],
+            "requested_k": 4,
+            "prompt_tokens": 120,
+            "p_group_positive": 0.99,
+        }
+    ]
+    entities = [
+        {
+            "tier": "tdec_4b",
+            "entity_key": "R0",
+            "prompt_tokens": 50,
+            "probs": [0.1, 0.0, 0.0, 0.0, 0.9],
+        }
+    ] + [
+        {
+            "tier": "tdec_4b",
+            "entity_key": f"L{i}",
+            "prompt_tokens": 50,
+            "probs": [0.1, 0.0, 0.0, 0.0, 0.9],
+        }
+        for i in range(4)
+    ]
+    bundle, _ = load_custom_bundle(
+        rows, s0, groups, entities_df=entities, rates={"tdec_4b": 1_000.0}
+    )
+    cat = Catalog(bundle.actions, rates=bundle.rates)
+    items = {c.candidate_id: c for c in bundle.candidates}
+    st = ControllerState(items, {"all": tuple(items)})
+    s1_act = cat.groups["tdec_4b", "S1", 4][0]
+
+    # 1. Codex counterexample: LIMIT 1, A = 2, 4 items at p = 0.99, Cold-start S1 (keep_pos = 0.85)
+    valuer_cs = FirstTouchVOI()
+    gain_cs, _ = valuer_cs.estimate_step(
+        s1_act, st, cat, QueryContract(limit=1, weights=(1.0, 1.0, 1.0))
+    )
+    expected_exact_k1 = 2.0 * (1.0 - (0.01**4))
+    assert gain_cs == pytest.approx(0.85 * expected_exact_k1, rel=1e-12)
+    assert gain_cs <= 2.0
+
+    # Perfect-opening risk stats (nonempty_close_rate = 0 => keep_pos = 1.0) hits exact 2*(1 - 0.01^4) <= 2.0
+    valuer_perf = FirstTouchVOI(
+        cost_predictor=DensityAwareGroupCost({("S1", "tdec_4b"): GroupRiskStats(0.0, 0.0)})
+    )
+    gain_perf, _ = valuer_perf.estimate_step(
+        s1_act, st, cat, QueryContract(limit=1, weights=(1.0, 1.0, 1.0))
+    )
+    assert gain_perf == pytest.approx(expected_exact_k1, rel=1e-12)
+    assert gain_perf <= 2.0
+
+    # 2. Brute-force check over all 2^4 realizations at LIMIT 2 with an existing incumbent and noisy (tpr, fpr)
+    from system.contracts import Candidate, Decision
+
+    inc_items = dict(items)
+    inc_items["inc0"] = Candidate("inc0", prior=0.8)
+    ps = {"c0": 0.90, "c1": 0.70, "c2": 0.55, "c3": 0.40}
+    for k_id, pv in ps.items():
+        inc_items[k_id] = Candidate(k_id, prior=pv, entities=items[k_id].entities)
+    st2 = ControllerState(inc_items, {"all": tuple(inc_items)})
+    st2.update(Decision("inc0", 0.75, "S0", ("inc_act",)))  # gain(0.75) = 2*0.75 - 0.25 = 1.25
+    q2 = QueryContract(limit=2, weights=(1.0, 1.0, 1.0))
+    noisy_v = FirstTouchVOI(
+        signal_rates={"tdec_4b": (0.90, 0.15)},
+        cost_predictor=DensityAwareGroupCost({("S1", "tdec_4b"): GroupRiskStats(0.0, 0.0)}),
+    )
+    dp_gain, _ = noisy_v.estimate_step(s1_act, st2, cat, q2)
+
+    brute = 0.0
+    branches = [noisy_v._branch_gains(ps[f"c{i}"], "tdec_4b", q2) for i in range(4)]
+    for bits in product((0, 1), repeat=4):
+        prob = 1.0
+        cand_gains = [1.25]
+        for bit, (q_hi, g_hi, g_lo) in zip(bits, branches, strict=True):
+            prob *= q_hi if bit else (1.0 - q_hi)
+            cand_gains.append(g_hi if bit else g_lo)
+        top2 = sum(sorted(cand_gains, reverse=True)[:2])
+        brute += prob * (top2 - 1.25)
+    assert dp_gain == pytest.approx(brute, abs=1e-12)
+
+    # 3. Uncompleted S4 atom has strict 0.0 one-step VOI by default; once R0 is paid, L0 completes c0
+    r0_act = cat.entities["tdec_4b", "R0"]
+    l0_act = cat.entities["tdec_4b", "L0"]
+    g_uncompleted, _ = valuer_cs.estimate_step(r0_act, st, cat, QueryContract(limit=1))
+    assert g_uncompleted == 0.0
+    cat.record(next(o for o in bundle.observations if o.key == r0_act.key))
+    g_completed, _ = valuer_cs.estimate_step(l0_act, st, cat, QueryContract(limit=1))
+    assert 0.0 < g_completed <= 2.0
+
+
+def test_online_calibration_not_started_funnel_record():
+    """When budget cannot afford >= 2 calibration pairs, OnlineCalibrationPolicy emits a not_started CalibrationRecord."""
+    from system.layer3.policies import StaticS0
+
+    rows = [{"candidate_id": f"c{i}", "label": i % 2} for i in range(6)]
+    s0 = [
+        {"candidate_id": f"c{i}", "tier": t, "prompt_tokens": 1_000, "prob_true": 0.5}
+        for i in range(6)
+        for t in ("tdec_0p8b", "tdec_9b")
+    ]
+    bundle, _ = load_custom_bundle(rows, s0, rates={"tdec_0p8b": 1_000.0, "tdec_9b": 500.0})
+    # Pair cost = 1.0s + 2.0s = 3.0s; budget = 4.0s => 0.20 * 4.0 = 0.80s < 3.0s => planned_size = 0 (< 2)
+    pol = OnlineCalibrationPolicy(
+        inner=StaticS0("tdec_0p8b"),
+        target_tier="tdec_0p8b",
+        reference_tier="tdec_9b",
+        sample_size=16,
+        max_budget_fraction=0.20,
+        seed=5,
+    )
+    out = run(QueryContract(budget=4.0, wave_size=4), pol, bundle)
+    audit_trace(out, bundle)
+    raw_recs = dict(out.components).get("calibration_records")
+    assert raw_recs is not None
+    (rec,) = json.loads(raw_recs)
+    assert rec["status"] == "not_started"
+    assert rec["requested_size"] == 16
+    assert rec["planned_ids"] == []
+    assert rec["paid_target_count"] == 0
+    assert rec["paid_reference_count"] == 0
+    assert rec["sample_ids"] == []
+
+
+def test_main1_pooled_s2_conditional_rates_match_audited_160_cells():
+    """Verify MAIN1_POOLED_GROUP_RISK_STATS against the 160 audited Main2 cells whenever local artifacts exist."""
+    import gzip
+    from pathlib import Path
+
+    import numpy as np
+    import yaml
+
+    audited_dir = Path("runs/main2/audited")
+    cfg_path = Path("experiments/main2/development.yaml")
+    if not audited_dir.exists() or not cfg_path.exists():
+        pytest.skip("local runs/main2/audited not present")
+
+    from experiments.main2.run import paths as main2_paths
+
+    cfg2 = yaml.safe_load(cfg_path.read_text())
+    t0, t1 = cfg2["s2_thresholds"]
+    by_tier: dict[str, list[tuple[float, float, float, float]]] = {}
+    for f in sorted(audited_dir.glob("*.jsonl.gz")):
+        with gzip.open(f) as stream:
+            head = json.loads(next(stream))
+            tier = head["tier"]
+            for raw in stream:
+                c = json.loads(raw)
+                kind = c["cell"]
+                y = np.array(
+                    [head["labels"][x] if head["labels"][x] is not None else -1 for x in c["ids"]],
+                    dtype=int,
+                )
+                n = len(y)
+                for mode, _size, _seed, _wave, _edge in main2_paths(cfg2, kind):
+                    a = json.loads(next(stream))
+                    if not (kind == "S2" and c["k"] and mode == "forced"):
+                        continue
+                    specs = c["specs"]
+                    groups = [j for w in a["waves"] for j in w["calls"] if j >= n]
+                    members = [specs[j][2] for j in groups]
+                    obs = a["group_obs"]
+                    top = np.array([np.argmax(p) for p in obs])
+                    none = np.array([p[0] for p in obs], dtype=float)
+                    best = np.array([max(p) for p in obs], dtype=float)
+                    single = (top > 0) & (top <= np.array(list(map(len, members))))
+                    closed = (top == 0) & (none > t0)
+                    one = single & (none + best >= t1)
+                    pos_cnt = np.array([int((y[xs] == 1).sum()) for xs in members])
+                    is_empty = pos_cnt == 0
+                    eo = float((~closed[is_empty]).mean()) if is_empty.any() else float("nan")
+                    es = float(one[is_empty].mean()) if is_empty.any() else float("nan")
+                    nc = float(closed[~is_empty].mean()) if (~is_empty).any() else float("nan")
+                    ns = float(one[~is_empty].mean()) if (~is_empty).any() else float("nan")
+                    by_tier.setdefault(tier, []).append((eo, nc, ns, es))
+
+    for tier, tuples in by_tier.items():
+        arr = np.array(tuples, dtype=float)
+        means = np.nanmean(arr, axis=0)
+        st = MAIN1_POOLED_GROUP_RISK_STATS["S2", tier]
+        assert st.empty_open_rate == pytest.approx(float(means[0]), abs=1e-6)
+        assert st.nonempty_close_rate == pytest.approx(float(means[1]), abs=1e-6)
+        assert st.nonempty_single_rate == pytest.approx(float(means[2]), abs=1e-6)
+        assert st.empty_single_rate == pytest.approx(float(means[3]), abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("task_id", "bge_fee", "limit_k"),
+    [
+        ("semceb_Q068", 0.059, None),
+        ("biodex_reaction", 0.9182, None),
+        ("esci_exact", 51.09, 1104),
+    ],
+)
+def test_real_development_snapshots_multiwave_partition_selection_smoke(
+    task_id: str, bge_fee: float, limit_k: int | None
+):
+    """Smoke-test OnlinePartitionSelector (m0=min(64, max(16, floor(0.02N))), wave_size=32, 0.60x C_0.8B) on real snapshots."""
+    from pathlib import Path
+
+    snap = Path("runs/acquisition/development-v1")
+    if not snap.exists():
+        pytest.skip("local development-v1 snapshot not present")
+
+    from eval import load_e16_e17_bundle
+
+    bundle, _ = load_e16_e17_bundle(
+        task_id,
+        tiers=["tdec_0p8b"],
+        snapshot=snap,
+        feature_costs={"bge_m3_cos": bge_fee, "bm25": 0.0, "keyword_overlap": 0.0},
+    )
+    n_cands = len(bundle.candidates)
+    m0 = min(64, max(16, int(0.02 * n_cands)))
+    c_0p8b = sum(a.cost for a in bundle.actions if a.kind == "S0" and a.tier == "tdec_0p8b")
+    contract = QueryContract(budget=0.60 * c_0p8b, limit=limit_k, wave_size=32)
+    pol = OnlinePartitionSelector(
+        inner=CrossPartitionPolicy("tdec_0p8b", mode="global_shift", seed=20261213),
+        probe_tier="tdec_0p8b",
+        sample_size=m0,
+        selection_objective="budgeted_utility",
+        feature_access="sample_then_full",
+        allow_group_pruning=False,
+        min_net_gain=0.05,
+        seed=20261213,
+    )
+    out = run(contract, pol, bundle)
+    rep = audit_trace(out, bundle)
+    assert rep.actual_settled_total <= contract.budget + 1e-9
+    sel = json.loads(dict(out.components)["partition_selection"])
+    assert sel["observed_count"] == m0
+    assert sel["chosen_name"] in {"single", "bm25_z4", "keyword_z4", "bge_q4"}
+
+
+def test_same_wave_cross_tier_s4_and_s0_does_not_leave_orphaned_pending_commitment():
+    """When a batched wave dispatches an S4 entity action alongside a different-tier S0 action on the same pair,
+    direct S0 resolution takes precedence without leaving an orphaned S4:pending commitment."""
+    from system.contracts import Proposal
+
+    tie_vec = [0.0, 0.0, 1.0, 0.0, 0.0]  # identical level => tie => S4:pending if unresolved
+    rows = [{"candidate_id": "p0", "entity_keys": ["E0", "E1"], "label": 1}]
+    s0 = [
+        {"candidate_id": "p0", "tier": "tdec_2b", "prompt_tokens": 100, "prob_true": 0.90},
+        {"candidate_id": "p0", "tier": "tdec_4b", "prompt_tokens": 200, "prob_true": 0.92},
+    ]
+    entities = [
+        {"tier": "tdec_4b", "entity_key": "E0", "prompt_tokens": 50, "probs": tie_vec},
+        {"tier": "tdec_4b", "entity_key": "E1", "prompt_tokens": 50, "probs": tie_vec},
+    ]
+    bundle, _ = load_custom_bundle(
+        rows, s0, entities_df=entities, rates={"tdec_2b": 1_000.0, "tdec_4b": 1_000.0}
+    )
+
+    class ScriptedCrossTierWave:
+        def propose_wave(self, state, catalog, contract):
+            if state.wave == 0:
+                # Dispatch both 4B S4 atoms BEFORE 2B S0 in the same wave!
+                return Proposal(
+                    (
+                        catalog.entities["tdec_4b", "E0"],
+                        catalog.entities["tdec_4b", "E1"],
+                        catalog.point["tdec_2b", "p0"],
+                    ),
+                    "cross-tier S4+S0 wave",
+                )
+            return Proposal((), "complete")
+
+    out = run(
+        QueryContract(budget=5.0, wave_size=4),
+        ScriptedCrossTierWave(),
+        bundle,
+        admissions={"S4": "1d"},
+    )
+    rep = audit_trace(out, bundle)
+    assert out.pending == ()
+    assert rep.pending_count == 0
+    assert out.decisions[0].source == "S0"

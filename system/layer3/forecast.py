@@ -24,9 +24,7 @@ def _gate(action, scores, state, thresholds):
         gate = ExistenceGate(*thresholds) if thresholds else (state.s1_gate or ExistenceGate())
         return gate.decide(scores[0], len(action.members))
     gate = (
-        SelectiveVerifyGate(*thresholds)
-        if thresholds
-        else (state.s2_gate or SelectiveVerifyGate())
+        SelectiveVerifyGate(*thresholds) if thresholds else (state.s2_gate or SelectiveVerifyGate())
     )
     return gate.decide(scores[0], scores[1:-1], scores[-1])
 
@@ -96,7 +94,11 @@ class EmpiricalForecast:
 
     def _group_scenario_weights(self, members, rows, prior) -> list[float]:
         n_rows = len(rows)
-        if not self.reweight_groups_by_prior or not rows or any(prior.get(m) is None for m in members):
+        if (
+            not self.reweight_groups_by_prior
+            or not rows
+            or any(prior.get(m) is None for m in members)
+        ):
             return [1.0 / n_rows] * n_rows
         q_target_empty = prod(max(0.0, min(1.0, 1.0 - float(prior[m]))) for m in members)
         row_empty = [
@@ -106,7 +108,8 @@ class EmpiricalForecast:
         if not (1e-9 < mean_empty < 1.0 - 1e-9):
             return [1.0 / n_rows] * n_rows
         raw_w = [
-            pe * (q_target_empty / mean_empty) + (1.0 - pe) * ((1.0 - q_target_empty) / (1.0 - mean_empty))
+            pe * (q_target_empty / mean_empty)
+            + (1.0 - pe) * ((1.0 - q_target_empty) / (1.0 - mean_empty))
             for pe in row_empty
         ]
         tot = fsum(raw_w)
@@ -232,9 +235,7 @@ class EmpiricalForecast:
 
     def estimate_global(self, plan, option, state, catalog, contract):
         up_bucket = plan.name.split("/", 1)[0] if plan.name.endswith("/upgrade") else None
-        result = self._continuation(
-            option, state, catalog, contract, upgrade_bucket=up_bucket
-        )
+        result = self._continuation(option, state, catalog, contract, upgrade_bucket=up_bucket)
         if result is None:
             return None
         value, cost = result
