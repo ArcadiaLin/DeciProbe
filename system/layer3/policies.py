@@ -1,6 +1,7 @@
 """Policies receive public specifications and paid history only. All mutable state is per run."""
 
 import hashlib
+import heapq
 from dataclasses import dataclass, field
 from math import ceil, fsum, isfinite
 from typing import Protocol
@@ -275,11 +276,15 @@ def _build_bucket_candidates(
     predictor_override: CostPredictor | None,
     forecaster: PlanForecaster | None,
     exit_ratio: float,
+    compute_plan_cost: bool = True,
+    fast_s0_cap: int | None = None,
+    s0_order_map: dict | None = None,
 ) -> tuple[list[_BucketCandidate], bool, bool]:
     scope = set(part)
     candidates: list[_BucketCandidate] = []
     had_covered = False
     had_missing_floor = False
+    tier_cov = state.memory.setdefault("_tier_full_cov", {})
 
     has_local_or_global_forecaster = forecaster is not None and (
         hasattr(forecaster, "estimate") or hasattr(forecaster, "estimate_global")
@@ -292,14 +297,79 @@ def _build_bucket_candidates(
             if val is None and not has_local_or_global_forecaster:
                 had_missing_floor = True
 
+    avail_tol = state.available + 1e-12
+    requested = state.requested
+    paid = catalog.paid
     for j, opt in enumerate(options):
-        if any((opt.tier, x) not in catalog.point for x in current):
+        full_ok = tier_cov.get(opt.tier)
+        if full_ok is None:
+            full_ok = all((opt.tier, cid) in catalog.point for cid in state.candidates)
+            tier_cov[opt.tier] = full_ok
+        if not full_ok and any((opt.tier, x) not in catalog.point for x in current):
             continue
         all_actions = []
         exec_actions = []
         used = set()
         groups = catalog.groups.get((opt.tier, opt.structure, opt.k), ())
         fraction = opt.fallback_probability
+        if (
+            opt.structure == "S0"
+            and fast_s0_cap is not None
+            and s0_order_map is not None
+            and not compute_plan_cost
+            and not (forecaster is not None and hasattr(forecaster, "estimate"))
+        ):
+            had_covered = True
+            ok_key = (bucket, opt.tier)
+            entry_pair = s0_order_map.get(ok_key)
+            if entry_pair is None:
+                pre_sorted = sorted(
+                    (
+                        (
+                            catalog.estimate(catalog.point[opt.tier, cid]),
+                            idx,
+                            catalog.point[opt.tier, cid],
+                        )
+                        for idx, cid in enumerate(part)
+                        if (opt.tier, cid) in catalog.point
+                    ),
+                    key=lambda item: (item[0], item[1]),
+                )
+                entry_pair = [pre_sorted, 0]
+                s0_order_map[ok_key] = entry_pair
+            pre_sorted, cursor = entry_pair
+            n_pre = len(pre_sorted)
+            exec_s0 = []
+            while cursor < n_pre:
+                est_c, _orig_idx, act = pre_sorted[cursor]
+                if (
+                    act.key in requested
+                    or act.key in paid
+                    or state.decisions[act.members[0]].source != "prior"
+                ):
+                    cursor += 1
+                    continue
+                break
+            entry_pair[1] = cursor
+            scan = cursor
+            while scan < n_pre and len(exec_s0) < fast_s0_cap:
+                est_c, _orig_idx, act = pre_sorted[scan]
+                scan += 1
+                if est_c > avail_tol:
+                    break
+                if (
+                    act.key not in requested
+                    and act.key not in paid
+                    and state.decisions[act.members[0]].source == "prior"
+                ):
+                    exec_s0.append(act)
+            if not exec_s0:
+                note_floor_gap(opt)
+                continue
+            name = f"{bucket}/{j}/{opt.tier}/{opt.structure}/{opt.k}"
+            plan = Plan(name, 0.0, opt.utility, opt.paired_delta, opt.step_gain, opt.step_cost)
+            candidates.append(_BucketCandidate(bucket, bucket_index, j, opt, plan, tuple(exec_s0)))
+            continue
         if opt.structure == "S4":
             if not catalog.admissions.get("S4"):
                 continue
@@ -364,7 +434,14 @@ def _build_bucket_candidates(
             had_covered = True
         res_s0 = [catalog.point[opt.tier, x] for x in part if x in current and x not in used]
         all_actions.extend(res_s0)
-        exec_s0 = [a for a in res_s0 if gate_feas.check(a, state, catalog, contract).feasible]
+        avail_tol = state.available + 1e-12
+        requested = state.requested
+        paid = catalog.paid
+        exec_s0 = [
+            a
+            for a in res_s0
+            if a.key not in requested and a.key not in paid and catalog.estimate(a) <= avail_tol
+        ]
         if opt.structure == "S0":
             if not exec_s0:
                 note_floor_gap(opt)
@@ -372,10 +449,13 @@ def _build_bucket_candidates(
             exec_actions.extend(exec_s0)
         else:
             exec_actions.extend(exec_s0)
-        predictor = predictor_override or ConditionalCost(fraction)
-        cost = fsum(predictor.estimate_incremental(a, state, catalog) for a in all_actions)
-        if opt.structure == "S4":
-            cost += fraction * fsum(catalog.estimate(catalog.point[opt.tier, x]) for x in used)
+        if compute_plan_cost or (forecaster is not None and hasattr(forecaster, "estimate")):
+            predictor = predictor_override or ConditionalCost(fraction)
+            cost = fsum(predictor.estimate_incremental(a, state, catalog) for a in all_actions)
+            if opt.structure == "S4":
+                cost += fraction * fsum(catalog.estimate(catalog.point[opt.tier, x]) for x in used)
+        else:
+            cost = 0.0
         name = f"{bucket}/{j}/{opt.tier}/{opt.structure}/{opt.k}"
         plan = Plan(name, cost, opt.utility, opt.paired_delta, opt.step_gain, opt.step_cost)
         if forecaster is not None and hasattr(forecaster, "estimate"):
@@ -615,57 +695,102 @@ class GlobalWaveJoint:
         return list(range(n_parts))
 
     def _pair_upgrade_allowance(self, low_tier: str, high_tier: str, state, catalog) -> float:
-        domain = [
-            cid
-            for cid, d in state.decisions.items()
-            if d.source != "rule"
-            and (low_tier, cid) in catalog.point
-            and (high_tier, cid) in catalog.point
-        ]
-        if not domain:
+        base_cache = state.memory.setdefault("_pair_upgrade_base", {})
+        pair = (low_tier, high_tier)
+        if pair not in base_cache:
+            domain = [
+                cid
+                for cid, d in state.decisions.items()
+                if d.source != "rule"
+                and (low_tier, cid) in catalog.point
+                and (high_tier, cid) in catalog.point
+            ]
+            if not domain:
+                base_cache[pair] = (0.0, frozenset())
+            else:
+                c_low = fsum(catalog.price(catalog.point[low_tier, cid]) for cid in domain)
+                c_high = fsum(catalog.price(catalog.point[high_tier, cid]) for cid in domain)
+                base_cache[pair] = (c_high - c_low, frozenset(domain))
+        delta_cap, domain_set = base_cache[pair]
+        if not domain_set:
             return 0.0
-        c_low = fsum(catalog.price(catalog.point[low_tier, cid]) for cid in domain)
-        c_high = fsum(catalog.price(catalog.point[high_tier, cid]) for cid in domain)
-        spent_up = fsum(
-            catalog.price(catalog.point[high_tier, cid])
-            for cid in domain
-            if catalog.point[high_tier, cid].key in state.requested
-            and catalog.point[low_tier, cid].key in state.requested
-        )
-        return max(0.0, (c_high - c_low) - spent_up)
+        requested = state.requested
+        spent_up = 0.0
+        for key in requested:
+            act = catalog.actions.get(key)
+            if act is None or act.kind != "S0" or act.tier != high_tier:
+                continue
+            cid = act.members[0]
+            if cid in domain_set and catalog.point[low_tier, cid].key in requested:
+                spent_up += catalog.price(act)
+        return max(0.0, delta_cap - spent_up)
 
     def propose_wave(self, state, catalog, contract):
         options = _resolve_options(self.options, catalog)
         remaining = {x for x, d in state.decisions.items() if d.source == "prior"}
-        upgrades = {}
+        upgrades_by_bucket: dict[tuple[str, int], list[tuple[int, ActionSpec]]] = {}
+        any_upgrades = False
         pair_caps: dict[tuple[str, str], float] = {}
         if self.upgrade_order and (not contract.has_floor or self.forecaster is not None):
+            part_pos_cache = state.memory.get("_gwj_part_pos")
+            if part_pos_cache is None or part_pos_cache[0] != id(state.partitions):
+                pos_map: dict[str, tuple[str, int]] = {}
+                for b_name, p_ids in state.partitions.items():
+                    for p_pos, p_cid in enumerate(p_ids):
+                        pos_map[p_cid] = (b_name, p_pos)
+                part_pos_cache = (id(state.partitions), pos_map)
+                state.memory["_gwj_part_pos"] = part_pos_cache
+            pos_map = part_pos_cache[1]
             ranks = {t: j for j, t in enumerate(self.upgrade_order)}
-            for i, d in state.decisions.items():
-                if d.source != "S0":
+            opt_s0_by_rank = [
+                (j, opt.tier, ranks.get(opt.tier, -1))
+                for j, opt in enumerate(options)
+                if opt.structure == "S0"
+            ]
+            requested = state.requested
+            paid = catalog.paid
+            # Scan only observed S0 candidates (from paid S0 actions) instead of all N decisions.
+            s0_cids = state.memory.get("_gwj_s0_cids")
+            if s0_cids is None or s0_cids[0] != len(paid):
+                seen_s0: dict[str, str] = {}
+                for k_paid in paid:
+                    act_p = catalog.actions[k_paid]
+                    if act_p.kind == "S0":
+                        cid_p = act_p.members[0]
+                        d_p = state.decisions[cid_p]
+                        if d_p.source == "S0" and d_p.dependencies:
+                            seen_s0[cid_p] = catalog.actions[d_p.dependencies[0]].tier
+                s0_cids = (len(paid), seen_s0)
+                state.memory["_gwj_s0_cids"] = s0_cids
+            seen_s0 = s0_cids[1]
+            for i, prev in seen_s0.items():
+                prev_rank = ranks.get(prev)
+                if prev_rank is None:
                     continue
-                prev = catalog.actions[d.dependencies[0]].tier
-                if prev not in ranks:
+                b_info = pos_map.get(i)
+                if b_info is None:
                     continue
-                for j, opt in enumerate(options):
-                    if opt.structure != "S0" or ranks.get(opt.tier, -1) <= ranks[prev]:
+                b_name, p_pos = b_info
+                for j, opt_tier, opt_rank in opt_s0_by_rank:
+                    if opt_rank <= prev_rank:
                         continue
-                    p = catalog.point.get((opt.tier, i))
-                    if p and p.key not in state.requested:
+                    p = catalog.point.get((opt_tier, i))
+                    if p and p.key not in requested:
                         if self.enforce_upgrade_break_even:
-                            cap = pair_caps.get((prev, opt.tier))
+                            cap = pair_caps.get((prev, opt_tier))
                             if cap is None:
-                                cap = self._pair_upgrade_allowance(prev, opt.tier, state, catalog)
-                                pair_caps[prev, opt.tier] = cap
+                                cap = self._pair_upgrade_allowance(prev, opt_tier, state, catalog)
+                                pair_caps[prev, opt_tier] = cap
                             if catalog.estimate(p) >= cap - 1e-12:
                                 continue
-                        upgrades.setdefault(j, {})[i] = p
-        if not remaining and not upgrades:
+                        upgrades_by_bucket.setdefault((b_name, j), []).append((p_pos, p))
+                        any_upgrades = True
+        if not remaining and not any_upgrades:
             return Proposal(reason="complete")
         active_parts = [
             (b_idx, bucket, part, remaining.intersection(part))
             for b_idx, (bucket, part) in enumerate(state.partitions.items())
-            if remaining.intersection(part) or upgrades
+            if remaining.intersection(part) or any_upgrades
         ]
         if not active_parts:
             return Proposal(reason="no coverage")
@@ -676,6 +801,43 @@ class GlobalWaveJoint:
         any_covered = False
         any_missing_floor = False
 
+        need_plan_cost = self.valuer is None or contract.has_floor
+        wave_cap = (
+            contract.wave_size
+            if self.max_actions_per_wave is None
+            else min(int(self.max_actions_per_wave), contract.wave_size)
+        )
+        base_val = getattr(self.valuer, "fallback_valuer", self.valuer) if self.valuer else None
+        has_any_prior = state.memory.get("_gwj_has_prior")
+        if has_any_prior is None:
+            has_any_prior = any(c.prior is not None for c in state.candidates.values())
+            state.memory["_gwj_has_prior"] = has_any_prior
+        use_fast_s0 = (
+            self.valuer is not None
+            and not contract.has_floor
+            and not contract.allow_prior
+            and self.shortlist is None
+            and not has_any_prior
+            and type(base_val).__name__ == "FirstTouchVOI"
+            and len(state.candidates) > 128
+        )
+        max_group_k = max(
+            (o.k for o in options if o.structure in ("S1", "S2") and o.k > 1),
+            default=1,
+        )
+        fast_s0_cap = (
+            (max(wave_cap, 32) if max_group_k == 1 else max(64, wave_cap * (max_group_k + 1)))
+            if use_fast_s0
+            else None
+        )
+        s0_order_map = None
+        if use_fast_s0:
+            s0_order_cache = state.memory.get("_gwj_s0_sorted")
+            cache_sig = (id(state.partitions), len(catalog.curves))
+            if s0_order_cache is None or s0_order_cache[0] != cache_sig:
+                s0_order_cache = (cache_sig, {})
+                state.memory["_gwj_s0_sorted"] = s0_order_cache
+            s0_order_map = s0_order_cache[1]
         for b_idx, bucket, part, current in active_parts:
             b_entries, b_cov, b_miss = _build_bucket_candidates(
                 bucket,
@@ -690,12 +852,26 @@ class GlobalWaveJoint:
                 predictor_override=self.predictor,
                 forecaster=self.forecaster,
                 exit_ratio=self.exit_ratio,
+                compute_plan_cost=need_plan_cost,
+                fast_s0_cap=fast_s0_cap,
+                s0_order_map=s0_order_map,
             )
-            for j, choices in upgrades.items():
-                acts = tuple(choices[i] for i in part if i in choices)
+            avail_tol = state.available + 1e-12
+            requested = state.requested
+            paid = catalog.paid
+            for j, opt in enumerate(options):
+                raw_up = upgrades_by_bucket.get((bucket, j))
+                if not raw_up:
+                    continue
+                raw_up.sort(key=lambda item: item[0])
+                acts = tuple(p for _pos, p in raw_up)
                 any_covered |= bool(acts)
                 acts = tuple(
-                    p for p in acts if gate_feas.check(p, state, catalog, contract).feasible
+                    p
+                    for p in acts
+                    if p.key not in requested
+                    and p.key not in paid
+                    and catalog.estimate(p) <= avail_tol
                 )
                 if acts and self.enforce_upgrade_break_even and self.valuer is None:
                     trimmed = []
@@ -710,9 +886,9 @@ class GlobalWaveJoint:
                             used_by_pair[prev, p.tier] = used_by_pair.get((prev, p.tier), 0.0) + est
                     acts = tuple(trimmed)
                 if acts:
-                    opt = options[j]
                     plan = Plan(
-                        f"{bucket}/{j}/{opt.tier}/upgrade", fsum(catalog.estimate(p) for p in acts)
+                        f"{bucket}/{j}/{opt.tier}/upgrade",
+                        fsum(catalog.estimate(p) for p in acts) if need_plan_cost else 0.0,
                     )
                     b_entries.append(_BucketCandidate(bucket, b_idx, j, opt, plan, acts))
             by_bucket[b_idx] = b_entries
@@ -849,38 +1025,155 @@ class GlobalWaveJoint:
                                     return Proposal((atom,), "S4 seed pilot")
             action_cands: list[_ActionCandidate] = []
             action_plans: list[Plan] = []
+            keep_all_plans = (not use_fast_s0) and sum(
+                len(e.exec_actions) for e in all_entries
+            ) <= 128
             missing_val = False
+            has_est_opt = hasattr(self.valuer, "estimate_option")
+            est_fn = self.valuer.estimate_option if has_est_opt else self.valuer.estimate_step
+            is_paired_esc = type(self.valuer).__name__ == "PairedEscalationVOI"
+            r_tp_w, l_fp_w, l_fn_w = contract.weights
+            a_pos_w = float(r_tp_w + l_fn_w)
+            f_neg_w = float(l_fp_w)
+            incumbents_set = (
+                frozenset(state.returned)
+                if (contract.limit is not None and len(state.returned) >= contract.limit)
+                else frozenset()
+            )
             for e in all_entries:
-                for a_idx, act in enumerate(e.exec_actions[: self.shortlist]):
-                    p_name = f"{e.plan.name}/{act.key}"
-                    if hasattr(self.valuer, "estimate_option"):
-                        est = self.valuer.estimate_option(act, e.option, state, catalog, contract)
-                    else:
-                        est = self.valuer.estimate_step(act, state, catalog, contract)
+                if (
+                    not keep_all_plans
+                    and is_paired_esc
+                    and self.shortlist is None
+                    and e.plan.name.endswith("/upgrade")
+                    and len(e.exec_actions) > wave_cap * 2
+                    and getattr(self.valuer, "mode", None) != "risk"
+                ):
+                    # Exact grouped pruning for PairedEscalationVOI: all candidates sharing
+                    # (prev_tier, bin, admit_low, is_incumbent) have identical expected_delta,
+                    # so only the `wave_cap` cheapest items per positive group can win.
+                    from .valuation import _wave_topk_cache as _wtc
+
+                    topk_info = (
+                        _wtc(state, contract)
+                        if (contract.limit is not None and len(state.returned) >= contract.limit)
+                        else None
+                    )
+                    kth_g = topk_info["kth_gain"] if topk_info else 0.0
+                    run_g = topk_info["runner_up"] if topk_info else 0.0
+                    groups_up: dict[tuple, list[tuple[float, int, ActionSpec]]] = {}
+                    group_gain: dict[tuple, float] = {}
+                    for a_idx, act in enumerate(e.exec_actions):
+                        cid = act.members[0]
+                        d_cur = state.decisions[cid]
+                        prev_t = catalog.actions[d_cur.dependencies[0]].tier
+                        p_low = float(d_cur.probability)
+                        b_obj = self.valuer._lookup_bin(prev_t, act.tier, p_low)
+                        if b_obj is None:
+                            est_fb = est_fn(act, e.option, state, catalog, contract)
+                            if est_fb is None:
+                                missing_val = True
+                                continue
+                            sg, sc = est_fb
+                            if sg > 1e-15:
+                                a_pl = Plan(
+                                    f"{e.plan.name}/{act.key}",
+                                    float(sc),
+                                    step_gain=float(sg),
+                                    step_cost=float(sc),
+                                )
+                                action_cands.append(
+                                    _ActionCandidate(
+                                        e.bucket_index, e.option_index, a_idx, e.option, act, a_pl
+                                    )
+                                )
+                            continue
+                        is_inc = cid in incumbents_set
+                        mu_val = run_g if is_inc else kth_g
+                        adm_l = (p_low * a_pos_w - (1.0 - p_low) * f_neg_w - mu_val) >= -1e-15
+                        full_gk = (prev_t, id(b_obj), adm_l, is_inc)
+                        sg = group_gain.get(full_gk)
+                        if sg is None:
+                            sg = (
+                                0.0
+                                if contract.limit == 0
+                                else b_obj.expected_delta(p_low, contract, mu_val)
+                            )
+                            group_gain[full_gk] = sg
+                        if sg > 1e-15:
+                            groups_up.setdefault(full_gk, []).append(
+                                (catalog.estimate(act), a_idx, act)
+                            )
+                    for full_gk, items_g in groups_up.items():
+                        sg = group_gain[full_gk]
+                        top_items = (
+                            items_g
+                            if len(items_g) <= wave_cap
+                            else heapq.nsmallest(wave_cap, items_g, key=lambda x: (x[0], x[1]))
+                        )
+                        for est_c, a_idx, act in top_items:
+                            a_pl = Plan(
+                                f"{e.plan.name}/{act.key}",
+                                float(est_c),
+                                step_gain=float(sg),
+                                step_cost=float(est_c),
+                            )
+                            action_cands.append(
+                                _ActionCandidate(
+                                    e.bucket_index, e.option_index, a_idx, e.option, act, a_pl
+                                )
+                            )
+                    continue
+                indexed_acts = list(enumerate(e.exec_actions[: self.shortlist]))
+                for a_idx, act in indexed_acts:
+                    est = (
+                        est_fn(act, e.option, state, catalog, contract)
+                        if has_est_opt
+                        else est_fn(act, state, catalog, contract)
+                    )
                     if est is None:
                         missing_val = True
-                        est_c = catalog.estimate(act)
-                        action_plans.append(Plan(p_name, est_c, step_gain=None, step_cost=est_c))
+                        if keep_all_plans:
+                            est_c = catalog.estimate(act)
+                            action_plans.append(
+                                Plan(
+                                    f"{e.plan.name}/{act.key}",
+                                    est_c,
+                                    step_gain=None,
+                                    step_cost=est_c,
+                                )
+                            )
                         continue
                     s_gain, s_cost = est
                     if not isfinite(s_gain) or not isfinite(s_cost) or s_cost < 0:
                         missing_val = True
-                        est_c = catalog.estimate(act)
-                        action_plans.append(Plan(p_name, est_c))
+                        if keep_all_plans:
+                            est_c = catalog.estimate(act)
+                            action_plans.append(Plan(f"{e.plan.name}/{act.key}", est_c))
                         continue
+                    if s_gain <= 1e-15 and not keep_all_plans:
+                        continue
+                    p_name = f"{e.plan.name}/{act.key}"
                     a_plan = Plan(
                         p_name, float(s_cost), step_gain=float(s_gain), step_cost=float(s_cost)
                     )
-                    action_plans.append(a_plan)
-                    action_cands.append(
-                        _ActionCandidate(
-                            e.bucket_index, e.option_index, a_idx, e.option, act, a_plan
+                    if keep_all_plans:
+                        action_plans.append(a_plan)
+                    if s_gain > 1e-15:
+                        action_cands.append(
+                            _ActionCandidate(
+                                e.bucket_index, e.option_index, a_idx, e.option, act, a_plan
+                            )
                         )
-                    )
-            state.memory["alternatives"] = tuple(action_plans)
+            if keep_all_plans:
+                state.memory["alternatives"] = tuple(action_plans)
+            else:
+                state.memory["alternatives"] = tuple(
+                    ac.plan for ac in action_cands[: max(64, wave_cap * 2)]
+                )
             if missing_val:
                 return Proposal(reason="unknown utility")
-            improving_acts = [ac for ac in action_cands if ac.plan.step_gain > 1e-15]
+            improving_acts = action_cands
             if not improving_acts:
                 return Proposal(
                     reason="no positive gain",
@@ -892,11 +1185,6 @@ class GlobalWaveJoint:
                     return ac.plan.step_gain
                 return ac.plan.step_gain / max(ac.plan.step_cost, 1e-12)
 
-            wave_cap = (
-                contract.wave_size
-                if self.max_actions_per_wave is None
-                else min(int(self.max_actions_per_wave), contract.wave_size)
-            )
             if wave_cap == 1:
                 if self.schedule == "gain_over_cost":
                     chosen_act = max(

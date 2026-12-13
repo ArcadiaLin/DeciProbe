@@ -1,10 +1,51 @@
 """One-step values using only pre-dispatch information (paper §2.6, rule 2)."""
 
+from bisect import bisect_left
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from math import fsum, isfinite
 
 from .voi import DensityAwareGroupCost
+
+
+def _wave_topk_cache(state, contract):
+    """Per-wave exact cache of incumbents, kth_gain, and non-incumbent runner_up_gain."""
+    key = (
+        getattr(state, "_epoch", 0),
+        contract.limit,
+        contract.weights,
+        contract.allow_prior,
+        len(state.returned),
+    )
+    cached = state.memory.get("_voi_topk_cache")
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    chosen = state.returned
+    incumbents = frozenset(chosen)
+    if contract.limit is None or len(chosen) < contract.limit:
+        kth_gain = 0.0
+        runner_up = 0.0
+    else:
+        kth_gain = max(0.0, contract.gain(state.decisions[chosen[-1]].probability))
+        runner_up = max(
+            (
+                max(0.0, contract.gain(d.probability))
+                for key_cid, d in state.decisions.items()
+                if key_cid not in incumbents
+                and d.eligible
+                and d.probability is not None
+                and (contract.allow_prior or d.source != "prior")
+            ),
+            default=0.0,
+        )
+    data = {
+        "incumbents": incumbents,
+        "kth_gain": kth_gain,
+        "runner_up": runner_up,
+        "elig_top_k": None,
+    }
+    state.memory["_voi_topk_cache"] = (key, data)
+    return data
 
 
 def _replacement_gain(cid, state, contract):
@@ -13,23 +54,10 @@ def _replacement_gain(cid, state, contract):
     The default admission rule keeps state.returned sorted by descending gain.
     Only an incumbent at a full LIMIT requires finding a new runner-up.
     """
-    chosen = state.returned
-    if contract.limit is None or len(chosen) < contract.limit:
+    if contract.limit is None or len(state.returned) < contract.limit:
         return 0.0
-    if cid not in chosen:
-        return max(0.0, contract.gain(state.decisions[chosen[-1]].probability))
-    incumbents = set(chosen)
-    return max(
-        (
-            max(0.0, contract.gain(d.probability))
-            for key, d in state.decisions.items()
-            if key not in incumbents
-            and d.eligible
-            and d.probability is not None
-            and (contract.allow_prior or d.source != "prior")
-        ),
-        default=0.0,
-    )
+    info = _wave_topk_cache(state, contract)
+    return info["runner_up"] if cid in info["incumbents"] else info["kth_gain"]
 
 
 @dataclass(frozen=True)
@@ -103,6 +131,21 @@ class EscalationBin:
         for row in self.samples:
             if len(row) != 3 or any(not isfinite(v) or not (0.0 <= v <= 1.0) for v in row):
                 raise ValueError("invalid paired escalation sample")
+        if self.samples:
+            ordered = sorted(self.samples, key=lambda r: r[1])
+            phs = tuple(r[1] for r in ordered)
+            pref_t = [0.0]
+            pref_f = [0.0]
+            for _pl, _ph, tg in ordered:
+                pref_t.append(pref_t[-1] + tg)
+                pref_f.append(pref_f[-1] + (1.0 - tg))
+            object.__setattr__(self, "_sorted_ph", phs)
+            object.__setattr__(self, "_pref_t", tuple(pref_t))
+            object.__setattr__(self, "_pref_f", tuple(pref_f))
+        else:
+            object.__setattr__(self, "_sorted_ph", ())
+            object.__setattr__(self, "_pref_t", (0.0,))
+            object.__setattr__(self, "_pref_f", (0.0,))
 
     def contains(self, p: float) -> bool:
         return self.low - 1e-12 <= p <= self.high + 1e-12
@@ -113,16 +156,27 @@ class EscalationBin:
         f_neg = float(l_fp)
         if self.samples:
             admit_low = (p_low * a_pos - (1.0 - p_low) * f_neg - mu) >= -1e-15
-            acc: list[float] = []
-            for _pl, ph, target in self.samples:
-                admit_high = (ph * a_pos - (1.0 - ph) * f_neg - mu) >= -1e-15
-                if not admit_low and admit_high:
-                    acc.append(target * (a_pos - mu) - (1.0 - target) * (f_neg + mu))
-                elif admit_low and not admit_high:
-                    acc.append((1.0 - target) * (f_neg + mu) - target * (a_pos - mu))
-                else:
-                    acc.append(0.0)
-            return fsum(acc) / len(self.samples)
+            phs = self._sorted_ph
+            m = len(phs)
+            denom = a_pos + f_neg
+            if denom > 0.0:
+                thresh = (f_neg + mu - 1e-15) / denom
+                idx = bisect_left(phs, thresh)
+                while (
+                    idx > 0 and (phs[idx - 1] * a_pos - (1.0 - phs[idx - 1]) * f_neg - mu) >= -1e-15
+                ):
+                    idx -= 1
+                while idx < m and (phs[idx] * a_pos - (1.0 - phs[idx]) * f_neg - mu) < -1e-15:
+                    idx += 1
+            else:
+                idx = 0 if (-f_neg - mu) >= -1e-15 else m
+            if not admit_low:
+                t_hi = self._pref_t[m] - self._pref_t[idx]
+                f_hi = self._pref_f[m] - self._pref_f[idx]
+                return (t_hi * (a_pos - mu) - f_hi * (f_neg + mu)) / m
+            t_lo = self._pref_t[idx]
+            f_lo = self._pref_f[idx]
+            return (f_lo * (f_neg + mu) - t_lo * (a_pos - mu)) / m
         return (a_pos - mu) * (self.p_fn_to_tp - self.p_tp_to_fn) + (f_neg + mu) * (
             self.p_fp_to_tn - self.p_tn_to_fp
         )
@@ -260,13 +314,26 @@ class PairedEscalationVOI:
             d = state.decisions[cid]
             if d.source == "S0" and d.probability is not None and len(d.dependencies) == 1:
                 prev_tier = catalog.actions[d.dependencies[0]].tier
-                b = self._lookup_bin(prev_tier, action.tier, float(d.probability))
+                p_low = float(d.probability)
+                b = self._lookup_bin(prev_tier, action.tier, p_low)
                 if b is not None:
                     cost = catalog.estimate(action)
                     if contract.limit == 0:
                         return 0.0, cost
                     mu = _replacement_gain(cid, state, contract)
-                    return b.expected_delta(float(d.probability), contract, mu), cost
+                    r_tp, l_fp, l_fn = contract.weights
+                    admit_low = (p_low * (r_tp + l_fn) - (1.0 - p_low) * l_fp - mu) >= -1e-15
+                    delta_cache = state.memory.get("_pe_delta_cache")
+                    epoch = getattr(state, "_epoch", 0)
+                    if delta_cache is None or delta_cache[0] != (id(self), epoch, contract.weights):
+                        delta_cache = ((id(self), epoch, contract.weights), {})
+                        state.memory["_pe_delta_cache"] = delta_cache
+                    d_key = (id(b), admit_low, mu)
+                    val = delta_cache[1].get(d_key)
+                    if val is None:
+                        val = b.expected_delta(p_low, contract, mu)
+                        delta_cache[1][d_key] = val
+                    return val, cost
         return self._delegate(action, option, state, catalog, contract)
 
     def estimate_step(self, action, state, catalog, contract):
@@ -322,10 +389,12 @@ class FirstTouchVOI:
         a_pos = float(r_tp + l_fn)
         f_neg = float(l_fp)
         before = max(0.0, contract.gain(p) - mu) if eligible_before else 0.0
-        after = fsum(
-            max(0.0, p * tp * (a_pos - mu) - (1.0 - p) * fp * (f_neg + mu))
-            for tp, fp in ((tpr, fpr), (1.0 - tpr, 1.0 - fpr))
-        )
+        a_m = a_pos - mu
+        f_m = f_neg + mu
+        q = 1.0 - p
+        b1 = p * tpr * a_m - q * fpr * f_m
+        b0 = p * (1.0 - tpr) * a_m - q * (1.0 - fpr) * f_m
+        after = max(0.0, b1) + max(0.0, b0)
         return max(0.0, after - before)
 
     def _branch_gains(self, p: float, tier: str, contract) -> tuple[float, float, float]:
@@ -369,18 +438,37 @@ class FirstTouchVOI:
 
         k_lim = int(contract.limit)
         excluded = set(target_cids)
-        other_elig = sorted(
-            (
-                max(0.0, contract.gain(float(d.probability)))
-                for cid, d in state.decisions.items()
-                if cid not in excluded
-                and d.eligible
-                and d.probability is not None
-                and (contract.allow_prior or d.source != "prior")
-                and contract.gain(float(d.probability)) >= -1e-15
-            ),
-            reverse=True,
-        )[:k_lim]
+        if not contract.allow_prior and all(
+            state.decisions[cid].source == "prior" for cid in target_cids
+        ):
+            info = _wave_topk_cache(state, contract)
+            other_elig = info["elig_top_k"]
+            if other_elig is None:
+                other_elig = sorted(
+                    (
+                        max(0.0, contract.gain(float(d.probability)))
+                        for d in state.decisions.values()
+                        if d.eligible
+                        and d.probability is not None
+                        and d.source != "prior"
+                        and contract.gain(float(d.probability)) >= -1e-15
+                    ),
+                    reverse=True,
+                )[:k_lim]
+                info["elig_top_k"] = other_elig
+        else:
+            other_elig = sorted(
+                (
+                    max(0.0, contract.gain(float(d.probability)))
+                    for cid, d in state.decisions.items()
+                    if cid not in excluded
+                    and d.eligible
+                    and d.probability is not None
+                    and (contract.allow_prior or d.source != "prior")
+                    and contract.gain(float(d.probability)) >= -1e-15
+                ),
+                reverse=True,
+            )[:k_lim]
 
         branches = [
             self._branch_gains(self._item_prior(cid, state), tier, contract) for cid in target_cids

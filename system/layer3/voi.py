@@ -241,18 +241,23 @@ class DensityAwareGroupCost:
         return GroupRiskStats(0.55, 0.05, 0.20, 0.03)
 
     def _wave_index(self, state) -> dict:
-        post_raw = state.memory.get("partition_posteriors") or {}
-        cache_key = (
-            id(self),
-            getattr(state, "_epoch", 0),
-            id(state.partitions),
-            len(state.fallbacks),
-            tuple(sorted((str(k), float(v)) for k, v in post_raw.items())),
-            id(state.memory.get("partition_selection")),
-        )
+        post_raw = state.memory.get("partition_posteriors")
+        epoch = getattr(state, "_epoch", 0)
+        parts_id = id(state.partitions)
+        fb_len = len(state.fallbacks)
+        sel_id = id(state.memory.get("partition_selection"))
         cached = getattr(state, "_voi_cache", None)
-        if cached is not None and cached[0] == cache_key:
-            return cached[1]
+        if cached is not None:
+            c_self, c_epoch, c_parts, c_fb, c_sel, c_post, c_idx = cached
+            if (
+                c_self == id(self)
+                and c_epoch == epoch
+                and c_parts == parts_id
+                and c_fb == fb_len
+                and c_sel == sel_id
+                and (c_post is post_raw or c_post == post_raw)
+            ):
+                return c_idx
         cid_map: dict[str, tuple[str, tuple[str, ...]]] = {}
         part_sets: dict[str, frozenset[str]] = {}
         for b_name, ids in state.partitions.items():
@@ -267,7 +272,8 @@ class DensityAwareGroupCost:
             "prevalence": {},
             "group_obs": {},
         }
-        state._voi_cache = (cache_key, idx)
+        post_snap = dict(post_raw) if post_raw else None
+        state._voi_cache = (id(self), epoch, parts_id, fb_len, sel_id, post_snap, idx)
         return idx
 
     def _bucket_for_member(self, cid: str, state) -> tuple[str, tuple[str, ...]]:

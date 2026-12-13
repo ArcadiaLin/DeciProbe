@@ -144,13 +144,18 @@ class Catalog:
                 self.groups[a.tier, a.kind, a.k].append(a)
 
     def price(self, a) -> float:
+        if not self.curves:
+            return float(a.cost)
         curve = self.curves.get((a.tier, a.kind))
         return float(curve(a.tokens) if curve else a.cost)
 
     def estimate(self, a):
         if a.key in self.paid:
             return 0.0
-        return self.price(a)
+        if not self.curves:
+            return float(a.cost)
+        curve = self.curves.get((a.tier, a.kind))
+        return float(curve(a.tokens) if curve else a.cost)
 
     def record(self, obs):
         if obs.key not in self.actions or obs.key in self.paid:
