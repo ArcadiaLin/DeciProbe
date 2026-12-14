@@ -197,12 +197,85 @@ def test_32a_fast_replay_matches_eval_branches_compare_actions(tmp_path):
         assert c_i == pytest.approx(branch_res[cid]["cost"], abs=1e-9)
         assert c_u == pytest.approx(branch_res[cid]["cost"], abs=1e-9)
 
-    # Also smoke-test `_run_32a_task` directly
+    # Also smoke-test `_run_32a_task` directly on both enron_entity and semceb_Q064 (multi_structure_actions)
     rows_32a = _run_32a_task(
-        ("enron_entity", "s0_cross_tier_upgrades", priors_map["enron_entity"], cfg)
+        (
+            "enron_entity",
+            "s0_cross_tier_upgrades",
+            ["U_bal"],
+            ["0.25"],
+            priors_map["enron_entity"],
+            cfg,
+        )
     )
     assert len(rows_32a) > 0
     assert any(r["checkpoint_status"] == "active" for r in rows_32a)
+
+    # Regression test for Q064 multi_structure_actions U_bal K=0.25 (w.pending dict bug + verification_only semantics)
+    priors_q64 = build_all_cal_loto_priors(cfg, ["semceb_Q064"], cache_path=tmp_path / "p64.pkl")
+    rows_q64 = _run_32a_task(
+        (
+            "semceb_Q064",
+            "multi_structure_actions",
+            ["U_bal"],
+            [0.25],
+            priors_q64["semceb_Q064"],
+            cfg,
+        )
+    )
+    by_frac = {
+        r["checkpoint_frac"]: r
+        for r in rows_q64
+        if r["valuer"] == "paired_voi" and r["eval_unit"] == "strict_immediate_step"
+    }
+    for f_cp in (0.25, 0.50, 0.75):
+        assert by_frac[f_cp]["checkpoint_status"] == "verification_only"
+        assert by_frac[f_cp]["checkpoint_pending_count"] > 0
+
+
+def test_global_shift_damped_newton_handles_extreme_prior_shift():
+    """Regression for Codex counterexample: prior=0.1, other bucket n=200 with mean p=0.9 -> ~0.8893."""
+    from system.contracts import Candidate, Decision
+    from system.layer3.online import estimate_partition_rates
+    from system.layer3.state import ControllerState
+
+    cands = {f"a{i}": Candidate(f"a{i}", prior=0.1) for i in range(200)}
+    cands["b0"] = Candidate("b0", prior=0.1)
+    parts = {"A": tuple(f"a{i}" for i in range(200)), "B": ("b0",)}
+    state = ControllerState(cands, parts, 100.0)
+    for i in range(200):
+        state.update(Decision(f"a{i}", 0.9, "S0", (f"k{i}",), True))
+    rates = estimate_partition_rates(state, mode="global_shift", default_prior=0.1, l2=0.5)
+    assert rates["B"].posterior_rate == pytest.approx(0.8893, abs=0.005)
+
+
+def test_feature_state_and_fees_accurate_for_upfront_and_sample_only():
+    """Verify always_bge_upfront reports full_materialized and sample-only BM25 reports sample_materialized."""
+    snap = Path("runs/acquisition/development-v1")
+    if not snap.exists():
+        pytest.skip("local development-v1 snapshot not present")
+    cfg = load_config()
+    b, tr = load_task_bundle("enron_entity", cfg, split="test", inject_feature_costs=True)
+    meta = compute_task_meta("enron_entity", cfg, bundle=b, truth=tr)
+    q = QueryContract(budget=0.60 * meta.c08, limit=22, weights=(1.0, 1.0, 1.0), wave_size=32)
+
+    pol_up, kw_up = build_arm_31("always_bge_upfront", meta, cfg, limit=22, seed=20261213, bundle=b)
+    out_up = run(q, pol_up, b, **kw_up)
+    audit_trace(out_up, b)
+    row_up = extract_run_row(out_up, tr, meta, q, audit_ok=True)
+    assert row_up["feature_state"] == "full_materialized"
+    assert row_up["full_feature_fee"] == pytest.approx(meta.bge_fee, abs=1e-6)
+    assert row_up["sample_feature_fee"] == pytest.approx(0.0, abs=1e-9)
+
+    pol_on, kw_on = build_arm_31(
+        "online_utility_driven", meta, cfg, limit=22, seed=20261213, bundle=b
+    )
+    out_on = run(q, pol_on, b, **kw_on)
+    audit_trace(out_on, b)
+    row_on = extract_run_row(out_on, tr, meta, q, audit_ok=True)
+    if row_on["selected_partition"] != "bge_q4":
+        assert row_on["full_feature_fee"] == pytest.approx(0.0, abs=1e-9)
+        assert row_on["feature_state"] in ("sample_materialized", "unmaterialized")
 
 
 def test_valuer_monotonicity_global_risk_vs_perfect_voi_k():

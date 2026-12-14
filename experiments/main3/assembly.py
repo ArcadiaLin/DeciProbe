@@ -1020,6 +1020,10 @@ def extract_run_row(
     n_calls_by_kind = {"S0": 0, "S1": 0, "S2": 0, "S4": 0}
     n_calls_by_tier = {"tdec_0p8b": 0, "tdec_2b": 0, "tdec_4b": 0, "tdec_9b": 0}
     aux_cost = 0.0
+    sample_feat_cost = 0.0
+    full_feat_cost = 0.0
+    has_sample_feat = False
+    has_full_feat = False
     for w in outcome.traces:
         for a in w.dispatched:
             if a.kind in n_calls_by_kind:
@@ -1027,9 +1031,23 @@ def extract_run_row(
             if a.tier in n_calls_by_tier:
                 n_calls_by_tier[a.tier] += 1
         for k_aux, c_aux in w.auxiliary_charges:
-            aux_cost += float(c_aux)
+            c_val = float(c_aux)
+            aux_cost += c_val
+            if str(k_aux).startswith("feature_sample:"):
+                sample_feat_cost += c_val
+                if c_val > 0.0:
+                    has_sample_feat = True
+            elif str(k_aux).startswith("feature:"):
+                full_feat_cost += c_val
+                if c_val > 0.0:
+                    has_full_feat = True
 
     sel = parse_partition_selection(outcome)
+    feat_state = (
+        "full_materialized"
+        if has_full_feat
+        else ("sample_materialized" if has_sample_feat else "unmaterialized")
+    )
     return {
         "n_total": meta.n_total,
         "n_known": meta.n_known,
@@ -1068,15 +1086,7 @@ def extract_run_row(
         "calls_4b": n_calls_by_tier["tdec_4b"],
         "calls_9b": n_calls_by_tier["tdec_9b"],
         "selected_partition": sel["chosen_name"] if sel is not None else "",
-        "feature_state": (
-            "full_materialized"
-            if (sel is not None and float(sel.get("feature_fee", 0.0)) > 0)
-            else (
-                "sample_materialized"
-                if (sel is not None and float(sel.get("sample_feature_fee", 0.0)) > 0)
-                else "unmaterialized"
-            )
-        ),
-        "sample_feature_fee": float(sel.get("sample_feature_fee", 0.0)) if sel is not None else 0.0,
-        "full_feature_fee": float(sel.get("feature_fee", 0.0)) if sel is not None else 0.0,
+        "feature_state": feat_state,
+        "sample_feature_fee": float(sample_feat_cost),
+        "full_feature_fee": float(full_feat_cost),
     }

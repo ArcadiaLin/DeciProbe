@@ -26,7 +26,13 @@ from scipy.stats import spearmanr
 from eval.metrics import frozen_proxy, paired_difference
 from system.catalog import Catalog
 from system.contracts import Decision, QueryContract
-from system.layer1.partitions import QuantilePartition, SinglePartition, ZeroBucketPartition
+from system.layer1.partitions import (
+    QuantilePartition,
+    ResidualFrozenGroups,
+    SinglePartition,
+    ZeroBucketPartition,
+)
+from system.layer1.views import ScoreVecView
 from system.layer2.structures import (
     S0_Pointwise,
     S1_Existence,
@@ -38,10 +44,10 @@ from system.layer3.admission import MarginalAdmission
 from system.layer3.calibration import FrozenPlatt
 from system.layer3.certification import AuditSpec
 from system.layer3.gates import ExistenceGate, SelectiveVerifyGate
-from system.layer3.online import CrossPartitionPolicy
-from system.layer3.policies import StaticS0
+from system.layer3.online import CrossPartitionPolicy, PartitionSelectionRecord
+from system.layer3.policies import Option, StaticS0, _build_bucket_candidates
 from system.layer3.valuation import FirstTouchVOI, PairedEscalationVOI
-from system.layer3.voi import DensityAwareGroupCost
+from system.layer3.voi import ActionFeasibility, DensityAwareGroupCost
 from system.runner import audit_frozen, audit_trace, registry, run
 
 from .assembly import (
@@ -68,6 +74,43 @@ from .priors import (
 )
 
 OUT_DIR = Path("runs/main3")
+SHARDS_DIR = OUT_DIR / "shards"
+
+
+def _code_and_config_stamp() -> str:
+    """Short fingerprint of frozen YAML + Main 3 runner/assembly + core system files."""
+    h = hashlib.sha256()
+    for rel in (
+        "experiments/main3/development.yaml",
+        "experiments/main3/priors.py",
+        "experiments/main3/assembly.py",
+        "experiments/main3/run_cpu.py",
+        "system/layer3/policies.py",
+        "system/layer3/valuation.py",
+        "system/layer3/online.py",
+        "system/layer3/voi.py",
+    ):
+        p = Path(rel)
+        if p.exists():
+            h.update(rel.encode())
+            h.update(p.read_bytes())
+    return h.hexdigest()[:12]
+
+
+def _shard_path(part: str, shard_key: str) -> Path:
+    return SHARDS_DIR / f"{part}__{_code_and_config_stamp()}" / f"{shard_key}.parquet"
+
+
+def _save_shard(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp.parquet")
+    pd.DataFrame(rows).to_parquet(tmp, index=False)
+    tmp.replace(path)
+
+
+def _load_shard(path: Path) -> list[dict[str, Any]]:
+    return pd.read_parquet(path).to_dict("records")
+
 
 # Worker-local bundle/meta cache so each worker process loads a task JSONL at most once.
 _WORKER_CACHE: dict[str, tuple[Any, Any, TaskMeta]] = {}
@@ -187,16 +230,25 @@ def run_part_3_1(cfg: dict[str, Any], *, workers: int, task_filter: set[str] | N
         tasks = [t for t in tasks if t in task_filter]
     seeds = [int(s) for s in cfg["seeds"]["execution_seeds"]]
 
-    jobs = [(t, [s], cfg) for t in tasks for s in seeds]
+    size_order = {"esci_exact": 0, "biodex_reaction": 1, "fever_supports": 2, "fever_refutes": 3}
+    tasks_sorted = sorted(tasks, key=lambda t: (size_order.get(t, 10), t))
+    jobs = [(t, [s], cfg) for t in tasks_sorted for s in seeds]
     all_rows: list[dict[str, Any]] = []
     all_oracle: list[dict[str, Any]] = []
     t0 = time.perf_counter()
+    done_n = 0
     with ProcessPoolExecutor(max_workers=workers) as ex:
         futs = [ex.submit(_run_31_task_chunk, j) for j in jobs]
         for fut in as_completed(futs):
             r_list, o_list = fut.result()
             all_rows.extend(r_list)
             all_oracle.extend(o_list)
+            done_n += 1
+            if done_n % 15 == 0 or done_n == len(jobs):
+                print(
+                    f"[3.1] {done_n}/{len(jobs)} chunks ({time.perf_counter() - t0:.1f}s)",
+                    flush=True,
+                )
     df = pd.DataFrame(all_rows).sort_values(["task_id", "budget_mult", "limit_k", "arm", "seed"])
     df_o = pd.DataFrame(all_oracle).sort_values(["task_id", "budget_mult", "limit_k", "seed"])
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -270,16 +322,19 @@ def _reconstruct_state_at_wave(
     parts = selected_part.partition(
         bundle.candidates, {c.candidate_id: dict(c.features) for c in bundle.candidates}, cat
     )
+    assembler = ResidualFrozenGroups(min_fresh=int(gr["min_fresh"]))
+    score_view = ScoreVecView()
+    feas = ActionFeasibility(reservation_mode=str(cfg["runtime_defaults"]["reservation_mode"]))
     state = ControllerState(
         items,
         parts,
         outcome.contract.budget,
-        None,
-        None,
+        assembler,
+        score_view,
         FrozenPlatt(),
         s1_gate,
         s2_gate,
-        None,
+        feas,
     )
 
     for w in outcome.traces[: wave_idx + 1]:
@@ -287,18 +342,85 @@ def _reconstruct_state_at_wave(
         for a, o in zip(w.dispatched, w.observations, strict=True):
             cat.record(o)
             state.requested.add(a.key)
+            if a.kind in ("S1", "S2"):
+                follow = tuple(
+                    cat.point[a.tier, d.candidate_id].key
+                    for d in w.updates
+                    if d.source == f"{a.kind}:pending"
+                    and a.key in d.dependencies
+                    and (a.tier, d.candidate_id) in cat.point
+                )
+                state.fallbacks[a.key] = follow
         for d in w.updates:
             state.update(d)
         state.returned = w.returned
         state.available = max(
             0.0, outcome.contract.budget - w.settled.settled - w.settled.committed
         )
-        state.pending = dict(w.pending)
+        state.pending = {k: cat.actions[k] for k in w.pending}
     if sel is not None and probe_done_by_wave:
         state.memory["partition_posteriors"] = {
             str(b_name): float(rate) for b_name, _cnt, rate in sel.get("bucket_posteriors", ())
         }
+        state.memory["partition_selection"] = PartitionSelectionRecord(
+            probe_tier=str(sel.get("probe_tier", "")),
+            sample_ids=tuple(str(x) for x in sel.get("sample_ids", ())),
+            observed_count=int(sel.get("observed_count", 0)),
+            global_posterior_rate=float(sel.get("global_posterior_rate", 0.25)),
+            chosen_name=str(sel.get("chosen_name", "single")),
+            feature_fee=float(sel.get("feature_fee", 0.0)),
+            expected_baseline_cost=float(sel.get("expected_baseline_cost", 0.0)),
+            expected_chosen_exec_cost=float(sel.get("expected_chosen_exec_cost", 0.0)),
+            expected_net_saving=float(sel.get("expected_net_saving", 0.0)),
+            candidates_evaluated=tuple(
+                (str(r[0]), float(r[1]), float(r[2]), float(r[3]))
+                for r in sel.get("candidates_evaluated", ())
+            ),
+            bucket_posteriors=tuple(
+                (str(r[0]), int(r[1]), float(r[2])) for r in sel.get("bucket_posteriors", ())
+            ),
+            selection_objective=str(sel.get("selection_objective", "budgeted_utility")),
+            feature_access=str(sel.get("feature_access", "sample_then_full")),
+            sample_feature_fee=float(sel.get("sample_feature_fee", 0.0)),
+            expected_baseline_utility=float(sel.get("expected_baseline_utility", 0.0)),
+            expected_chosen_utility=float(sel.get("expected_chosen_utility", 0.0)),
+        )
     return state, cat, s1_gate, s2_gate, combiner
+
+
+def _build_s0_diff_context(state, contract: QueryContract) -> dict[str, Any]:
+    """Precompute O(1) Top-K boundary context for exact single-item counterfactual diffs."""
+    r_before = state.returned
+    r_set = frozenset(r_before)
+    k_lim = contract.limit
+    kth_cid = None
+    kth_key = None
+    runner_up_cid = None
+    if k_lim is not None and len(r_before) == k_lim and k_lim > 0:
+        kth_cid = r_before[-1]
+        kth_p = float(state.decisions[kth_cid].probability)
+        kth_key = (-kth_p, kth_cid)
+        best_ru = None
+        for cid, d in state.decisions.items():
+            if (
+                cid not in r_set
+                and d.eligible
+                and d.probability is not None
+                and (contract.allow_prior or d.source != "prior")
+                and contract.gain(d.probability) >= -1e-15
+            ):
+                cand_key = (-float(d.probability), cid)
+                if best_ru is None or cand_key < best_ru:
+                    best_ru = cand_key
+                    runner_up_cid = cid
+    return {
+        "r_set": r_set,
+        "k_lim": k_lim,
+        "full_k": k_lim is not None and len(r_before) >= k_lim,
+        "kth_cid": kth_cid,
+        "kth_key": kth_key,
+        "runner_up_cid": runner_up_cid,
+    }
 
 
 def _replay_action_outcome(
@@ -311,6 +433,7 @@ def _replay_action_outcome(
     s1_gate: ExistenceGate,
     s2_gate: SelectiveVerifyGate,
     combiner: UtilityBoundaryConvolution,
+    s0_ctx: dict[str, Any] | None = None,
 ) -> tuple[float, float, float, float]:
     """Compute exact (delta_u_imm, c_imm, delta_u_unit, c_unit) from frozen history state."""
     platt = FrozenPlatt()
@@ -345,6 +468,49 @@ def _replay_action_outcome(
         if obs.invalid:
             return 0.0, c_imm, 0.0, c_imm
         p = float(platt.estimate(s0_codec.decode((obs,)), action, cat))
+        if s0_ctx is not None:
+            # Exact O(1) Top-K symmetric-difference update for modifying one candidate `cid`.
+            r_set = s0_ctx["r_set"]
+            was_in = cid in r_set
+            now_elig = contract.gain(p) >= -1e-15
+            k_lim = s0_ctx["k_lim"]
+            entering: list[str] = []
+            leaving: list[str] = []
+            if k_lim == 0:
+                pass
+            elif k_lim is None or not s0_ctx["full_k"]:
+                if not was_in and now_elig:
+                    entering.append(cid)
+                elif was_in and not now_elig:
+                    leaving.append(cid)
+            else:
+                if not was_in:
+                    if now_elig and (-p, cid) < s0_ctx["kth_key"]:
+                        entering.append(cid)
+                        leaving.append(s0_ctx["kth_cid"])
+                else:
+                    ru_cid = s0_ctx["runner_up_cid"]
+                    if not now_elig:
+                        leaving.append(cid)
+                        if ru_cid is not None:
+                            entering.append(ru_cid)
+                    elif ru_cid is not None:
+                        ru_p = float(state.decisions[ru_cid].probability)
+                        if (-ru_p, ru_cid) < (-p, cid):
+                            leaving.append(cid)
+                            entering.append(ru_cid)
+            if not entering and not leaving:
+                return 0.0, c_imm, 0.0, c_imm
+            if any(truth.labels.get(x) is None for x in (*entering, *leaving)):
+                return float("nan"), c_imm, float("nan"), c_imm
+            r_w, f_w, n_w = contract.weights
+            a_w = r_w + n_w
+            du = 0.0
+            for x in entering:
+                du += a_w if truth.labels[x] else -f_w
+            for x in leaving:
+                du -= a_w if truth.labels[x] else -f_w
+            return float(du), c_imm, float(du), c_imm
         dec = Decision(cid, p, "S0", (action.key,), True)
         du = _delta_from_overrides({cid: dec})
         return du, c_imm, du, c_imm
@@ -427,15 +593,19 @@ def _replay_action_outcome(
 
 
 def _run_32a_task(args: tuple) -> list[dict[str, Any]]:
-    task_id, scope, priors, cfg = args
+    if len(args) == 4:
+        task_id, scope, priors, cfg = args
+        sub = cfg["subexperiments"]["part3_2a_same_history_voi"]
+        objectives = list(sub["objectives"])
+        limits = list(sub["limits"])
+    else:
+        task_id, scope, objectives, limits, priors, cfg = args
+        sub = cfg["subexperiments"]["part3_2a_same_history_voi"]
     bundle, truth, meta = _get_worker_task(task_id, cfg)
-    sub = cfg["subexperiments"]["part3_2a_same_history_voi"]
     b_mult = float(sub["reference_budget_mult"])
     budget = b_mult * meta.c08
     seed = int(sub["history_seed"])
     checkpoints = [float(f) for f in sub["checkpoint_budget_fractions"]]
-    limits = list(sub["limits"])
-    objectives = list(sub["objectives"])
     wave_size = int(cfg["runtime_defaults"]["wave_size"])
     obs_map = {o.key: o for o in bundle.observations}
     tier_order = tuple(cfg["escalation"]["ordered_tiers"])
@@ -490,10 +660,10 @@ def _run_32a_task(args: tuple) -> list[dict[str, Any]]:
 
             for frac in checkpoints:
                 target_cost = frac * budget
-                # Earliest settled wave reaching >= frac * B_ref with empty pending queue
+                # Frozen checkpoint_wave_rule: first_settled_wave_reaching_or_exceeding_fraction
                 cp_idx = None
                 for idx, w in enumerate(out.traces):
-                    if w.settled.settled >= target_cost - 1e-12 and not w.pending:
+                    if w.settled.settled >= target_cost - 1e-12:
                         cp_idx = idx
                         break
                 if cp_idx is None:
@@ -511,10 +681,12 @@ def _run_32a_task(args: tuple) -> list[dict[str, Any]]:
                                     "checkpoint_frac": frac,
                                     "checkpoint_status": "early_stopped_unreached",
                                     "checkpoint_wave": -1,
+                                    "checkpoint_pending_count": 0,
                                     "eval_unit": eval_unit,
                                     "valuer": v_name,
                                     "n_candidate_actions": 0,
                                     "spearman_rho": float("nan"),
+                                    "top1_abstained": 0,
                                     "top1_positive_hit": float("nan"),
                                     "top1_nonnegative_hit": float("nan"),
                                     "top1_negative_harm": float("nan"),
@@ -530,9 +702,60 @@ def _run_32a_task(args: tuple) -> list[dict[str, Any]]:
                 state, cat, s1_g, s2_g, comb = _reconstruct_state_at_wave(
                     out, cp_idx, bundle, cfg, include_s4_admission=include_s4
                 )
+                cp_pending_cnt = len(state.pending)
                 avail = state.available
+
+                # Distinguish `verification_only` (mandatory pending verification drain, where Layer 3
+                # dispatches pointwise verification before free scheduling) from `active` free decisions.
+                cp_committed = float(out.traces[cp_idx].settled.committed)
+                next_is_ver = (
+                    cp_idx + 1 < len(out.traces)
+                    and out.traces[cp_idx + 1].reason == "pointwise verification"
+                )
+                has_mandatory_verification = next_is_ver or bool(
+                    state.pending
+                    and any(
+                        cat.estimate(p_act) <= avail + cp_committed + 1e-12
+                        for p_act in state.pending.values()
+                        if p_act.key not in cat.paid
+                    )
+                )
+                if has_mandatory_verification:
+                    for eval_unit in sub["replay_evaluation_units"]:
+                        for v_name in valuers:
+                            rows.append(
+                                {
+                                    "subexperiment": "3.2a",
+                                    "task_id": task_id,
+                                    "task_group": meta.group,
+                                    "action_scope": scope,
+                                    "objective": obj_name,
+                                    "limit_ratio": l_label,
+                                    "limit_k": -1 if k_lim is None else int(k_lim),
+                                    "checkpoint_frac": frac,
+                                    "checkpoint_status": "verification_only",
+                                    "checkpoint_wave": cp_idx,
+                                    "checkpoint_pending_count": cp_pending_cnt,
+                                    "eval_unit": eval_unit,
+                                    "valuer": v_name,
+                                    "n_candidate_actions": 0,
+                                    "spearman_rho": float("nan"),
+                                    "top1_abstained": 0,
+                                    "top1_positive_hit": float("nan"),
+                                    "top1_nonnegative_hit": float("nan"),
+                                    "top1_negative_harm": float("nan"),
+                                    "top1_realized_roi": float("nan"),
+                                    "oracle_best_roi": float("nan"),
+                                    "top1_regret_per_cost": float("nan"),
+                                    "top1_agree_vs_global_risk": float("nan"),
+                                    "top1_agree_vs_perfect_voi_k": float("nan"),
+                                }
+                            )
+                    continue
+
                 pool_actions: list[Any] = []
-                # Collect legal S0 cross-tier upgrades
+                seen_pool_keys: set[str] = set()
+                # Collect ALL legal S0 cross-tier upgrades (100% aligned with GlobalWaveJoint)
                 for cid, d in state.decisions.items():
                     if d.source != "S0" or d.probability is None or not d.dependencies:
                         continue
@@ -546,54 +769,58 @@ def _run_32a_task(args: tuple) -> list[dict[str, Any]]:
                             act is not None
                             and act.key not in state.requested
                             and act.key not in cat.paid
+                            and act.key not in state.pending
+                            and act.key not in seen_pool_keys
                             and cat.estimate(act) <= avail + 1e-12
                         ):
                             pool_actions.append(act)
+                            seen_pool_keys.add(act.key)
 
                 if scope == "multi_structure_actions":
-                    # Add legal unjudged S0, S1/S2 groups, and S4 actions (capped deterministically for speed)
-                    rng = np.random.default_rng(seed + cp_idx * 97)
-                    unjudged = [c for c, d in state.decisions.items() if d.source == "prior"]
-                    if unjudged:
-                        pick_u = (
-                            unjudged
-                            if len(unjudged) <= 32
-                            else [unjudged[i] for i in rng.choice(len(unjudged), 32, replace=False)]
+                    # Reuse system's exact `_build_bucket_candidates` + `ActionFeasibility` +
+                    # `ResidualFrozenGroups` + `exit_ratio` with ZERO S0 truncation and ZERO
+                    # cross-bucket illegal groups!
+                    group_sizes = tuple(int(k) for k in cfg["group_routing"]["group_sizes"])
+                    avail_structs = set(meta.available_structures)
+                    ms_opts: list[Option] = []
+                    for t in tier_order:
+                        ms_opts.append(Option(t, "S0"))
+                        for st in ("S1", "S2"):
+                            if st in avail_structs:
+                                for gk in group_sizes:
+                                    ms_opts.append(Option(t, st, gk))
+                        if include_s4 and "S4" in avail_structs:
+                            ms_opts.append(Option(t, "S4"))
+                    ms_opts_t = tuple(ms_opts)
+                    remaining = {x for x, d in state.decisions.items() if d.source == "prior"}
+                    exit_r = float(cfg["group_routing"]["exit_ratio"])
+                    for b_idx, (b_name, part) in enumerate(state.partitions.items()):
+                        cur_b = remaining.intersection(part)
+                        if not cur_b:
+                            continue
+                        b_entries, _, _ = _build_bucket_candidates(
+                            b_name,
+                            b_idx,
+                            part,
+                            cur_b,
+                            ms_opts_t,
+                            state,
+                            cat,
+                            contract,
+                            gate_feas=state.feasibility,
+                            predictor_override=cost_pred,
+                            forecaster=None,
+                            exit_ratio=exit_r,
+                            compute_plan_cost=False,
+                            fast_s0_cap=None,
+                            s0_order_map=None,
+                            skip_redundant_s0=True,
                         )
-                        for cid in pick_u:
-                            for t in tier_order:
-                                act = cat.point.get((t, cid))
-                                if (
-                                    act
-                                    and act.key not in cat.paid
-                                    and cat.estimate(act) <= avail + 1e-12
-                                ):
+                        for ent in b_entries:
+                            for act in ent.exec_actions:
+                                if act.key not in seen_pool_keys:
                                     pool_actions.append(act)
-                    grp_cands = []
-                    for (t, st, _k), g_list in cat.groups.items():
-                        for g in g_list:
-                            if g.key in cat.paid or len(g.members) <= 1:
-                                continue
-                            fresh_n = sum(
-                                1 for m in g.members if state.decisions[m].source == "prior"
-                            )
-                            if fresh_n >= 2 and cat.estimate(g) <= avail + 1e-12:
-                                grp_cands.append(g)
-                    if grp_cands:
-                        pick_g = (
-                            grp_cands
-                            if len(grp_cands) <= 96
-                            else [
-                                grp_cands[i] for i in rng.choice(len(grp_cands), 96, replace=False)
-                            ]
-                        )
-                        pool_actions.extend(pick_g)
-                    if include_s4:
-                        for (t, _ek), e_act in cat.entities.items():
-                            if e_act.key in cat.paid or cat.estimate(e_act) > avail + 1e-12:
-                                continue
-                            if any(state.decisions[m].source == "prior" for m in e_act.members):
-                                pool_actions.append(e_act)
+                                    seen_pool_keys.add(act.key)
 
                 if not pool_actions:
                     for eval_unit in sub["replay_evaluation_units"]:
@@ -610,10 +837,12 @@ def _run_32a_task(args: tuple) -> list[dict[str, Any]]:
                                     "checkpoint_frac": frac,
                                     "checkpoint_status": "no_legal_actions",
                                     "checkpoint_wave": cp_idx,
+                                    "checkpoint_pending_count": cp_pending_cnt,
                                     "eval_unit": eval_unit,
                                     "valuer": v_name,
                                     "n_candidate_actions": 0,
                                     "spearman_rho": float("nan"),
+                                    "top1_abstained": 0,
                                     "top1_positive_hit": float("nan"),
                                     "top1_nonnegative_hit": float("nan"),
                                     "top1_negative_harm": float("nan"),
@@ -626,8 +855,7 @@ def _run_32a_task(args: tuple) -> list[dict[str, Any]]:
                             )
                     continue
 
-                # Score all pool actions under every valuer first, then subsample if > 300 while
-                # ALWAYS retaining the top-32 actions of EVERY valuer so top-1 selection is 100% exact.
+                # Score and replay 100% of legal candidate actions (no subsampling bias!)
                 pred_roi: dict[str, list[float]] = {vn: [] for vn in valuers}
                 for act in pool_actions:
                     for vn, v_obj in valuers.items():
@@ -637,27 +865,12 @@ def _run_32a_task(args: tuple) -> list[dict[str, Any]]:
                         else:
                             pred_roi[vn].append(float(est[0]) / max(float(est[1]), 1e-12))
 
-                if len(pool_actions) > 300:
-                    keep_idx: set[int] = set()
-                    for vn in valuers:
-                        order_v = sorted(
-                            range(len(pool_actions)),
-                            key=lambda i: (-pred_roi[vn][i], pool_actions[i].key),
-                        )
-                        keep_idx.update(order_v[:32])
-                    rng_sub = np.random.default_rng(seed + cp_idx * 131 + len(pool_actions))
-                    rem_idx = [i for i in range(len(pool_actions)) if i not in keep_idx]
-                    extra = rng_sub.choice(rem_idx, size=min(200, len(rem_idx)), replace=False)
-                    keep_idx.update(int(x) for x in extra)
-                    keep_sorted = sorted(keep_idx)
-                    pool_actions = [pool_actions[i] for i in keep_sorted]
-                    pred_roi = {vn: [vals[i] for i in keep_sorted] for vn, vals in pred_roi.items()}
-
+                s0_ctx = _build_s0_diff_context(state, contract)
                 real_imm: list[float] = []
                 real_unit: list[float] = []
                 for act in pool_actions:
                     du_i, ci, du_u, cu = _replay_action_outcome(
-                        act, state, cat, obs_map, truth, contract, s1_g, s2_g, comb
+                        act, state, cat, obs_map, truth, contract, s1_g, s2_g, comb, s0_ctx=s0_ctx
                     )
                     real_imm.append(du_i / max(ci, 1e-12) if not isnan(du_i) else float("nan"))
                     real_unit.append(du_u / max(cu, 1e-12) if not isnan(du_u) else float("nan"))
@@ -699,6 +912,7 @@ def _run_32a_task(args: tuple) -> list[dict[str, Any]]:
                                 "checkpoint_frac": frac,
                                 "checkpoint_status": "active",
                                 "checkpoint_wave": cp_idx,
+                                "checkpoint_pending_count": cp_pending_cnt,
                                 "eval_unit": eval_unit,
                                 "valuer": vn,
                                 "n_candidate_actions": len(valid_idx),
@@ -756,15 +970,55 @@ def run_part_3_2a(
         s0_tasks = [t for t in s0_tasks if t in task_filter]
         ms_tasks = [t for t in ms_tasks if t in task_filter]
 
-    jobs = [(t, "s0_cross_tier_upgrades", priors_map[t], cfg) for t in s0_tasks] + [
-        (t, "multi_structure_actions", priors_map[t], cfg) for t in ms_tasks
-    ]
+    objectives = list(sub["objectives"])
+    limits = list(sub["limits"])
+    size_order = {"esci_exact": 0, "biodex_reaction": 1, "fever_supports": 2, "fever_refutes": 3}
+    s0_tasks = sorted(s0_tasks, key=lambda t: (size_order.get(t, 10), t))
+    ms_tasks = sorted(ms_tasks, key=lambda t: (size_order.get(t, 10), t))
+    jobs_with_keys: list[tuple[str, tuple]] = []
+    for t in ms_tasks:
+        for obj in objectives:
+            for lim in limits:
+                sk = f"ms__{t}__{obj}__{lim}"
+                jobs_with_keys.append(
+                    (sk, (t, "multi_structure_actions", [obj], [lim], priors_map[t], cfg))
+                )
+    for t in s0_tasks:
+        for obj in objectives:
+            for lim in limits:
+                sk = f"s0__{t}__{obj}__{lim}"
+                jobs_with_keys.append(
+                    (sk, (t, "s0_cross_tier_upgrades", [obj], [lim], priors_map[t], cfg))
+                )
+
     all_rows: list[dict[str, Any]] = []
+    todo_jobs: list[tuple[str, tuple]] = []
+    for sk, j in jobs_with_keys:
+        sp = _shard_path("3_2a", sk)
+        if sp.exists():
+            all_rows.extend(_load_shard(sp))
+        else:
+            todo_jobs.append((sk, j))
+
     t0 = time.perf_counter()
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(_run_32a_task, j) for j in jobs]
-        for fut in as_completed(futs):
-            all_rows.extend(fut.result())
+    resumed_n = len(jobs_with_keys) - len(todo_jobs)
+    if resumed_n:
+        print(f"[3.2a] resumed {resumed_n}/{len(jobs_with_keys)} shards from disk", flush=True)
+    done_n = resumed_n
+    if todo_jobs:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            fut_to_sk = {ex.submit(_run_32a_task, j): sk for sk, j in todo_jobs}
+            for fut in as_completed(fut_to_sk):
+                sk = fut_to_sk[fut]
+                chunk_rows = fut.result()
+                _save_shard(_shard_path("3_2a", sk), chunk_rows)
+                all_rows.extend(chunk_rows)
+                done_n += 1
+                if done_n % 20 == 0 or done_n == len(jobs_with_keys):
+                    print(
+                        f"[3.2a] {done_n}/{len(jobs_with_keys)} shards ({time.perf_counter() - t0:.1f}s)",
+                        flush=True,
+                    )
     df = pd.DataFrame(all_rows).sort_values(
         [
             "action_scope",
@@ -777,7 +1031,9 @@ def run_part_3_2a(
         ]
     )
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    df.to_csv(OUT_DIR / "part3_2a_same_history_voi.csv", index=False)
+    tmp_csv = OUT_DIR / "part3_2a_same_history_voi.tmp.csv"
+    df.to_csv(tmp_csv, index=False)
+    tmp_csv.replace(OUT_DIR / "part3_2a_same_history_voi.csv")
     print(f"[3.2a] done in {time.perf_counter() - t0:.1f}s: {len(df)} rows", flush=True)
 
 
@@ -845,30 +1101,47 @@ def run_part_3_2b(
     # Order largest tasks first so 24 workers finish with balanced tail latency
     size_order = {"esci_exact": 0, "biodex_reaction": 1, "fever_supports": 2, "fever_refutes": 3}
     tasks_sorted = sorted(tasks, key=lambda t: (size_order.get(t, 10), t))
-    jobs = [
-        (t, obj, seed, priors_map[t], cfg)
+    jobs_with_keys = [
+        (f"{t}__{obj}__{seed}", (t, obj, seed, priors_map[t], cfg))
         for t in tasks_sorted
         for obj in objectives
         for seed in seeds
     ]
     all_rows: list[dict[str, Any]] = []
+    todo_jobs = []
+    for sk, j in jobs_with_keys:
+        sp = _shard_path("3_2b", sk)
+        if sp.exists():
+            all_rows.extend(_load_shard(sp))
+        else:
+            todo_jobs.append((sk, j))
+
     t0 = time.perf_counter()
-    done_n = 0
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(_run_32b_chunk, j) for j in jobs]
-        for fut in as_completed(futs):
-            all_rows.extend(fut.result())
-            done_n += 1
-            if done_n % 40 == 0 or done_n == len(jobs):
-                print(
-                    f"[3.2b] {done_n}/{len(jobs)} chunks ({time.perf_counter() - t0:.1f}s)",
-                    flush=True,
-                )
+    resumed_n = len(jobs_with_keys) - len(todo_jobs)
+    if resumed_n:
+        print(f"[3.2b] resumed {resumed_n}/{len(jobs_with_keys)} shards from disk", flush=True)
+    done_n = resumed_n
+    if todo_jobs:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            fut_to_sk = {ex.submit(_run_32b_chunk, j): sk for sk, j in todo_jobs}
+            for fut in as_completed(fut_to_sk):
+                sk = fut_to_sk[fut]
+                chunk_rows = fut.result()
+                _save_shard(_shard_path("3_2b", sk), chunk_rows)
+                all_rows.extend(chunk_rows)
+                done_n += 1
+                if done_n % 20 == 0 or done_n == len(jobs_with_keys):
+                    print(
+                        f"[3.2b] {done_n}/{len(jobs_with_keys)} shards ({time.perf_counter() - t0:.1f}s)",
+                        flush=True,
+                    )
     df = pd.DataFrame(all_rows).sort_values(
         ["task_id", "objective", "budget_mult", "limit_k", "arm", "seed"]
     )
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    df.to_csv(OUT_DIR / "part3_2b_quota_escalation.csv", index=False)
+    tmp_csv = OUT_DIR / "part3_2b_quota_escalation.tmp.csv"
+    df.to_csv(tmp_csv, index=False)
+    tmp_csv.replace(OUT_DIR / "part3_2b_quota_escalation.csv")
     print(f"[3.2b] done in {time.perf_counter() - t0:.1f}s: {len(df)} rows", flush=True)
 
 
@@ -966,28 +1239,45 @@ def run_part_3_3(
 
     size_order = {"esci_exact": 0, "biodex_reaction": 1, "fever_supports": 2, "movie_negative": 3}
     tasks_sorted = sorted(tasks, key=lambda t: (size_order.get(t, 10), t))
-    jobs = [
-        (t, obj, seed, priors_map[t], cfg)
+    jobs_with_keys = [
+        (f"{t}__{obj}__{seed}", (t, obj, seed, priors_map[t], cfg))
         for t in tasks_sorted
         for obj in objectives
         for seed in seeds
     ]
     all_rows: list[dict[str, Any]] = []
     all_funnel: list[dict[str, Any]] = []
+    todo_jobs = []
+    for sk, j in jobs_with_keys:
+        sp_r = _shard_path("3_3_runs", sk)
+        sp_f = _shard_path("3_3_funnel", sk)
+        if sp_r.exists() and sp_f.exists():
+            all_rows.extend(_load_shard(sp_r))
+            all_funnel.extend(_load_shard(sp_f))
+        else:
+            todo_jobs.append((sk, j))
+
     t0 = time.perf_counter()
-    done_n = 0
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(_run_33_chunk, j) for j in jobs]
-        for fut in as_completed(futs):
-            r_l, f_l = fut.result()
-            all_rows.extend(r_l)
-            all_funnel.extend(f_l)
-            done_n += 1
-            if done_n % 20 == 0 or done_n == len(jobs):
-                print(
-                    f"[3.3] {done_n}/{len(jobs)} chunks ({time.perf_counter() - t0:.1f}s)",
-                    flush=True,
-                )
+    resumed_n = len(jobs_with_keys) - len(todo_jobs)
+    if resumed_n:
+        print(f"[3.3] resumed {resumed_n}/{len(jobs_with_keys)} shards from disk", flush=True)
+    done_n = resumed_n
+    if todo_jobs:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            fut_to_sk = {ex.submit(_run_33_chunk, j): sk for sk, j in todo_jobs}
+            for fut in as_completed(fut_to_sk):
+                sk = fut_to_sk[fut]
+                r_l, f_l = fut.result()
+                _save_shard(_shard_path("3_3_runs", sk), r_l)
+                _save_shard(_shard_path("3_3_funnel", sk), f_l)
+                all_rows.extend(r_l)
+                all_funnel.extend(f_l)
+                done_n += 1
+                if done_n % 10 == 0 or done_n == len(jobs_with_keys):
+                    print(
+                        f"[3.3] {done_n}/{len(jobs_with_keys)} shards ({time.perf_counter() - t0:.1f}s)",
+                        flush=True,
+                    )
     df = pd.DataFrame(all_rows).sort_values(
         ["task_id", "objective", "budget_mult", "limit_k", "arm", "seed"]
     )
@@ -995,8 +1285,12 @@ def run_part_3_3(
         ["task_id", "objective", "budget_mult", "limit_k", "arm", "seed"]
     )
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    df.to_csv(OUT_DIR / "part3_3_joint_adaptation.csv", index=False)
-    df_f.to_csv(OUT_DIR / "part3_3_group_funnel.csv", index=False)
+    tmp_r = OUT_DIR / "part3_3_joint_adaptation.tmp.csv"
+    tmp_f = OUT_DIR / "part3_3_group_funnel.tmp.csv"
+    df.to_csv(tmp_r, index=False)
+    df_f.to_csv(tmp_f, index=False)
+    tmp_r.replace(OUT_DIR / "part3_3_joint_adaptation.csv")
+    tmp_f.replace(OUT_DIR / "part3_3_group_funnel.csv")
     print(
         f"[3.3] done in {time.perf_counter() - t0:.1f}s: {len(df)} runs + {len(df_f)} funnel rows",
         flush=True,
@@ -1074,18 +1368,49 @@ def run_part_3_4a(
     target_tiers = list(cfg["online_calibration"]["target_tiers"])
     seeds = [int(s) for s in cfg["seeds"]["execution_seeds"]]
 
-    jobs = [(t, tt, s, cfg) for t in tasks for tt in target_tiers for s in seeds]
+    size_order = {"esci_exact": 0, "biodex_reaction": 1, "fever_supports": 2, "fever_refutes": 3}
+    tasks_sorted = sorted(tasks, key=lambda t: (size_order.get(t, 10), t))
+    jobs_with_keys = [
+        (f"{t}__{tt}__{s}", (t, tt, s, cfg))
+        for t in tasks_sorted
+        for tt in target_tiers
+        for s in seeds
+    ]
     all_rows: list[dict[str, Any]] = []
+    todo_jobs = []
+    for sk, j in jobs_with_keys:
+        sp = _shard_path("3_4a", sk)
+        if sp.exists():
+            all_rows.extend(_load_shard(sp))
+        else:
+            todo_jobs.append((sk, j))
+
     t0 = time.perf_counter()
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(_run_34a_chunk, j) for j in jobs]
-        for fut in as_completed(futs):
-            all_rows.extend(fut.result())
+    resumed_n = len(jobs_with_keys) - len(todo_jobs)
+    if resumed_n:
+        print(f"[3.4a] resumed {resumed_n}/{len(jobs_with_keys)} shards from disk", flush=True)
+    done_n = resumed_n
+    if todo_jobs:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            fut_to_sk = {ex.submit(_run_34a_chunk, j): sk for sk, j in todo_jobs}
+            for fut in as_completed(fut_to_sk):
+                sk = fut_to_sk[fut]
+                chunk_rows = fut.result()
+                _save_shard(_shard_path("3_4a", sk), chunk_rows)
+                all_rows.extend(chunk_rows)
+                done_n += 1
+                if done_n % 25 == 0 or done_n == len(jobs_with_keys):
+                    print(
+                        f"[3.4a] {done_n}/{len(jobs_with_keys)} shards ({time.perf_counter() - t0:.1f}s)",
+                        flush=True,
+                    )
     df = pd.DataFrame(all_rows).sort_values(
         ["task_id", "target_tier", "objective", "budget_mult", "limit_k", "arm", "seed"]
     )
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    df.to_csv(OUT_DIR / "part3_4a_paid_calibration.csv", index=False)
+    tmp_csv = OUT_DIR / "part3_4a_paid_calibration.tmp.csv"
+    df.to_csv(tmp_csv, index=False)
+    tmp_csv.replace(OUT_DIR / "part3_4a_paid_calibration.csv")
     print(f"[3.4a] done in {time.perf_counter() - t0:.1f}s: {len(df)} rows", flush=True)
 
 
@@ -1265,18 +1590,32 @@ def run_part_3_4b(
     tasks = list(cfg["certificate"]["tasks"])
     if task_filter is not None:
         tasks = [t for t in tasks if t in task_filter]
-    jobs = [(t, priors_map[t], cfg) for t in tasks]
+    jobs_with_keys = [(t, (t, priors_map[t], cfg)) for t in tasks]
     all_rows: list[dict[str, Any]] = []
+    todo_jobs = []
+    for sk, j in jobs_with_keys:
+        sp = _shard_path("3_4b", sk)
+        if sp.exists():
+            all_rows.extend(_load_shard(sp))
+        else:
+            todo_jobs.append((sk, j))
     t0 = time.perf_counter()
-    with ProcessPoolExecutor(max_workers=min(workers, max(1, len(jobs)))) as ex:
-        futs = [ex.submit(_run_34b_task, j) for j in jobs]
-        for fut in as_completed(futs):
-            all_rows.extend(fut.result())
+    if todo_jobs:
+        with ProcessPoolExecutor(max_workers=min(workers, max(1, len(todo_jobs)))) as ex:
+            fut_to_sk = {ex.submit(_run_34b_task, j): sk for sk, j in todo_jobs}
+            for fut in as_completed(fut_to_sk):
+                sk = fut_to_sk[fut]
+                chunk_rows = fut.result()
+                _save_shard(_shard_path("3_4b", sk), chunk_rows)
+                all_rows.extend(chunk_rows)
+                print(f"[3.4b] finished shard {sk} ({time.perf_counter() - t0:.1f}s)", flush=True)
     df = pd.DataFrame(all_rows).sort_values(
         ["task_id", "budget_mult", "limit_k", "cell_id", "epsilon_regime", "audit_seed"]
     )
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    df.to_csv(OUT_DIR / "part3_4b_certification.csv", index=False)
+    tmp_csv = OUT_DIR / "part3_4b_certification.tmp.csv"
+    df.to_csv(tmp_csv, index=False)
+    tmp_csv.replace(OUT_DIR / "part3_4b_certification.csv")
     print(f"[3.4b] done in {time.perf_counter() - t0:.1f}s: {len(df)} rows", flush=True)
 
 

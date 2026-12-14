@@ -480,20 +480,30 @@ class FirstTouchVOI:
             )
             if not pos_items:
                 return 0.0
-            slot_mu = [0.0] * max(0, k_lim - len(other_elig)) + list(reversed(other_elig))
-            dist = [0.0] * (k_lim + 1)
+            m_pos = len(pos_items)
+            cap = min(m_pos, k_lim)
+            n_empty = max(0, k_lim - len(other_elig))
+            if n_empty >= cap:
+                slot_mu = [0.0] * cap
+            else:
+                need_from_elig = cap - n_empty
+                # Smallest `need_from_elig` items of descending `other_elig`, in ascending order
+                tail = other_elig[-need_from_elig:] if need_from_elig > 0 else []
+                slot_mu = [0.0] * n_empty + list(reversed(tail))
+            dist = [0.0] * (cap + 1)
             dist[0] = 1.0
             delta = 0.0
             for idx_j, (g_val, q_val) in enumerate(pos_items):
-                max_s = min(idx_j, k_lim - 1)
+                max_s = min(idx_j, cap - 1)
                 contrib = fsum(dist[s] * max(0.0, g_val - slot_mu[s]) for s in range(max_s + 1))
                 if contrib <= 0.0 and g_val <= slot_mu[0] + 1e-15:
                     break
                 delta += q_val * contrib
-                dist[k_lim] += q_val * dist[k_lim - 1]
-                for s in range(min(idx_j + 1, k_lim - 1), 0, -1):
-                    dist[s] = dist[s] * (1.0 - q_val) + dist[s - 1] * q_val
-                dist[0] *= 1.0 - q_val
+                if idx_j + 1 < m_pos:
+                    dist[cap] += q_val * dist[cap - 1]
+                    for s in range(min(idx_j + 1, cap - 1), 0, -1):
+                        dist[s] = dist[s] * (1.0 - q_val) + dist[s - 1] * q_val
+                    dist[0] *= 1.0 - q_val
             return keep_pos * max(0.0, delta)
 
         before_gains = list(other_elig)
@@ -505,10 +515,20 @@ class FirstTouchVOI:
                     if g_pre >= -1e-15:
                         before_gains.append(max(0.0, g_pre))
             before_gains = sorted(before_gains, reverse=True)[:k_lim]
-        u_before = fsum(before_gains)
+            eff_k = k_lim
+            eff_other = other_elig
+            u_before = fsum(before_gains)
+        else:
+            # Exact Top-K invariance: m new items can displace at most the bottom m slots,
+            # so the top `locked = max(0, K - m)` items of `other_elig` are always retained.
+            m_new = len(branches)
+            locked = max(0, k_lim - m_new)
+            eff_k = k_lim - locked
+            eff_other = other_elig[locked:]
+            u_before = fsum(eff_other)
 
         levels = sorted(
-            {v for v in other_elig if v > 0.0}
+            {v for v in eff_other if v > 0.0}
             | {g_hi for _q, g_hi, _gl in branches if g_hi > 0.0}
             | {g_lo for _q, _gh, g_lo in branches if g_lo > 0.0}
         )
@@ -517,24 +537,27 @@ class FirstTouchVOI:
         e_after = 0.0
         prev_u = 0.0
         for u in levels:
-            det_ones = sum(1 for v in other_elig if v >= u - 1e-15) + sum(
+            det_ones = sum(1 for v in eff_other if v >= u - 1e-15) + sum(
                 1 for _q, _gh, g_lo in branches if g_lo >= u - 1e-15
             )
-            k_rem = k_lim - det_ones
+            k_rem = eff_k - det_ones
             if k_rem <= 0:
-                exp_min = float(k_lim)
+                exp_min = float(eff_k)
             else:
                 active_qs = [
                     q_hi for q_hi, g_hi, g_lo in branches if g_lo < u - 1e-15 <= g_hi and q_hi > 0.0
                 ]
-                dp = [0.0] * (k_rem + 1)
-                dp[0] = 1.0
-                for idx_a, q_a in enumerate(active_qs):
-                    dp[k_rem] += q_a * dp[k_rem - 1]
-                    for s in range(min(idx_a + 1, k_rem - 1), 0, -1):
-                        dp[s] = dp[s] * (1.0 - q_a) + dp[s - 1] * q_a
-                    dp[0] *= 1.0 - q_a
-                exp_min = float(det_ones) + fsum(s * dp[s] for s in range(1, k_rem + 1))
+                if len(active_qs) <= k_rem:
+                    exp_min = float(det_ones) + fsum(active_qs)
+                else:
+                    dp = [0.0] * (k_rem + 1)
+                    dp[0] = 1.0
+                    for idx_a, q_a in enumerate(active_qs):
+                        dp[k_rem] += q_a * dp[k_rem - 1]
+                        for s in range(min(idx_a + 1, k_rem - 1), 0, -1):
+                            dp[s] = dp[s] * (1.0 - q_a) + dp[s - 1] * q_a
+                        dp[0] *= 1.0 - q_a
+                    exp_min = float(det_ones) + fsum(s * dp[s] for s in range(1, k_rem + 1))
             e_after += (u - prev_u) * exp_min
             prev_u = u
         return keep_pos * max(0.0, e_after - u_before)
@@ -565,6 +588,35 @@ class FirstTouchVOI:
                 return 0.0, step_cost
             st = self.cost_predictor._stats_for(action.kind, action.tier)
             keep_pos = max(0.0, 1.0 - st.nonempty_close_rate)
+            # Fast exact per-wave cache when all fresh members share one uniform-prior bucket.
+            if not contract.allow_prior and all(
+                state.decisions[cid].probability is None and state.candidates[cid].prior is None
+                for cid in fresh
+            ):
+                b0, _ = self.cost_predictor._bucket_for_member(fresh[0], state)
+                if all(
+                    self.cost_predictor._bucket_for_member(c, state)[0] == b0 for c in fresh[1:]
+                ):
+                    gcache = state.memory.get("_ft_grp_gain_cache")
+                    ep = (
+                        id(self),
+                        getattr(state, "_epoch", 0),
+                        id(state.partitions),
+                        contract.limit,
+                        contract.weights,
+                    )
+                    if gcache is None or gcache[0] != ep:
+                        gcache = (ep, {})
+                        state.memory["_ft_grp_gain_cache"] = gcache
+                    gkey = (b0, action.tier, action.kind, len(fresh))
+                    cached_g = gcache[1].get(gkey)
+                    if cached_g is not None:
+                        return cached_g, step_cost
+                    total_gain = self._joint_discovery_gain(
+                        fresh, action.tier, keep_pos, state, contract
+                    )
+                    gcache[1][gkey] = total_gain
+                    return total_gain, step_cost
             total_gain = self._joint_discovery_gain(fresh, action.tier, keep_pos, state, contract)
             return total_gain, step_cost
 

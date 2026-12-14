@@ -279,12 +279,18 @@ def _build_bucket_candidates(
     compute_plan_cost: bool = True,
     fast_s0_cap: int | None = None,
     s0_order_map: dict | None = None,
+    skip_redundant_s0: bool = False,
 ) -> tuple[list[_BucketCandidate], bool, bool]:
     scope = set(part)
     candidates: list[_BucketCandidate] = []
     had_covered = False
     had_missing_floor = False
     tier_cov = state.memory.setdefault("_tier_full_cov", {})
+    s0_covered_keys = (
+        {(o.tier, o.thresholds) for o in options if o.structure == "S0"}
+        if skip_redundant_s0
+        else set()
+    )
 
     has_local_or_global_forecaster = forecaster is not None and (
         hasattr(forecaster, "estimate") or hasattr(forecaster, "estimate_global")
@@ -397,7 +403,15 @@ def _build_bucket_candidates(
                 continue
             exec_actions.extend(exec_atoms)
         elif opt.structure != "S0":
-            scoped_groups = [g for g in groups if scope.issuperset(g.members)]
+            sg_cache = state.memory.get("_scoped_groups_cache")
+            if sg_cache is None or sg_cache[0] != id(state.partitions):
+                sg_cache = (id(state.partitions), {})
+                state.memory["_scoped_groups_cache"] = sg_cache
+            sg_key = (bucket, opt.tier, opt.structure, opt.k)
+            scoped_groups = sg_cache[1].get(sg_key)
+            if scoped_groups is None:
+                scoped_groups = [g for g in groups if scope.issuperset(g.members)]
+                sg_cache[1][sg_key] = scoped_groups
             sample = [g for g in scoped_groups if g.key in catalog.paid]
             if sample:
                 baseline = fsum(catalog.point[opt.tier, c].cost for a in sample for c in a.members)
@@ -432,16 +446,20 @@ def _build_bucket_candidates(
             exec_actions.extend(exec_groups)
         else:
             had_covered = True
-        res_s0 = [catalog.point[opt.tier, x] for x in part if x in current and x not in used]
-        all_actions.extend(res_s0)
-        avail_tol = state.available + 1e-12
-        requested = state.requested
-        paid = catalog.paid
-        exec_s0 = [
-            a
-            for a in res_s0
-            if a.key not in requested and a.key not in paid and catalog.estimate(a) <= avail_tol
-        ]
+        if opt.structure != "S0" and (opt.tier, opt.thresholds) in s0_covered_keys:
+            res_s0 = []
+            exec_s0 = []
+        else:
+            res_s0 = [catalog.point[opt.tier, x] for x in part if x in current and x not in used]
+            all_actions.extend(res_s0)
+            avail_tol = state.available + 1e-12
+            requested = state.requested
+            paid = catalog.paid
+            exec_s0 = [
+                a
+                for a in res_s0
+                if a.key not in requested and a.key not in paid and catalog.estimate(a) <= avail_tol
+            ]
         if opt.structure == "S0":
             if not exec_s0:
                 note_floor_gap(opt)
@@ -855,6 +873,7 @@ class GlobalWaveJoint:
                 compute_plan_cost=need_plan_cost,
                 fast_s0_cap=fast_s0_cap,
                 s0_order_map=s0_order_map,
+                skip_redundant_s0=(self.valuer is not None and not contract.has_floor),
             )
             avail_tol = state.available + 1e-12
             requested = state.requested

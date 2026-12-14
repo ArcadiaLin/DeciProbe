@@ -494,6 +494,8 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
             total_unfulfilled_commitments=("unfulfilled_commitments_count", "sum"),
             mean_pred_vs_meas_bias_pct=("pred_vs_meas_bias_pct", "mean"),
             mean_wall_clock_sec=("wall_clock_sec", "mean"),
+            mean_dm_wall_sec=("dm_exclusive_wall_sec", "mean"),
+            mean_scheduler_cpu_sec=("scheduler_cpu_sec", "mean"),
             mean_live_u_per_m=("utility_per_target_positive", "mean"),
             mean_replay_u_per_m=("replay_utility_per_target", "mean"),
             mean_abs_u_diff=("live_minus_replay_u_per_target", lambda s: float(np.mean(np.abs(s)))),

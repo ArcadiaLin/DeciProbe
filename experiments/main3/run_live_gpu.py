@@ -141,6 +141,38 @@ def _verify_gpu_released(gpus: list[int]) -> list[dict[str, Any]]:
     return status
 
 
+class _TimedPolicyWrapper:
+    """Measure pure Layer 3 CPU scheduling/valuation time without altering policy behavior."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.scheduler_cpu_sec: float = 0.0
+        self.propose_calls: int = 0
+
+    def prepare(self, state, catalog, contract):
+        if hasattr(self._inner, "prepare"):
+            t0 = time.perf_counter()
+            res = self._inner.prepare(state, catalog, contract)
+            self.scheduler_cpu_sec += time.perf_counter() - t0
+            return res
+        return None
+
+    def propose_wave(self, state, catalog, contract):
+        t0 = time.perf_counter()
+        res = self._inner.propose_wave(state, catalog, contract)
+        self.scheduler_cpu_sec += time.perf_counter() - t0
+        self.propose_calls += 1
+        return res
+
+    def after_wave(self, state, catalog, contract):
+        if hasattr(self._inner, "after_wave"):
+            t0 = time.perf_counter()
+            res = self._inner.after_wave(state, catalog, contract)
+            self.scheduler_cpu_sec += time.perf_counter() - t0
+            return res
+        return None
+
+
 def _run_one_trajectory(
     *,
     group_label: str,
@@ -202,14 +234,17 @@ def _run_one_trajectory(
     )
     live_ports = {t: ports[t] for t in active_tiers}
     backend = LocalDM(requests, live_ports, concurrency=concurrency)
+    timed_pol_l = _TimedPolicyWrapper(pol_l)
     t0 = time.perf_counter()
-    out_l = run(contract, pol_l, bundle, backend=backend, **kw_l)
+    out_l = run(contract, timed_pol_l, bundle, backend=backend, **kw_l)
     wall_s = time.perf_counter() - t0
     audit_trace(out_l, bundle)
 
     row_l = extract_run_row(out_l, truth, meta, contract, audit_ok=True)
     diag = _compute_live_budget_diagnostics(out_l, bundle)
     dm_wall_s = float(fsum(seg[3] for seg in backend.segments))
+    sched_cpu_s = float(timed_pol_l.scheduler_cpu_sec)
+    runner_cpu_s = max(0.0, wall_s - dm_wall_s - sched_cpu_s)
 
     row_l.update(diag)
     row_l.update(
@@ -227,6 +262,9 @@ def _run_one_trajectory(
         seed=seed,
         wall_clock_sec=wall_s,
         dm_exclusive_wall_sec=dm_wall_s,
+        scheduler_cpu_sec=sched_cpu_s,
+        runner_overhead_cpu_sec=runner_cpu_s,
+        propose_calls=timed_pol_l.propose_calls,
         segments_count=len(backend.segments),
         replay_cost=float(row_r["cost"]),
         replay_utility=float(row_r["utility"]),

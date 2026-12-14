@@ -883,34 +883,70 @@ def estimate_partition_rates(
     if bandwidth <= 0.0 or l2 <= 0.0:
         raise ValueError("bandwidth and l2 must be positive")
 
+    cache_key = (
+        getattr(state, "_epoch", 0),
+        id(state.partitions),
+        mode,
+        feature,
+        default_prior,
+        prior_strength,
+        bandwidth,
+        l2,
+    )
+    est_cache = state.memory.get("_part_rates_cache")
+    if est_cache is not None and est_cache[0] == cache_key:
+        return est_cache[1]
+
     part_names = list(state.partitions.keys())
     n_parts = len(part_names)
-    raw_coords: list[float | None] = []
-    priors: list[float] = []
+    static_key = (id(state.partitions), feature, default_prior)
+    static_cache = state.memory.get("_part_static_cache")
+    if static_cache is not None and static_cache[0] == static_key:
+        totals, priors, coords, coords_supported = static_cache[1]
+    else:
+        raw_coords: list[float | None] = []
+        priors = []
+        totals = []
+        for b_name in part_names:
+            ids = state.partitions[b_name]
+            totals.append(len(ids))
+            p_vals = [
+                float(state.candidates[cid].prior)
+                for cid in ids
+                if state.candidates[cid].prior is not None
+            ]
+            pi0 = (fsum(p_vals) / len(p_vals)) if p_vals else default_prior
+            priors.append(_clip_prob(pi0, 1e-4))
+            f_vals = [
+                fv
+                for cid in ids
+                if (fv := _feature_value(state.candidates[cid], feature)) is not None
+            ]
+            raw_coords.append((fsum(f_vals) / len(f_vals)) if f_vals else None)
+        coords_supported = all(c is not None for c in raw_coords) and n_parts > 1
+        if coords_supported:
+            arr = np.array(raw_coords, dtype=np.float64)
+            span = float(np.max(arr) - np.min(arr))
+            coords = (
+                [float((v - np.min(arr)) / span) for v in arr]
+                if span > 1e-12
+                else [0.0 for _ in part_names]
+            )
+        else:
+            coords = [idx / float(max(1, n_parts - 1)) for idx in range(n_parts)]
+        state.memory["_part_static_cache"] = (
+            static_key,
+            (totals, priors, coords, coords_supported),
+        )
+
     counts: list[int] = []
     masses: list[float] = []
-    totals: list[int] = []
-
-    for idx, b_name in enumerate(part_names):
-        ids = state.partitions[b_name]
-        totals.append(len(ids))
-        p_vals = [
-            float(state.candidates[cid].prior)
-            for cid in ids
-            if state.candidates[cid].prior is not None
-        ]
-        pi0 = (fsum(p_vals) / len(p_vals)) if p_vals else default_prior
-        priors.append(_clip_prob(pi0, 1e-4))
-
-        f_vals = [
-            fv for cid in ids if (fv := _feature_value(state.candidates[cid], feature)) is not None
-        ]
-        raw_coords.append((fsum(f_vals) / len(f_vals)) if f_vals else None)
-
+    decisions = state.decisions
+    for b_name in part_names:
         n_b = 0
         s_b = 0.0
-        for cid in ids:
-            d = state.decisions[cid]
+        for cid in state.partitions[b_name]:
+            d = decisions[cid]
             if (
                 d.source in ("S0", "S4", "rule", "S1:closed", "S2:closed")
                 and d.probability is not None
@@ -919,18 +955,6 @@ def estimate_partition_rates(
                 s_b += float(d.probability)
         counts.append(n_b)
         masses.append(s_b)
-
-    coords_supported = all(c is not None for c in raw_coords) and n_parts > 1
-    if coords_supported:
-        arr = np.array(raw_coords, dtype=np.float64)
-        span = float(np.max(arr) - np.min(arr))
-        coords = (
-            [float((v - np.min(arr)) / span) for v in arr]
-            if span > 1e-12
-            else [0.0 for _ in part_names]
-        )
-    else:
-        coords = [idx / float(max(1, n_parts - 1)) for idx in range(n_parts)]
 
     # Coordinate-based propagation needs an observable coordinate for every partition; the
     # index fallback above only orders partitions, so it must not define kernel/trend distance.
@@ -958,35 +982,90 @@ def estimate_partition_rates(
     else:
         # Fit the transferred prior without the receiving bucket. Its own
         # observations then enter exactly once in the local posterior.
-        logits = np.array([_logit(pi0, 1e-4) for pi0 in priors])
-        design = np.ones((n_parts, 2 if mode == "linear_logit" else 1))
-        if mode == "linear_logit":
+        logits_list = [_logit(pi0, 1e-4) for pi0 in priors]
+        if mode == "global_shift":
+
+            def transferred_prior(idx):
+                tot_n = sum(counts) - counts[idx]
+                if tot_n == 0:
+                    return priors[idx]
+
+                # Strictly convex 1D regularized logistic shift: g'(x) >= l2 > 0 everywhere.
+                # Damped Newton with guaranteed bracketed bisection fallback.
+                def _grad_hess(xv: float) -> tuple[float, float]:
+                    g = l2 * xv
+                    h = l2
+                    for j in range(n_parts):
+                        if j == idx or counts[j] == 0:
+                            continue
+                        z = logits_list[j] + xv
+                        if z >= 0.0:
+                            ez = exp(-z)
+                            sig = 1.0 / (1.0 + ez)
+                        else:
+                            ez = exp(z)
+                            sig = ez / (1.0 + ez)
+                        nj = float(counts[j])
+                        g += nj * sig - masses[j]
+                        h += nj * sig * (1.0 - sig)
+                    return g, h
+
+                x = 0.0
+                g_cur = 0.0
+                for _ in range(40):
+                    g_cur, h_cur = _grad_hess(x)
+                    if abs(g_cur) < 1e-11:
+                        break
+                    step = max(-2.0, min(2.0, g_cur / h_cur))
+                    x -= step
+                    if abs(step) < 1e-12:
+                        break
+                if abs(g_cur) >= 1e-8 or not isfinite(x):
+                    lo_b, hi_b = -50.0, 50.0
+                    while _grad_hess(lo_b)[0] > 0.0:
+                        lo_b *= 2.0
+                    while _grad_hess(hi_b)[0] < 0.0:
+                        hi_b *= 2.0
+                    for _ in range(80):
+                        mid = 0.5 * (lo_b + hi_b)
+                        if _grad_hess(mid)[0] > 0.0:
+                            hi_b = mid
+                        else:
+                            lo_b = mid
+                        if hi_b - lo_b < 1e-12:
+                            break
+                    x = 0.5 * (lo_b + hi_b)
+                z_i = logits_list[idx] + x
+                return (1.0 / (1.0 + exp(-z_i))) if z_i >= 0.0 else (exp(z_i) / (1.0 + exp(z_i)))
+        else:
+            logits = np.array(logits_list)
+            design = np.ones((n_parts, 2))
             design[:, 1] = np.asarray(coords) - np.mean(coords)
 
-        def transferred_prior(idx):
-            n = np.array(counts, dtype=float)
-            s = np.array(masses, dtype=float)
-            n[idx] = s[idx] = 0
-            if not n.any():
-                return priors[idx]
+            def transferred_prior(idx):
+                n = np.array(counts, dtype=float)
+                s = np.array(masses, dtype=float)
+                n[idx] = s[idx] = 0
+                if not n.any():
+                    return priors[idx]
 
-            def objective(params):
-                eta = logits + design @ params
-                loss = n @ np.logaddexp(0.0, eta) - s @ eta + 0.5 * l2 * (params @ params)
-                grad = design.T @ (n * expit(eta) - s) + l2 * params
-                return float(loss), grad
+                def objective(params):
+                    eta = logits + design @ params
+                    loss = n @ np.logaddexp(0.0, eta) - s @ eta + 0.5 * l2 * (params @ params)
+                    grad = design.T @ (n * expit(eta) - s) + l2 * params
+                    return float(loss), grad
 
-            res = minimize(objective, x0=np.zeros(design.shape[1]), jac=True, method="BFGS")
-            if not np.isfinite(res.x).all():
-                return priors[idx]
-            return float(expit(logits[idx] + design[idx] @ res.x))
+                res = minimize(objective, x0=np.zeros(design.shape[1]), jac=True, method="BFGS")
+                if not np.isfinite(res.x).all():
+                    return priors[idx]
+                return float(expit(logits[idx] + design[idx] @ res.x))
 
         for idx, (n_b, s_b) in enumerate(zip(counts, masses, strict=True)):
             posteriors.append(
                 (prior_strength * transferred_prior(idx) + s_b) / (prior_strength + n_b)
             )
 
-    return {
+    result = {
         b_name: PartitionRateEstimate(
             partition=b_name,
             total=totals[i],
@@ -999,6 +1078,8 @@ def estimate_partition_rates(
         )
         for i, b_name in enumerate(part_names)
     }
+    state.memory["_part_rates_cache"] = (cache_key, result)
+    return result
 
 
 @dataclass(frozen=True)
@@ -1098,7 +1179,12 @@ class CrossPartitionPolicy:
         return qualifying >= contract.limit
 
     def propose_wave(self, state, catalog, contract) -> Proposal:
-        if any(
+        tier_cov = state.memory.setdefault("_xpart_tier_cov", {})
+        full_cov = tier_cov.get(self.tier)
+        if full_cov is None:
+            full_cov = all((self.tier, x) in catalog.point for x in state.candidates)
+            tier_cov[self.tier] = full_cov
+        if not full_cov and any(
             (self.tier, x) not in catalog.point
             for x, d in state.decisions.items()
             if d.source == "prior"
@@ -1108,12 +1194,17 @@ class CrossPartitionPolicy:
         if self._quota_satisfied(state, contract):
             return Proposal(reason="quota met")
 
+        decisions = state.decisions
+        requested = state.requested
+        paid = catalog.paid
+        point = catalog.point
+        avail_tol = state.available + 1e-12
+        tier = self.tier
         unjudged_by_part = {
             b_name: [
                 cid
                 for cid in self._ordered_partition_items(state, b_name)
-                if state.decisions[cid].source == "prior"
-                and catalog.point[self.tier, cid].key not in state.requested
+                if decisions[cid].source == "prior" and point[tier, cid].key not in requested
             ]
             for b_name in state.partitions
         }
@@ -1128,12 +1219,12 @@ class CrossPartitionPolicy:
             probe_actions = []
             for b_name in state.partitions:
                 observed_in_b = sum(
-                    1 for cid in state.partitions[b_name] if state.decisions[cid].source != "prior"
+                    1 for cid in state.partitions[b_name] if decisions[cid].source != "prior"
                 )
                 need = self.initial_probe_per_partition - observed_in_b
                 if need > 0:
                     for cid in unjudged_by_part[b_name][:need]:
-                        act = catalog.point[self.tier, cid]
+                        act = point[tier, cid]
                         if feas.check(act, state, catalog, contract).feasible:
                             probe_actions.append(act)
             if probe_actions:
@@ -1153,6 +1244,7 @@ class CrossPartitionPolicy:
         scored_parts = []
         r_tp, l_fp, l_fn = contract.weights
         pos_value = r_tp + l_fn
+        no_curves = not catalog.curves
         for idx, b_name in enumerate(state.partitions):
             rem = unjudged_by_part[b_name]
             if not rem:
@@ -1162,14 +1254,19 @@ class CrossPartitionPolicy:
                 1.0,
                 est.posterior_rate + self.ucb_weight / sqrt(1.0 + est.observed),
             )
-            affordable_acts = [
-                catalog.point[self.tier, cid]
-                for cid in rem
-                if feas.check(catalog.point[self.tier, cid], state, catalog, contract).feasible
-            ]
+            affordable_acts = []
+            cost_sum = 0.0
+            for cid in rem:
+                a = point[tier, cid]
+                if a.key in paid:
+                    continue
+                c_est = float(a.cost) if no_curves else catalog.estimate(a)
+                if c_est <= avail_tol:
+                    affordable_acts.append(a)
+                    cost_sum += c_est
             if not affordable_acts:
                 continue
-            avg_cost = fsum(catalog.estimate(a) for a in affordable_acts) / len(affordable_acts)
+            avg_cost = cost_sum / len(affordable_acts)
             # Expected positive yield per card-second from evaluating a candidate in partition b
             expected_step_gain = (
                 eff_rate * pos_value
