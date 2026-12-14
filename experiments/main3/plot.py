@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from experiments.main2.plot import BLUE, GOLD, GREY, INK, RED, TEAL, guide, panels, save
+from experiments.main2.plot import BLUE, GOLD, GREY, INK, RED, STYLE, TEAL, guide, panels, save
 
 RUNS_DIR = Path("runs/main3")
 DOC_FIG_DIR = Path("docs/experiments/main3/figures")
@@ -57,8 +58,8 @@ def plot_online_partition(runs_dir: Path, dest: Path) -> None:
             zorder=5 if arm == "online_utility_driven" else 3,
         )
     a.set(
-        xlabel="预算倍率 $B / C_{0.8\\mathrm{B}}$",
-        ylabel="任务等权平均效用 $U / M_{\\mathrm{target}}$",
+        xlabel="预算倍率 B / C(0.8B)",
+        ylabel="任务等权平均效用 U / M_target",
     )
     a.set_xticks([0.15, 0.30, 0.60, 1.00])
     a.grid(axis="x", color="#e3e9ef")
@@ -89,7 +90,7 @@ def plot_online_partition(runs_dir: Path, dest: Path) -> None:
         b.bar_label(bars, fmt="%.2f", padding=2, fontsize=8.0)
     guide(b, 0.0)
     b.set_xticks(x, rev_labels)
-    b.set(ylabel="$0.30\\times$ 预算下平均效用 $U / M_{\\mathrm{target}}$")
+    b.set(ylabel="0.30× 预算下平均效用 U / M_target")
     b.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=3, fontsize=8.8)
 
     save(fig, dest, "online_partition_quota")
@@ -172,10 +173,11 @@ def plot_quota_replacement_voi(runs_dir: Path, dest: Path) -> None:
         base_val = float(t_avg.loc["no_review", reg])
         deltas = t_avg[reg].to_numpy(dtype=float) - base_val
         bars = b.bar(x2 + offset, deltas, 0.34, color=col, label=lab)
-        b.bar_label(bars, fmt="%+.3f", padding=2, fontsize=7.8)
+        labels = ["" if abs(v) < 1e-9 else f"{v:+.3f}" for v in deltas]
+        b.bar_label(bars, labels=labels, padding=2, fontsize=7.6)
     guide(b, 0.0)
     b.set_xticks(x2, arm_short)
-    b.set(ylabel="相对无复核基线的效用增量 $\\Delta U / M_{\\mathrm{target}}$")
+    b.set(ylabel="相对无复核基线的效用增量 ΔU / M_target")
     b.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2, fontsize=8.8)
 
     save(fig, dest, "quota_replacement_voi")
@@ -225,12 +227,13 @@ def plot_joint_adaptation(runs_dir: Path, dest: Path) -> None:
             zorder=5 if arm == "joint_full" else 3,
         )
     a.set_xscale("log")
+    a.xaxis.set_minor_formatter(plt.NullFormatter())
     a.set_xticks(
         [0.15, 0.30, 0.60, 1.00, 2.00, 3.50], ["0.15×", "0.30×", "0.60×", "1.0×", "2.0×", "3.5×"]
     )
     a.set(
-        xlabel="预算倍率 $B / C_{0.8\\mathrm{B}}$（对数坐标）",
-        ylabel="10 题等权平均效用 $U / M_{\\mathrm{target}}$（$U_{\\mathrm{bal}}$）",
+        xlabel="预算倍率 B / C(0.8B)（对数坐标）",
+        ylabel="10 题等权平均效用 U / M_target（U_bal）",
     )
     a.grid(axis="x", color="#e3e9ef")
     a.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=3, fontsize=8.0)
@@ -263,7 +266,7 @@ def plot_joint_adaptation(runs_dir: Path, dest: Path) -> None:
     b.axvline(0.0, color=INK, lw=1.0, ls="--")
     b.set_yticks(y_pos, labs)
     b.invert_yaxis()
-    b.set(xlabel="相对 Static S0 (0.8B) 的均值效用增量 $\\Delta U / M_{\\mathrm{target}}$")
+    b.set(xlabel="相对 Static S0 (0.8B) 的均值效用增量 ΔU / M_target")
 
     save(fig, dest, "joint_wave_adaptation")
 
@@ -311,7 +314,7 @@ def plot_calibration_and_live_gpu(runs_dir: Path, dest: Path) -> None:
         a.bar_label(bars, fmt="%+.3f", padding=2, fontsize=7.6)
     guide(a, 0.0)
     a.set_xticks(x, [lb for _, lb in arms_a])
-    a.set(ylabel="相对离线冻结 Platt 的增量 $\\Delta U / M_{\\mathrm{target}}$")
+    a.set(ylabel="相对离线冻结 Platt 的增量 ΔU / M_target")
     a.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2, fontsize=8.6)
 
     # Panel B: Live GPU predicted vs measured cost scatter (primary_24 + wave_granularity_8)
@@ -319,11 +322,13 @@ def plot_calibration_and_live_gpu(runs_dir: Path, dest: Path) -> None:
         strat_meta = [
             ("live_static_s0_0p8b", GREY, "o", "Static 0.8B (W=32)"),
             ("live_unibays_two_stage_0p8b_4b", RED, "^", "UniBays 0.8B→4B"),
-            ("live_joint_batched_w32", TEAL, "D", "Joint Full (W=32)"),
+            ("live_joint_batched_w32", TEAL, "D", "Joint Full (W=32 主)"),
+            ("live_joint_w32", BLUE, "P", "Joint Full (W=32 消融)"),
             ("live_joint_w1", GOLD, "s", "Joint Full (W=1 单步)"),
         ]
-        lim = max(float(df35["predicted_cost"].max()), float(df35["measured_cost"].max())) * 1.12
-        b.plot([0, lim], [0, lim], ls="--", lw=1.2, color=GREY, zorder=1)
+        lo = 2.0
+        hi = max(float(df35["predicted_cost"].max()), float(df35["measured_cost"].max())) * 1.25
+        b.plot([lo, hi], [lo, hi], ls="--", lw=1.2, color=GREY, zorder=1)
         for st, col, mk, lab in strat_meta:
             sub = df35[df35["strategy"] == st]
             if sub.empty:
@@ -331,7 +336,7 @@ def plot_calibration_and_live_gpu(runs_dir: Path, dest: Path) -> None:
             b.scatter(
                 sub["predicted_cost"],
                 sub["measured_cost"],
-                s=48 if st == "live_joint_batched_w32" else 38,
+                s=52 if st == "live_joint_batched_w32" else 42,
                 color=col,
                 marker=mk,
                 alpha=0.88,
@@ -346,23 +351,31 @@ def plot_calibration_and_live_gpu(runs_dir: Path, dest: Path) -> None:
         )
         over_n = int(p24["actual_wallclock_overspend"].sum())
         audit_n = int(p24["audit_ok"].astype(bool).sum())
+        b.set_xscale("log")
+        b.set_yscale("log")
+        b.xaxis.set_minor_formatter(plt.NullFormatter())
+        b.yaxis.set_minor_formatter(plt.NullFormatter())
+        ticks = [2, 5, 10, 25, 50, 100, 250]
+        b.set_xticks(ticks, [str(t) for t in ticks])
+        b.set_yticks(ticks, [str(t) for t in ticks])
         b.text(
-            0.04 * lim,
-            0.90 * lim,
+            0.04,
+            0.94,
             f"主轨迹通过 audit_trace = {audit_n}/{len(p24)}\n"
             f"预测/实测总偏差 = {bias:+.1f}%\n实测超支轨迹 = {over_n}/{len(p24)}",
-            fontsize=8.8,
+            transform=b.transAxes,
+            fontsize=8.6,
             color=INK,
             va="top",
         )
         b.set(
-            xlim=(0, lim),
-            ylim=(0, lim),
-            xlabel="Catalog 预测结算卡秒",
-            ylabel="双卡实机独占墙钟结算卡秒",
+            xlim=(lo, hi),
+            ylim=(lo, hi),
+            xlabel="Catalog 预测结算卡秒（对数坐标）",
+            ylabel="双卡实机独占墙钟结算卡秒（对数坐标）",
         )
         b.grid(axis="x", color="#e3e9ef")
-        b.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2, fontsize=8.4)
+        b.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2, fontsize=8.1)
     else:
         b.text(0.5, 0.5, "待运行 3.5 双卡实机核验", ha="center", va="center", fontsize=11)
 
@@ -375,6 +388,18 @@ def main() -> None:
     parser.add_argument("--dest", type=Path, default=DOC_FIG_DIR)
     args = parser.parse_args()
 
+    plt.rcParams.update(
+        {
+            **STYLE,
+            "font.family": [
+                "DejaVu Sans",
+                "Noto Sans CJK SC",
+                "Noto Sans CJK JP",
+                "WenQuanYi Micro Hei",
+            ],
+            "axes.unicode_minus": False,
+        }
+    )
     args.dest.mkdir(parents=True, exist_ok=True)
     if (args.runs_dir / "part3_1_online_partition.csv").exists():
         plot_online_partition(args.runs_dir, args.dest)

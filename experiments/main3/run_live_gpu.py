@@ -28,7 +28,7 @@ from system.layer2.acquisition.common import MODELS
 from system.layer2.acquisition.development import Development
 from system.layer2.acquisition.live import Encoder, check_gpu_exclusive, local_executor
 from system.layer2.acquisition.snapshot import Snapshot
-from system.layer2.backends.measured import EncodedRequest, LocalDM
+from system.layer2.backends.measured import EncodedRequest, LocalDM, captured_bundle
 from system.runner import audit_trace, run
 
 from .assembly import build_arm_33, extract_run_row
@@ -342,7 +342,7 @@ def _run_one_trajectory(
     t0 = time.perf_counter()
     out_l = run(contract, pol_l, bundle, backend=backend, **kw_l)
     wall_s = time.perf_counter() - t0
-    audit_trace(out_l, bundle)
+    audit_trace(out_l, captured_bundle(bundle, out_l))
 
     row_l = extract_run_row(out_l, truth, meta, contract, audit_ok=True)
     diag = _compute_live_budget_diagnostics(out_l, bundle)
