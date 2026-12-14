@@ -22,6 +22,7 @@ import pytest
 import yaml
 
 from eval import load_e16_e17_bundle
+from experiments.main3.run_cpu import _audit_total_cap
 from system.catalog import Catalog
 from system.contracts import QueryContract
 from system.layer1.partitions import (
@@ -137,6 +138,8 @@ def test_protocol_md_19_task_supply_and_cost_table_matches_frozen_artifacts():
     snap = Path("runs/acquisition/development-v1")
     noul_csv = Path("runs/main1/audited/noul_dev_tasks.csv")
     part_manifest_path = Path("runs/main2/partitions-v1/manifest.json")
+    if not PROTOCOL_MD.is_file():
+        pytest.skip("protocol document omitted from standalone code export")
     if not (snap.exists() and noul_csv.exists() and part_manifest_path.exists()):
         pytest.skip("local frozen artifacts not available")
 
@@ -419,7 +422,9 @@ def test_real_snapshot_preflight_assembly_and_legal_certification_matrix():
             target=cell["target_mode"],
             full_domain=cell["full_domain"],
         )
-        cert = audit_frozen(out_q064_k, b_q064, spec, budget=1.00 * c08_q064)
+        cap_k = _audit_total_cap(out_q064_k.cost, c08_q064, cert_cfg["audit_budget_share"])
+        cert = audit_frozen(out_q064_k, b_q064, spec, budget=cap_k)
+        assert cert.cost <= cert_cfg["audit_budget_share"] * c08_q064 + 1e-9
         assert cert.status in {"certified", "uncertified", "violated"}
 
     out_q064_all = run(
@@ -441,7 +446,9 @@ def test_real_snapshot_preflight_assembly_and_legal_certification_matrix():
             target=cell["target_mode"],
             full_domain=cell["full_domain"],
         )
-        cert = audit_frozen(out_q064_all, b_q064, spec, budget=1.00 * c08_q064)
+        cap_all = _audit_total_cap(out_q064_all.cost, c08_q064, cert_cfg["audit_budget_share"])
+        cert = audit_frozen(out_q064_all, b_q064, spec, budget=cap_all)
+        assert cert.cost <= cert_cfg["audit_budget_share"] * c08_q064 + 1e-9
         assert cert.status in {"certified", "uncertified", "violated"}
 
     # 3. Enron entity: tight-budget OnlineCalibrationPolicy not_started record + strict fixed-4B probe

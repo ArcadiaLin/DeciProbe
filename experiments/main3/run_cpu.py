@@ -12,11 +12,12 @@ import argparse
 import hashlib
 import json
 import os
-import subprocess
+import re
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from math import isnan
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -24,6 +25,7 @@ import pandas as pd
 from scipy.stats import spearmanr
 
 from eval.metrics import frozen_proxy, paired_difference
+from eval.report import certificate_check, soft_proxy_delta
 from system.catalog import Catalog
 from system.contracts import Decision, QueryContract
 from system.layer1.partitions import (
@@ -72,44 +74,63 @@ from .priors import (
     load_config,
     load_task_bundle,
 )
+from .provenance import digest, fingerprint, git_commit
+from .validation import validate_shard
 
 OUT_DIR = Path("runs/main3")
 SHARDS_DIR = OUT_DIR / "shards"
 
 
-def _code_and_config_stamp() -> str:
-    """Short fingerprint of frozen YAML + Main 3 runner/assembly + core system files."""
-    h = hashlib.sha256()
-    for rel in (
-        "experiments/main3/development.yaml",
-        "experiments/main3/priors.py",
-        "experiments/main3/assembly.py",
-        "experiments/main3/run_cpu.py",
-        "system/layer3/policies.py",
-        "system/layer3/valuation.py",
-        "system/layer3/online.py",
-        "system/layer3/voi.py",
-    ):
-        p = Path(rel)
-        if p.exists():
-            h.update(rel.encode())
-            h.update(p.read_bytes())
-    return h.hexdigest()[:12]
+_REUSABLE = {"3_2a", "3_2b", "3_3_runs", "3_3_funnel", "3_4a"}
+_STAMP_OVERRIDES: dict[str, str] = {}
+_INPUTS: dict[str, str] = {}
+
+
+def _code_and_config_stamp(part: str) -> str:
+    if not _INPUTS:
+        _INPUTS.update(fingerprint(load_config(), "assembly", "run_cpu", "validation"))
+    family = "3_3" if part in ("3_3_runs", "3_3_funnel") else part
+    return digest([family, _INPUTS])[:12]
 
 
 def _shard_path(part: str, shard_key: str) -> Path:
-    return SHARDS_DIR / f"{part}__{_code_and_config_stamp()}" / f"{shard_key}.parquet"
+    """All writes are scoped to the current source and frozen inputs."""
+    return SHARDS_DIR / f"{part}__{_code_and_config_stamp(part)}" / f"{shard_key}.parquet"
+
+
+def _read_path(part: str, shard_key: str) -> Path:
+    current = _shard_path(part, shard_key)
+    if part not in _REUSABLE or current.exists() or part not in _STAMP_OVERRIDES:
+        return current
+    return SHARDS_DIR / f"{part}__{_STAMP_OVERRIDES[part]}" / current.name
+
+
+def _configure_reuse(items: list[str]) -> None:
+    overrides = {}
+    for item in items:
+        part, _, stamp = item.partition("=")
+        if part not in _REUSABLE or part in overrides or not re.fullmatch("[0-9a-f]{12}", stamp):
+            raise ValueError(f"Invalid --reuse-shards {item!r}. 3_4b requires current shards")
+        if not (SHARDS_DIR / f"{part}__{stamp}").is_dir():
+            raise ValueError(f"No shard directory for {item!r}")
+        overrides[part] = stamp
+    if overrides.get("3_3_runs") != overrides.get("3_3_funnel"):
+        raise ValueError("Reuse 3_3_runs and 3_3_funnel together with the same stamp")
+    _STAMP_OVERRIDES.clear()
+    _STAMP_OVERRIDES.update(overrides)
 
 
 def _save_shard(path: Path, rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp.parquet")
+    tmp = path.with_suffix(f".{os.getpid()}.tmp.parquet")
     pd.DataFrame(rows).to_parquet(tmp, index=False)
     tmp.replace(path)
 
 
-def _load_shard(path: Path) -> list[dict[str, Any]]:
-    return pd.read_parquet(path).to_dict("records")
+def _load_shard(path: Path, job: tuple) -> list[dict[str, Any]]:
+    df = pd.read_parquet(path)
+    validate_shard(df, path.parent.name.split("__")[0], job)
+    return df.to_dict("records")
 
 
 # Worker-local bundle/meta cache so each worker process loads a task JSONL at most once.
@@ -994,9 +1015,9 @@ def run_part_3_2a(
     all_rows: list[dict[str, Any]] = []
     todo_jobs: list[tuple[str, tuple]] = []
     for sk, j in jobs_with_keys:
-        sp = _shard_path("3_2a", sk)
+        sp = _read_path("3_2a", sk)
         if sp.exists():
-            all_rows.extend(_load_shard(sp))
+            all_rows.extend(_load_shard(sp, j))
         else:
             todo_jobs.append((sk, j))
 
@@ -1110,9 +1131,9 @@ def run_part_3_2b(
     all_rows: list[dict[str, Any]] = []
     todo_jobs = []
     for sk, j in jobs_with_keys:
-        sp = _shard_path("3_2b", sk)
+        sp = _read_path("3_2b", sk)
         if sp.exists():
-            all_rows.extend(_load_shard(sp))
+            all_rows.extend(_load_shard(sp, j))
         else:
             todo_jobs.append((sk, j))
 
@@ -1249,11 +1270,12 @@ def run_part_3_3(
     all_funnel: list[dict[str, Any]] = []
     todo_jobs = []
     for sk, j in jobs_with_keys:
-        sp_r = _shard_path("3_3_runs", sk)
-        sp_f = _shard_path("3_3_funnel", sk)
-        if sp_r.exists() and sp_f.exists():
-            all_rows.extend(_load_shard(sp_r))
-            all_funnel.extend(_load_shard(sp_f))
+        sp_r = _read_path("3_3_runs", sk)
+        sp_f = _read_path("3_3_funnel", sk)
+        same_version = sp_r.parent.name.split("__")[-1] == sp_f.parent.name.split("__")[-1]
+        if same_version and sp_r.exists() and sp_f.exists():
+            all_rows.extend(_load_shard(sp_r, j))
+            all_funnel.extend(_load_shard(sp_f, j))
         else:
             todo_jobs.append((sk, j))
 
@@ -1379,9 +1401,9 @@ def run_part_3_4a(
     all_rows: list[dict[str, Any]] = []
     todo_jobs = []
     for sk, j in jobs_with_keys:
-        sp = _shard_path("3_4a", sk)
+        sp = _read_path("3_4a", sk)
         if sp.exists():
-            all_rows.extend(_load_shard(sp))
+            all_rows.extend(_load_shard(sp, j))
         else:
             todo_jobs.append((sk, j))
 
@@ -1419,6 +1441,15 @@ def run_part_3_4a(
 # ---------------------------------------------------------------------------
 
 
+def _audit_total_cap(exec_cost: float, b_total: float, audit_share: float) -> float:
+    """Total-cost cap handed to `audit_frozen` under the frozen execution/audit split.
+
+    The audit owns an independent `audit_share * b_total` allowance on top of the realized
+    execution cost. Execution budget left unspent is NOT transferable to the audit.
+    """
+    return min(float(b_total), float(exec_cost) + float(audit_share) * float(b_total))
+
+
 def _run_34b_task(args: tuple) -> list[dict[str, Any]]:
     task_id, priors, cfg = args
     bundle, _truth, meta = _get_worker_task(task_id, cfg)
@@ -1427,6 +1458,9 @@ def _run_34b_task(args: tuple) -> list[dict[str, Any]]:
     delta = float(cc["delta"])
     ref_tier = str(cc["reference_tier"])
     exec_share = float(cc["execution_budget_share"])
+    audit_share = float(cc["audit_budget_share"])
+    if exec_share < 0 or audit_share < 0 or exec_share + audit_share > 1 + 1e-12:
+        raise ValueError("execution and audit budget shares must partition the query budget")
     audit_seeds = [int(s) for s in cfg["seeds"]["audit_seeds"]]
     exec_seed = int(cfg["seeds"]["bootstrap_seed"])
     weights = tuple(map(float, cfg["objectives"]["U_bal"]))
@@ -1471,10 +1505,17 @@ def _run_34b_task(args: tuple) -> list[dict[str, Any]]:
                 audit_trace(out, bundle)
 
                 ref_out, proxy_truth = full_9b_ref_by_k[k_lim]
-                true_proxy_delta = float(
+                # Each certificate target is judged against its own offline reference:
+                # hard = binary 9B proxy labels, soft = calibrated 9B probabilities.
+                hard_delta = float(
                     paired_difference(out.returned, ref_out.returned, proxy_truth.labels, weights)
                 )
+                soft_delta = float(soft_proxy_delta(out, ref_out))
+                hard_metrics = SimpleNamespace(proxy_delta=hard_delta)
+                true_proxy_delta = hard_delta
                 true_regret = max(0.0, -true_proxy_delta)
+                b_audit = audit_share * b_total
+                audit_cap = _audit_total_cap(out.cost, b_total, audit_share)
                 m_target = meta.m_star if k_lim is None else min(k_lim, meta.m_star)
 
                 eps_specs: list[tuple[str, float]] = [
@@ -1508,6 +1549,11 @@ def _run_34b_task(args: tuple) -> list[dict[str, Any]]:
                                     "cell_id": cell_id,
                                     "full_domain": True,
                                     "target_mode": "offline_exact",
+                                    "eval_target": "hard",
+                                    "audit_budget": float("nan"),
+                                    "true_hard_proxy_delta": hard_delta,
+                                    "true_soft_proxy_delta": soft_delta,
+                                    "covered": 1,
                                     "epsilon_regime": eps_reg,
                                     "epsilon": eps_val,
                                     "audit_seed": -1,
@@ -1542,10 +1588,9 @@ def _run_34b_task(args: tuple) -> list[dict[str, Any]]:
                                 target=tgt_mode,
                                 full_domain=full_dom,
                             )
-                            cert = audit_frozen(out, bundle, spec, budget=b_total)
-                            false_cert = int(
-                                cert.status == "certified" and true_proxy_delta < -eps_val - 1e-12
-                            )
+                            cert = audit_frozen(out, bundle, spec, budget=audit_cap)
+                            check = certificate_check(cert, out, ref_out, hard_metrics)
+                            cell_delta = float(check["delta"])
                             reused = sum(1 for dr in cert.draws if dr.reused)
                             rows.append(
                                 {
@@ -1561,16 +1606,21 @@ def _run_34b_task(args: tuple) -> list[dict[str, Any]]:
                                     "cell_id": cell_id,
                                     "full_domain": full_dom,
                                     "target_mode": tgt_mode,
+                                    "eval_target": tgt_mode,
+                                    "audit_budget": b_audit,
+                                    "true_hard_proxy_delta": hard_delta,
+                                    "true_soft_proxy_delta": soft_delta,
+                                    "covered": int(check["covered"]),
                                     "epsilon_regime": eps_reg,
                                     "epsilon": eps_val,
                                     "audit_seed": aseed,
                                     "status": cert.status,
                                     "reason": cert.reason,
-                                    "true_proxy_delta": true_proxy_delta,
-                                    "true_proxy_regret": true_regret,
+                                    "true_proxy_delta": cell_delta,
+                                    "true_proxy_regret": max(0.0, -cell_delta),
                                     "cert_lower": float(cert.lower),
                                     "cert_upper": float(cert.upper),
-                                    "false_certification": false_cert,
+                                    "false_certification": int(check["false_certificate"]),
                                     "audit_draws": len(cert.draws),
                                     "reused_draws": reused,
                                     "audit_cost": float(cert.cost),
@@ -1594,9 +1644,9 @@ def run_part_3_4b(
     all_rows: list[dict[str, Any]] = []
     todo_jobs = []
     for sk, j in jobs_with_keys:
-        sp = _shard_path("3_4b", sk)
+        sp = _read_path("3_4b", sk)
         if sp.exists():
-            all_rows.extend(_load_shard(sp))
+            all_rows.extend(_load_shard(sp, j))
         else:
             todo_jobs.append((sk, j))
     t0 = time.perf_counter()
@@ -1606,6 +1656,7 @@ def run_part_3_4b(
             for fut in as_completed(fut_to_sk):
                 sk = fut_to_sk[fut]
                 chunk_rows = fut.result()
+                validate_shard(pd.DataFrame(chunk_rows), "3_4b", (sk, cfg))
                 _save_shard(_shard_path("3_4b", sk), chunk_rows)
                 all_rows.extend(chunk_rows)
                 print(f"[3.4b] finished shard {sk} ({time.perf_counter() - t0:.1f}s)", flush=True)
@@ -1624,9 +1675,13 @@ def run_part_3_4b(
 # ---------------------------------------------------------------------------
 
 
-def _write_manifest(cfg: dict[str, Any], parts_run: list[str], elapsed_sec: float) -> None:
-    git_rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    yaml_sha = hashlib.sha256(Path("experiments/main3/development.yaml").read_bytes()).hexdigest()
+def _write_manifest(
+    cfg: dict[str, Any],
+    parts_run: list[str],
+    elapsed_sec: float,
+    task_filter: set[str] | None = None,
+) -> None:
+    prefixes = tuple("part" + part.replace(".", "_") + "_" for part in parts_run)
     artifacts = {}
     for name in (
         "part3_1_online_partition.csv",
@@ -1639,7 +1694,7 @@ def _write_manifest(cfg: dict[str, Any], parts_run: list[str], elapsed_sec: floa
         "part3_4b_certification.csv",
     ):
         p = OUT_DIR / name
-        if p.exists():
+        if name.startswith(prefixes) and p.exists():
             artifacts[name] = {
                 "bytes": p.stat().st_size,
                 "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
@@ -1647,18 +1702,23 @@ def _write_manifest(cfg: dict[str, Any], parts_run: list[str], elapsed_sec: floa
             }
     manifest = {
         "schema_version": cfg["schema_version"],
-        "git_commit": git_rev,
-        "config_sha256": yaml_sha,
+        "git_commit": git_commit(),
+        **_INPUTS,
         "parts_run": parts_run,
+        "task_filter": sorted(task_filter) if task_filter else None,
+        "reused_shard_stamps": dict(_STAMP_OVERRIDES),
         "elapsed_sec": round(elapsed_sec, 2),
         "artifacts": artifacts,
     }
-    (OUT_DIR / "manifest.json").write_text(
+    tmp_manifest = OUT_DIR / f"manifest.{os.getpid()}.tmp.json"
+    tmp_manifest.write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
+    tmp_manifest.replace(OUT_DIR / "manifest.json")
 
 
 def main() -> None:
+    global OUT_DIR
     parser = argparse.ArgumentParser(description="Run Main 3 CPU replay sub-experiments.")
     parser.add_argument(
         "--parts",
@@ -1668,10 +1728,26 @@ def main() -> None:
     )
     parser.add_argument("--workers", type=int, default=min(24, os.cpu_count() or 8))
     parser.add_argument("--tasks", nargs="*", default=None, help="Optional task_id subset.")
+    parser.add_argument(
+        "--reuse-shards",
+        nargs="*",
+        default=[],
+        metavar="PART=STAMP",
+        help=(
+            "Read missing shards from an existing directory (e.g. 3_4a=0123abcd4567) for a part whose rows "
+            "are unaffected by later source edits. Never allowed for 3_4b. Recorded in the manifest."
+        ),
+    )
     args = parser.parse_args()
+    try:
+        _configure_reuse(args.reuse_shards)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
     cfg = load_config()
+    _INPUTS.clear()
+    _INPUTS.update(fingerprint(cfg, "assembly", "run_cpu", "validation"))
     task_filter = set(args.tasks) if args.tasks else None
     all_19 = list(
         cfg["feature_access"]["explicit_feature_costs_injection"][
@@ -1686,13 +1762,19 @@ def main() -> None:
     )
     t_start = time.perf_counter()
 
+    priors_cache = SHARDS_DIR.parent / "cal_loto_priors.pkl"
+    OUT_DIR = SHARDS_DIR.parent
+    if task_filter:
+        OUT_DIR = OUT_DIR / "subsets" / digest(sorted(task_filter))[:12]
+        print(f"[main3-cpu] subset outputs: {OUT_DIR}", flush=True)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    priors_cache = OUT_DIR / "cal_loto_priors.pkl"
-    priors_map = build_all_cal_loto_priors(cfg, all_19, cache_path=priors_cache)
-    print(
-        f"[priors] ready for {len(priors_map)} tasks ({time.perf_counter() - t_start:.1f}s)",
-        flush=True,
-    )
+    priors_map = {}
+    if set(parts) - {"3.1", "3.4a"}:
+        priors_map = build_all_cal_loto_priors(cfg, all_19, cache_path=priors_cache)
+        print(
+            f"[priors] ready for {len(priors_map)} tasks ({time.perf_counter() - t_start:.1f}s)",
+            flush=True,
+        )
 
     if "3.1" in parts:
         run_part_3_1(cfg, workers=args.workers, task_filter=task_filter)
@@ -1707,7 +1789,7 @@ def main() -> None:
     if "3.4b" in parts:
         run_part_3_4b(cfg, priors_map, workers=args.workers, task_filter=task_filter)
 
-    _write_manifest(cfg, parts, time.perf_counter() - t_start)
+    _write_manifest(cfg, parts, time.perf_counter() - t_start, task_filter)
     print(f"[main3-cpu] completed {parts} in {time.perf_counter() - t_start:.1f}s", flush=True)
 
 

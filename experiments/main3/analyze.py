@@ -8,15 +8,17 @@ Outputs summary CSVs under `runs/main3/summary/`.
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from eval.stats import bh_with_ci, paired_cluster_bootstrap
+from eval.stats import Interval, bh_with_ci, paired_cluster_bootstrap
 
 from .priors import load_config
+from .validation import validate_certification
 
 RUNS_DIR = Path("runs/main3")
 SUMMARY_DIR = RUNS_DIR / "summary"
@@ -36,6 +38,11 @@ def _paired_contrast_table(
     seed: int = 20261213,
 ) -> pd.DataFrame:
     """Compute paired contrasts (arm - baseline_arm) with cluster bootstrap CI and BH FDR."""
+    # The minimum K can map several distinct frozen quota ratios to the same integer.
+    if "limit_ratio" in df and "limit_ratio" not in pair_keys:
+        pair_keys = [*pair_keys, "limit_ratio"]
+    if df[pair_keys].isna().any().any():
+        raise ValueError("Missing pairing key")
     rows: list[dict[str, Any]] = []
     intervals = []
 
@@ -50,57 +57,36 @@ def _paired_contrast_table(
             if group_cols
             else {}
         )
-        # First average across execution seeds per (task, budget, limit, objective, ...)
-        seed_agg_cols = [c for c in pair_keys if c != "seed"]
-        base_df = (
-            sub[sub[arm_col] == baseline_arm]
-            .groupby(seed_agg_cols, as_index=False)[
-                [
-                    metric_col,
-                    "utility_per_labeled_item",
-                    "utility",
-                    "cost",
-                    "quota_recall",
-                    "full_recall",
-                    "precision",
-                ]
-            ]
-            .mean(numeric_only=True)
-        )
-        base_sd = (
-            sub[sub[arm_col] == baseline_arm]
-            .groupby(seed_agg_cols, as_index=False)[metric_col]
-            .std(ddof=1)
-            .rename(columns={metric_col: "base_seed_sd"})
-        )
-        base_df = base_df.merge(base_sd, on=seed_agg_cols, how="left")
-
+        metrics = [metric_col, "utility_per_labeled_item", "utility", "cost", "quota_recall"]
+        cell_keys = [key for key in pair_keys if key != "seed"]
+        base = sub.loc[sub[arm_col] == baseline_arm, [*pair_keys, *metrics]]
         for arm in compare_arms:
             if arm == baseline_arm:
                 continue
-            a_sub = sub[sub[arm_col] == arm]
-            if a_sub.empty or base_df.empty:
-                continue
-            arm_df = a_sub.groupby(seed_agg_cols, as_index=False)[
-                [
-                    metric_col,
-                    "utility_per_labeled_item",
-                    "utility",
-                    "cost",
-                    "quota_recall",
-                    "full_recall",
-                    "precision",
-                ]
-            ].mean(numeric_only=True)
-            arm_sd = (
-                a_sub.groupby(seed_agg_cols, as_index=False)[metric_col]
-                .std(ddof=1)
-                .rename(columns={metric_col: "arm_seed_sd"})
+            other = sub.loc[sub[arm_col] == arm, [*pair_keys, *metrics]]
+            pairs = other.merge(
+                base,
+                on=pair_keys,
+                how="outer",
+                validate="one_to_one",
+                indicator=True,
+                suffixes=("_arm", "_base"),
             )
-            arm_df = arm_df.merge(arm_sd, on=seed_agg_cols, how="left")
-            merged = arm_df.merge(base_df, on=seed_agg_cols, suffixes=("_arm", "_base"))
-            if merged.empty:
-                continue
+            if pairs.empty or not pairs["_merge"].eq("both").all():
+                raise ValueError(f"Unpaired runs for {arm} vs {baseline_arm} in {g_dict}")
+            if not np.isfinite(pairs[[f"{metric_col}_arm", f"{metric_col}_base"]]).all().all():
+                raise ValueError(f"Missing primary utility for {arm} vs {baseline_arm}")
+            pairs["difference"] = pairs[f"{metric_col}_arm"] - pairs[f"{metric_col}_base"]
+            # Compute both means and dispersion on exactly the same paired execution seeds.
+            merged = pairs.groupby(cell_keys, as_index=False).agg(
+                **{
+                    f"{m}_{side}": (f"{m}_{side}", "mean")
+                    for m in metrics
+                    for side in ("arm", "base")
+                },
+                arm_seed_sd=(f"{metric_col}_arm", "std"),
+                paired_seed_sd=("difference", "std"),
+            )
 
             # Equal-weight across tasks by averaging per task first when multiple budget/limit cells exist
             by_task = merged.groupby(cluster_col, as_index=False)[
@@ -116,6 +102,7 @@ def _paired_contrast_table(
                     "quota_recall_arm",
                     "quota_recall_base",
                     "arm_seed_sd",
+                    "paired_seed_sd",
                 ]
             ].mean(numeric_only=True)
             diff_u = (
@@ -146,6 +133,7 @@ def _paired_contrast_table(
                     "ci_high": iv.high,
                     "p_value": iv.p,
                     "mean_seed_sd": float(by_task["arm_seed_sd"].mean()),
+                    "mean_paired_seed_sd": float(by_task["paired_seed_sd"].mean()),
                     "delta_u_per_labeled": float(
                         (
                             by_task["utility_per_labeled_item_arm"]
@@ -167,11 +155,46 @@ def _paired_contrast_table(
 
     out = pd.DataFrame(rows)
     if not out.empty:
-        out["bh_significant"] = bh_with_ci(intervals, alpha=0.05)
+        out["bh_significant_within_table"] = bh_with_ci(intervals, alpha=0.05)
     return out
 
 
-def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
+def _family_bh(tables: list[pd.DataFrame], alpha: float = 0.05) -> list[pd.DataFrame]:
+    """Frozen multiple testing: one Benjamini-Hochberg family per sub-experiment.
+
+    Every contrast of a sub-experiment enters the same family, whichever summary table reports
+    it. `bh_significant_within_table` keeps the narrower per-table correction for reference.
+    """
+    intervals = [
+        Interval(float(r.delta_u_per_m), float(r.ci_low), float(r.ci_high), float(r.p_value), 0)
+        for t in tables
+        for r in t.itertuples()
+    ]
+    flags = iter(bh_with_ci(intervals, alpha=alpha) if intervals else [])
+    out = []
+    for t in tables:
+        t = t.copy()
+        if not t.empty:
+            t["bh_significant"] = [next(flags) for _ in range(len(t))]
+        out.append(t)
+    return out
+
+
+def _read_paired_runs(path: Path, cfg: dict[str, Any]) -> pd.DataFrame:
+    df = pd.read_csv(path)
+    keys = ["task_id", "budget_mult", "limit_ratio", "limit_k", "objective", "arm"]
+    if "target_tier" in df:
+        keys.append("target_tier")
+    seeds = cfg["seeds"]["execution_seeds"]
+    if df.empty or df[[*keys, "seed"]].isna().any().any() or not df.seed.isin(seeds).all():
+        raise ValueError(f"{path}: missing keys or unexpected execution seed")
+    if df.duplicated([*keys, "seed"]).any() or not df.groupby(keys).size().eq(len(seeds)).all():
+        raise ValueError(f"{path}: expected each frozen execution seed once per cell")
+    return df
+
+
+def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path | None = None) -> None:
+    out_dir = out_dir or runs_dir / "summary"
     cfg = load_config()
     n_boot = int(cfg["seeds"]["bootstrap_replicates"])
     boot_seed = int(cfg["seeds"]["bootstrap_seed"])
@@ -180,7 +203,7 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
     # --- 3.1 Online Partition ---
     p31 = runs_dir / "part3_1_online_partition.csv"
     if p31.exists():
-        df31 = pd.read_csv(p31)
+        df31 = _read_paired_runs(p31, cfg)
         primary_groups = {"external_complete", "semceb_entity_split", "semceb_transfer"}
         df31_prim = df31[df31["task_group"].isin(primary_groups)].copy()
         df31_prim["query_regime"] = np.where(df31_prim["limit_k"] < 0, "exhaustive", "finite_quota")
@@ -203,8 +226,6 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
             n_boot=n_boot,
             seed=boot_seed,
         )
-        c31.to_csv(out_dir / "summary_3_1_contrasts.csv", index=False)
-
         c31_u_vs_c = _paired_contrast_table(
             df31_prim,
             arm_col="arm",
@@ -215,6 +236,8 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
             n_boot=n_boot,
             seed=boot_seed,
         )
+        c31, c31_u_vs_c = _family_bh([c31, c31_u_vs_c])
+        c31.to_csv(out_dir / "summary_3_1_contrasts.csv", index=False)
         c31_u_vs_c.to_csv(out_dir / "summary_3_1_utility_vs_cost.csv", index=False)
 
         # Selection frequency & feature state summary
@@ -224,7 +247,7 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
                     ["online_cost_driven", "online_utility_driven", "full_feature_info_control"]
                 )
             ]
-            .groupby(["arm", "query_regime", "selected_partition"], as_index=False)
+            .groupby(["arm", "query_regime", "selected_partition"], as_index=False, dropna=False)
             .agg(
                 runs=("task_id", "count"),
                 mean_sample_fee=("sample_feature_fee", "mean"),
@@ -282,7 +305,7 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
     # --- 3.2b Five-Arm Quota Replacement Ladder ---
     p32b = runs_dir / "part3_2b_quota_escalation.csv"
     if p32b.exists():
-        df32b = pd.read_csv(p32b)
+        df32b = _read_paired_runs(p32b, cfg)
         df32b["query_regime"] = np.where(df32b["limit_k"] < 0, "exhaustive", "finite_quota")
 
         # Adjacent ladder step contrasts (isolating each single mechanism!)
@@ -307,7 +330,7 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
                 seed=boot_seed,
             )
             ladder_dfs.append(t_df)
-        pd.concat(ladder_dfs, ignore_index=True).to_csv(
+        pd.concat(_family_bh(ladder_dfs), ignore_index=True).to_csv(
             out_dir / "summary_3_2b_ladder_contrasts.csv", index=False
         )
 
@@ -324,7 +347,7 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
     # --- 3.3 Joint Wave Adaptation & Group Funnel ---
     p33 = runs_dir / "part3_3_joint_adaptation.csv"
     if p33.exists():
-        df33 = pd.read_csv(p33)
+        df33 = _read_paired_runs(p33, cfg)
         df33["query_regime"] = np.where(df33["limit_k"] < 0, "exhaustive", "finite_quota")
         all_other_arms = [a for a in sorted(df33["arm"].unique()) if a != "static_s0_0p8b"]
         c33 = _paired_contrast_table(
@@ -337,8 +360,6 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
             n_boot=n_boot,
             seed=boot_seed,
         )
-        c33.to_csv(out_dir / "summary_3_3_vs_static0p8b.csv", index=False)
-
         # Key joint ablation contrasts vs joint_s0_only and unibays_two_stage
         abl_dfs = []
         for base_a in (
@@ -358,9 +379,6 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
                 seed=boot_seed,
             )
             abl_dfs.append(t_df)
-        pd.concat(abl_dfs, ignore_index=True).to_csv(
-            out_dir / "summary_3_3_joint_ablations.csv", index=False
-        )
 
         # Prior sensitivity summary
         ps_df = _paired_contrast_table(
@@ -372,6 +390,11 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
             pair_keys=["task_id", "budget_mult", "limit_k", "objective", "seed"],
             n_boot=n_boot,
             seed=boot_seed,
+        )
+        c33, ps_df, *abl_dfs = _family_bh([c33, ps_df, *abl_dfs])
+        c33.to_csv(out_dir / "summary_3_3_vs_static0p8b.csv", index=False)
+        pd.concat(abl_dfs, ignore_index=True).to_csv(
+            out_dir / "summary_3_3_joint_ablations.csv", index=False
         )
         ps_df.to_csv(out_dir / "summary_3_3_prior_sensitivity.csv", index=False)
 
@@ -394,7 +417,7 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
     # --- 3.4a Paid Online Calibration ---
     p34a = runs_dir / "part3_4a_paid_calibration.csv"
     if p34a.exists():
-        df34a = pd.read_csv(p34a)
+        df34a = _read_paired_runs(p34a, cfg)
         df34a["domain_split"] = np.where(
             df34a["task_group"] == "semceb_transfer", "semceb_transfer", "external_complete"
         )
@@ -414,7 +437,6 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
             n_boot=n_boot,
             seed=boot_seed,
         )
-        c34a_vs_frozen.to_csv(out_dir / "summary_3_4a_vs_frozen.csv", index=False)
 
         # Pure calibration update gain: paid_ipw_platt_m vs paid_probe_only_m
         pure_dfs = []
@@ -438,6 +460,8 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
                     seed=boot_seed,
                 )
             )
+        c34a_vs_frozen, *pure_dfs = _family_bh([c34a_vs_frozen, *pure_dfs])
+        c34a_vs_frozen.to_csv(out_dir / "summary_3_4a_vs_frozen.csv", index=False)
         pd.concat(pure_dfs, ignore_index=True).to_csv(
             out_dir / "summary_3_4a_pure_calibration_gain.csv", index=False
         )
@@ -461,8 +485,22 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
     p34b = runs_dir / "part3_4b_certification.csv"
     if p34b.exists():
         df34b = pd.read_csv(p34b)
+        manifest = runs_dir / "manifest.json"
+        selected = (
+            json.loads(manifest.read_text()).get("task_filter") if manifest.exists() else None
+        )
+        tasks = [t for t in cfg["certificate"]["tasks"] if not selected or t in selected]
+        validate_certification(df34b, cfg, tasks=tasks)
+        primary = df34b[df34b["epsilon_regime"] == "online_m_star_free"]
+        offline = primary[primary["audit_seed"] == -1]
+        offline.groupby(["query_type", "limit_k", "budget_mult"], as_index=False).agg(
+            runs=("task_id", "count"),
+            within_eps_rate=("status", lambda s: float((s == "true_within_eps").mean())),
+            mean_true_regret=("true_proxy_regret", "mean"),
+            mean_full_reference_cost=("audit_cost", "mean"),
+        ).to_csv(out_dir / "summary_3_4b_offline_reference.csv", index=False)
         s34b = (
-            df34b[df34b["epsilon_regime"] == "online_m_star_free"]
+            primary[primary["audit_seed"] >= 0]
             .groupby(["query_type", "limit_k", "cell_id", "budget_mult"], as_index=False)
             .agg(
                 runs=("task_id", "count"),
@@ -470,6 +508,7 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
                 violated_rate=("status", lambda s: float((s == "violated").mean())),
                 uncertified_rate=("status", lambda s: float((s == "uncertified").mean())),
                 false_cert_count=("false_certification", "sum"),
+                coverage_rate=("covered", "mean"),
                 mean_audit_draws=("audit_draws", "mean"),
                 mean_reused_draws=("reused_draws", "mean"),
                 mean_audit_cost=("audit_cost", "mean"),
@@ -495,7 +534,9 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
             mean_pred_vs_meas_bias_pct=("pred_vs_meas_bias_pct", "mean"),
             mean_wall_clock_sec=("wall_clock_sec", "mean"),
             mean_dm_wall_sec=("dm_exclusive_wall_sec", "mean"),
+            mean_scheduler_wall_sec=("scheduler_wall_sec", "mean"),
             mean_scheduler_cpu_sec=("scheduler_cpu_sec", "mean"),
+            mean_scheduler_wall_share=("scheduler_wall_share", "mean"),
             mean_live_u_per_m=("utility_per_target_positive", "mean"),
             mean_replay_u_per_m=("replay_utility_per_target", "mean"),
             mean_abs_u_diff=("live_minus_replay_u_per_target", lambda s: float(np.mean(np.abs(s)))),
@@ -508,7 +549,7 @@ def analyze_all(runs_dir: Path = RUNS_DIR, out_dir: Path = SUMMARY_DIR) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze Main 3 CSV outputs.")
     parser.add_argument("--runs-dir", type=Path, default=RUNS_DIR)
-    parser.add_argument("--out-dir", type=Path, default=SUMMARY_DIR)
+    parser.add_argument("--out-dir", type=Path, help="Defaults to RUNS_DIR/summary")
     args = parser.parse_args()
     analyze_all(args.runs_dir, args.out_dir)
 

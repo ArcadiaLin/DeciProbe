@@ -345,10 +345,12 @@ def plot_calibration_and_live_gpu(runs_dir: Path, dest: Path) -> None:
             * 100.0
         )
         over_n = int(p24["actual_wallclock_overspend"].sum())
+        audit_n = int(p24["audit_ok"].astype(bool).sum())
         b.text(
             0.04 * lim,
             0.90 * lim,
-            f"24 主轨迹全部通过 audit_trace\n预测/实测总偏差 = {bias:+.1f}%\n实测超支轨迹 = {over_n}/24",
+            f"主轨迹通过 audit_trace = {audit_n}/{len(p24)}\n"
+            f"预测/实测总偏差 = {bias:+.1f}%\n实测超支轨迹 = {over_n}/{len(p24)}",
             fontsize=8.8,
             color=INK,
             va="top",

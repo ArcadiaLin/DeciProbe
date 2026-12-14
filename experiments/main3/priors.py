@@ -12,6 +12,7 @@ Strictly enforces zero test-label leakage for all `cal_loto` priors:
 from __future__ import annotations
 
 import json
+import os
 import pickle
 from dataclasses import dataclass
 from math import fsum
@@ -37,6 +38,8 @@ from system.layer3.voi import (
     GroupRiskStats,
 )
 from system.runner import run
+
+from .provenance import digest, fingerprint
 
 DEV_YAML = Path("experiments/main3/development.yaml")
 
@@ -441,11 +444,19 @@ def build_all_cal_loto_priors(
     cache_path: Path | None = None,
 ) -> dict[str, CalLotoPriors]:
     """Fit and optionally cache cal/LOTO priors for every task (zero test-label leakage)."""
+    stamp = digest(fingerprint(cfg)) if cache_path is not None else None
     if cache_path is not None and cache_path.exists():
         with cache_path.open("rb") as f:
             cached = pickle.load(f)
-        if set(tasks) <= set(cached):
-            return cached
+        # A cache without a matching stamp (including the legacy bare dict) was fitted by other
+        # code or another frozen YAML: refit instead of silently mixing versions.
+        if (
+            isinstance(cached, dict)
+            and cached.get("__stamp__") == stamp
+            and set(tasks) <= set(cached["priors"])
+        ):
+            return cached["priors"]
+        print(f"[priors] cache {cache_path} is stale or incomplete; refitting", flush=True)
 
     cal_pool: dict[str, tuple[object, object]] = {}
     needed_cal = set(SEMCEB_CAL_TASKS) | set(GROUP_CAL_TASKS) | (set(tasks) & TASKS_WITH_OWN_CAL)
@@ -522,8 +533,10 @@ def build_all_cal_loto_priors(
 
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        with cache_path.open("wb") as f:
-            pickle.dump(priors_by_task, f)
+        tmp_path = cache_path.with_suffix(f".{os.getpid()}.tmp.pkl")
+        with tmp_path.open("wb") as f:
+            pickle.dump({"__stamp__": stamp, "priors": priors_by_task}, f)
+        tmp_path.replace(cache_path)
         summary_path = cache_path.with_suffix(".summary.json")
         summary_payload = {
             tid: {
@@ -546,7 +559,9 @@ def build_all_cal_loto_priors(
             }
             for tid, p in sorted(priors_by_task.items())
         }
-        summary_path.write_text(json.dumps(summary_payload, indent=2) + "\n", encoding="utf-8")
+        tmp_summary = summary_path.with_suffix(f".{os.getpid()}.tmp.json")
+        tmp_summary.write_text(json.dumps(summary_payload, indent=2) + "\n", encoding="utf-8")
+        tmp_summary.replace(summary_path)
 
     return priors_by_task
 

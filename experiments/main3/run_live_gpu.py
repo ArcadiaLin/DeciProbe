@@ -10,6 +10,7 @@ stops/removes all project containers in `finally`, and verifies GPU 0/1 memory r
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -37,6 +38,7 @@ from .priors import (
     load_config,
     load_task_bundle,
 )
+from .provenance import digest, fingerprint, git_commit
 
 OUT_DIR = Path("runs/main3")
 
@@ -141,36 +143,138 @@ def _verify_gpu_released(gpus: list[int]) -> list[dict[str, Any]]:
     return status
 
 
-class _TimedPolicyWrapper:
-    """Measure pure Layer 3 CPU scheduling/valuation time without altering policy behavior."""
+class _SchedulerTimer:
+    """Accumulates Layer 3 scheduling/valuation time of one policy instance.
 
-    def __init__(self, inner: Any) -> None:
-        self._inner = inner
-        self.scheduler_cpu_sec: float = 0.0
+    `wall_sec` is elapsed time (`time.perf_counter`): the query latency the scheduler occupies,
+    including any wait for the interpreter while DM client threads are still winding down.
+    `cpu_sec` is CPU time of the calling thread (`time.thread_time`): the scheduler's own compute.
+    """
+
+    def __init__(self) -> None:
+        self.wall_sec: float = 0.0
+        self.cpu_sec: float = 0.0
         self.propose_calls: int = 0
+        self._depth: int = 0
 
-    def prepare(self, state, catalog, contract):
-        if hasattr(self._inner, "prepare"):
-            t0 = time.perf_counter()
-            res = self._inner.prepare(state, catalog, contract)
-            self.scheduler_cpu_sec += time.perf_counter() - t0
-            return res
-        return None
+    def timed(self, fn, *, count: bool = False):
+        timer = self
 
-    def propose_wave(self, state, catalog, contract):
-        t0 = time.perf_counter()
-        res = self._inner.propose_wave(state, catalog, contract)
-        self.scheduler_cpu_sec += time.perf_counter() - t0
-        self.propose_calls += 1
-        return res
+        @functools.wraps(fn)
+        def wrapper(policy, *args, **kwargs):
+            if timer._depth:  # self-recursive hook: the outermost call already covers it
+                return fn(policy, *args, **kwargs)
+            timer._depth += 1
+            w0 = time.perf_counter()
+            c0 = time.thread_time()
+            try:
+                return fn(policy, *args, **kwargs)
+            finally:
+                timer.cpu_sec += time.thread_time() - c0
+                timer.wall_sec += time.perf_counter() - w0
+                timer._depth -= 1
+                timer.propose_calls += int(count)
 
-    def after_wave(self, state, catalog, contract):
-        if hasattr(self._inner, "after_wave"):
-            t0 = time.perf_counter()
-            res = self._inner.after_wave(state, catalog, contract)
-            self.scheduler_cpu_sec += time.perf_counter() - t0
-            return res
-        return None
+        return wrapper
+
+
+_SCHEDULER_HOOKS = ("prepare", "propose_wave", "after_wave")
+
+
+def _instrument_policy(policy: Any) -> _SchedulerTimer:
+    """Time the scheduler hooks of `policy` in place without changing what the runner sees.
+
+    The instance is re-classed to a same-named subclass whose hooks are timed, so `isinstance`
+    dispatch in the runner/controls and the recorded component description stay identical to
+    the uninstrumented policy (a delegating wrapper object would change both).
+    """
+    base = type(policy)
+    timer = _SchedulerTimer()
+    namespace: dict[str, Any] = {"__slots__": ()}
+    for name in _SCHEDULER_HOOKS:
+        fn = getattr(base, name, None)
+        if fn is not None:
+            namespace[name] = timer.timed(fn, count=name == "propose_wave")
+    timed_cls = type(base.__name__, (base,), namespace)
+    timed_cls.__qualname__ = base.__qualname__
+    timed_cls.__module__ = base.__module__
+    object.__setattr__(policy, "__class__", timed_cls)
+    return timer
+
+
+def _live_jobs(cfg):
+    lv = cfg["live_gpu_verification"]
+    tasks = {w["task"]: w for w in lv["workload_slice"]}
+    for tid, w in tasks.items():
+        for k in w["limits"]:
+            for name in lv["strategies"]:
+                arm = cfg["arms"][name]
+                yield {
+                    "group_label": "primary_24",
+                    "strategy_name": name,
+                    "base_arm": arm["base_arm"],
+                    "active_tiers": tuple(arm["active_tiers"]),
+                    "max_w": int(arm.get("max_actions_per_wave", 32)),
+                    "task_id": tid,
+                    "b_mult": float(w["budget_mult"]),
+                    "limit_k": k,
+                }
+    ablation = lv["wave_granularity_ablation"]
+    for tid in ablation["tasks"]:
+        for k in tasks[tid]["limits"]:
+            for mw in ablation["max_actions_per_wave"]:
+                yield {
+                    "group_label": "wave_granularity_8",
+                    "strategy_name": f"live_joint_w{mw}",
+                    "base_arm": "joint_full",
+                    "active_tiers": tuple(lv["endpoints"]),
+                    "max_w": int(mw),
+                    "task_id": tid,
+                    "b_mult": float(tasks[tid]["budget_mult"]),
+                    "limit_k": k,
+                }
+
+
+def _checkpoint_rows(rows, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp.csv")
+    pd.DataFrame(rows).to_csv(tmp, index=False)
+    tmp.replace(path)
+
+
+def _resume_live(path, jobs, lv):
+    """Only a fully validated prefix of this frozen execution order can be resumed."""
+    if not path.exists():
+        return []
+    rows = pd.read_csv(path).to_dict("records")
+    if not rows or len(rows) > len(jobs):
+        raise ValueError(f"Unexpected live checkpoint length: {path}")
+    for row, job in zip(rows, jobs):
+        expected = {
+            "run_group": job["group_label"],
+            "strategy": job["strategy_name"],
+            "task_id": job["task_id"],
+            "base_arm": job["base_arm"],
+            "max_actions_per_wave": job["max_w"],
+            "budget_mult": job["b_mult"],
+            "limit_k": -1 if job["limit_k"] is None else job["limit_k"],
+            "objective": lv["objective"],
+            "seed": lv["execution_seed"],
+            "audit_ok": True,
+        }
+        if any(row.get(k) != v for k, v in expected.items()) or any(
+            pd.isna(row.get(k))
+            for k in (
+                "scheduler_cpu_sec",
+                "scheduler_wall_sec",
+                "measured_cost",
+                "predicted_cost",
+                "wall_clock_sec",
+                "utility_per_target_positive",
+            )
+        ):
+            raise ValueError(f"Invalid or out-of-order live checkpoint: {path}")
+    return rows
 
 
 def _run_one_trajectory(
@@ -234,17 +338,19 @@ def _run_one_trajectory(
     )
     live_ports = {t: ports[t] for t in active_tiers}
     backend = LocalDM(requests, live_ports, concurrency=concurrency)
-    timed_pol_l = _TimedPolicyWrapper(pol_l)
+    timer = _instrument_policy(pol_l)
     t0 = time.perf_counter()
-    out_l = run(contract, timed_pol_l, bundle, backend=backend, **kw_l)
+    out_l = run(contract, pol_l, bundle, backend=backend, **kw_l)
     wall_s = time.perf_counter() - t0
     audit_trace(out_l, bundle)
 
     row_l = extract_run_row(out_l, truth, meta, contract, audit_ok=True)
     diag = _compute_live_budget_diagnostics(out_l, bundle)
+    # Wall-clock decomposition: wall = DM execution + scheduler + remaining runner bookkeeping.
     dm_wall_s = float(fsum(seg[3] for seg in backend.segments))
-    sched_cpu_s = float(timed_pol_l.scheduler_cpu_sec)
-    runner_cpu_s = max(0.0, wall_s - dm_wall_s - sched_cpu_s)
+    sched_wall_s = float(timer.wall_sec)
+    sched_cpu_s = float(timer.cpu_sec)
+    runner_wall_s = max(0.0, wall_s - dm_wall_s - sched_wall_s)
 
     row_l.update(diag)
     row_l.update(
@@ -262,9 +368,11 @@ def _run_one_trajectory(
         seed=seed,
         wall_clock_sec=wall_s,
         dm_exclusive_wall_sec=dm_wall_s,
+        scheduler_wall_sec=sched_wall_s,
         scheduler_cpu_sec=sched_cpu_s,
-        runner_overhead_cpu_sec=runner_cpu_s,
-        propose_calls=timed_pol_l.propose_calls,
+        scheduler_wall_share=sched_wall_s / wall_s if wall_s > 0 else 0.0,
+        runner_overhead_wall_sec=runner_wall_s,
+        propose_calls=timer.propose_calls,
         segments_count=len(backend.segments),
         replay_cost=float(row_r["cost"]),
         replay_utility=float(row_r["utility"]),
@@ -289,6 +397,34 @@ def main() -> None:
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
     cfg = load_config()
     lv = cfg["live_gpu_verification"]
+    inputs = fingerprint(cfg, "assembly", "run_live_gpu")
+    jobs = list(_live_jobs(cfg))
+    checkpoint = OUT_DIR / "checkpoints" / digest(inputs) / "part3_5_live_gpu.partial.csv"
+    rows = [] if args.dry_encode_only else _resume_live(checkpoint, jobs, lv)
+    resumed = len(rows)
+    gpus_used = [int(ep["gpu"]) for ep in lv["endpoints"].values()]
+    pilot_path = checkpoint.with_name("pilot.json")
+    if resumed == len(jobs):
+        final = OUT_DIR / "part3_5_live_gpu.csv"
+        manifest_path = OUT_DIR / "live_gpu_manifest.json"
+        if final.exists() and manifest_path.exists():
+            manifest = json.loads(manifest_path.read_text())
+            if (
+                all(manifest.get(k) == v for k, v in inputs.items())
+                and manifest["csv_sha256"] == hashlib.sha256(final.read_bytes()).hexdigest()
+                and final.read_bytes() == checkpoint.read_bytes()
+            ):
+                print(f"[3.5] all {resumed} trajectories already complete")
+                return
+        _finish_live(
+            rows,
+            inputs,
+            resumed,
+            json.loads(pilot_path.read_text()),
+            _verify_gpu_released(gpus_used),
+            0.0,
+        )
+        return
     snap_path = Path(cfg["inputs"]["snapshot"])
     snap = Snapshot(snap_path)
     dev = Development(Path("runs"), snap.meta["inventory"])
@@ -300,7 +436,7 @@ def main() -> None:
     )
     priors_map = build_all_cal_loto_priors(cfg, all_19, cache_path=OUT_DIR / "cal_loto_priors.pkl")
 
-    active_tiers_all = ("tdec_0p8b", "tdec_4b")
+    active_tiers_all = tuple(lv["endpoints"])
     model_root = Path(lv["model_root"])
     encoders = {
         t: Encoder((model_root / f"T-Decision-1-{MODELS[t]}").resolve()) for t in active_tiers_all
@@ -319,7 +455,9 @@ def main() -> None:
     cached_enc: dict[str, dict[str, EncodedRequest]] = {}
     if enc_cache_path.exists():
         with enc_cache_path.open("rb") as f:
-            cached_enc = pickle.load(f)
+            cached = pickle.load(f)
+            if cached.get("inputs") == inputs:
+                cached_enc = cached["requests"]
     cache_dirty = False
     for w_item in workload:
         tid = str(w_item["task"])
@@ -346,15 +484,16 @@ def main() -> None:
         )
     if cache_dirty:
         OUT_DIR.mkdir(parents=True, exist_ok=True)
-        with enc_cache_path.open("wb") as f:
-            pickle.dump(cached_enc, f)
+        temp = enc_cache_path.with_suffix(".tmp.pkl")
+        with temp.open("wb") as f:
+            pickle.dump({"inputs": inputs, "requests": cached_enc}, f)
+        temp.replace(enc_cache_path)
     print(f"[3.5-encode] all 4 tasks encoded in {time.perf_counter() - t_enc0:.1f}s", flush=True)
 
     if args.dry_encode_only:
         return
 
     endpoints = lv["endpoints"]
-    gpus_used = [int(endpoints[t]["gpu"]) for t in active_tiers_all]
     ports = {t: int(endpoints[t]["port"]) for t in active_tiers_all}
     concurrency = int(lv["concurrency"])
     seed = int(lv["execution_seed"])
@@ -363,8 +502,7 @@ def main() -> None:
     for g in gpus_used:
         check_gpu_exclusive(g)
 
-    rows: list[dict[str, Any]] = []
-    pilot_info: dict[str, Any] = {}
+    print(f"[3.5] resuming {resumed}/{len(jobs)} trajectories", flush=True)
     t_live0 = time.perf_counter()
 
     try:
@@ -423,109 +561,61 @@ def main() -> None:
             }
             print(f"[3.5-pilot] {pilot_info}", flush=True)
 
-            # 2. 24 primary live trajectories (4 tasks x 2 limits x 3 strategies)
-            for w_item in workload:
-                tid = str(w_item["task"])
-                b_mult = float(w_item["budget_mult"])
-                for raw_lim in w_item["limits"]:
-                    k_lim = None if raw_lim is None else int(raw_lim)
-                    for strat_name in lv["strategies"]:
-                        s_cfg = cfg["arms"][strat_name]
-                        base_arm = str(s_cfg["base_arm"])
-                        s_tiers = tuple(str(t) for t in s_cfg["active_tiers"])
-                        s_max_w = int(s_cfg.get("max_actions_per_wave", 32))
-                        r = _run_one_trajectory(
-                            group_label="primary_24",
-                            strategy_name=strat_name,
-                            base_arm=base_arm,
-                            active_tiers=s_tiers,
-                            max_w=s_max_w,
-                            task_id=tid,
-                            b_mult=b_mult,
-                            limit_k=k_lim,
-                            bundle=bundles[tid],
-                            truth=truths[tid],
-                            meta=metas[tid],
-                            priors=priors_map[tid],
-                            cfg=cfg,
-                            requests=encoded_by_task[tid],
-                            ports=ports,
-                            concurrency=concurrency,
-                            seed=seed,
-                            obj_name=obj_name,
-                        )
-                        rows.append(r)
-                        print(
-                            f"[3.5-primary] {len(rows):2d}/24 {tid:16s} {r['limit_label']:10s} "
-                            f"{strat_name:30s} meas={r['measured_cost']:6.2f}s pred={r['predicted_cost']:6.2f}s "
-                            f"B={r['budget']:6.2f}s wall={r['wall_clock_sec']:6.2f}s "
-                            f"U/Mt={r['utility_per_target_positive']:+.3f} (rep={r['replay_utility_per_target']:+.3f})",
-                            flush=True,
-                        )
-
-            # 3. +8 wave-granularity ablation trajectories (enron_entity, semceb_Q064 x 2 limits x W in {1, 32})
-            w_abl = lv["wave_granularity_ablation"]
-            ab_count = 0
-            for tid in w_abl["tasks"]:
-                w_item = next(w for w in workload if w["task"] == tid)
-                b_mult = float(w_item["budget_mult"])
-                for raw_lim in w_item["limits"]:
-                    k_lim = None if raw_lim is None else int(raw_lim)
-                    for mw in w_abl["max_actions_per_wave"]:
-                        ab_count += 1
-                        r = _run_one_trajectory(
-                            group_label="wave_granularity_8",
-                            strategy_name=f"live_joint_w{int(mw)}",
-                            base_arm="joint_full",
-                            active_tiers=active_tiers_all,
-                            max_w=int(mw),
-                            task_id=tid,
-                            b_mult=b_mult,
-                            limit_k=k_lim,
-                            bundle=bundles[tid],
-                            truth=truths[tid],
-                            meta=metas[tid],
-                            priors=priors_map[tid],
-                            cfg=cfg,
-                            requests=encoded_by_task[tid],
-                            ports=ports,
-                            concurrency=concurrency,
-                            seed=seed,
-                            obj_name=obj_name,
-                        )
-                        rows.append(r)
-                        print(
-                            f"[3.5-wave] {ab_count}/8 {tid:16s} {r['limit_label']:10s} W={int(mw):2d} "
-                            f"meas={r['measured_cost']:6.2f}s pred={r['predicted_cost']:6.2f}s "
-                            f"wall={r['wall_clock_sec']:6.2f}s waves={r['waves']:4d} "
-                            f"U/Mt={r['utility_per_target_positive']:+.3f}",
-                            flush=True,
-                        )
+            checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            pilot_path.write_text(json.dumps(pilot_info), encoding="utf-8")
+            for job in jobs[resumed:]:
+                tid = job["task_id"]
+                row = _run_one_trajectory(
+                    **job,
+                    bundle=bundles[tid],
+                    truth=truths[tid],
+                    meta=metas[tid],
+                    priors=priors_map[tid],
+                    cfg=cfg,
+                    requests=encoded_by_task[tid],
+                    ports=ports,
+                    concurrency=concurrency,
+                    seed=seed,
+                    obj_name=obj_name,
+                )
+                rows.append(row)
+                _checkpoint_rows(rows, checkpoint)
+                print(
+                    f"[3.5] {len(rows)}/{len(jobs)} {tid} {row['limit_label']} {row['strategy']} "
+                    f"meas={row['measured_cost']:.2f}s pred={row['predicted_cost']:.2f}s "
+                    f"wall={row['wall_clock_sec']:.2f}s U/Mt={row['utility_per_target_positive']:+.3f}",
+                    flush=True,
+                )
     finally:
         # Give NVIDIA driver a moment to release VRAM after container stop/rm in ExitStack
         time.sleep(3.0)
         gpu_post = _verify_gpu_released(gpus_used)
         print(f"[3.5-cleanup] GPU post-teardown verified: {gpu_post}", flush=True)
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    _finish_live(rows, inputs, resumed, pilot_info, gpu_post, time.perf_counter() - t_live0)
+
+
+def _finish_live(rows, inputs, resumed, pilot_info, gpu_post, elapsed):
     df = pd.DataFrame(rows)
     out_csv = OUT_DIR / "part3_5_live_gpu.csv"
-    df.to_csv(out_csv, index=False)
-
-    git_rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    _checkpoint_rows(rows, out_csv)
     live_manifest = {
-        "schema_version": cfg["schema_version"],
-        "git_commit": git_rev,
-        "elapsed_sec": round(time.perf_counter() - t_live0, 2),
+        "schema_version": load_config()["schema_version"],
+        "git_commit": git_commit(),
+        **inputs,
+        "resumed_trajectories": resumed,
+        "elapsed_sec": round(elapsed, 2),
         "pilot_timing": pilot_info,
         "primary_trajectories": int((df["run_group"] == "primary_24").sum()),
         "wave_ablation_trajectories": int((df["run_group"] == "wave_granularity_8").sum()),
         "gpu_post_teardown": gpu_post,
         "csv_sha256": hashlib.sha256(out_csv.read_bytes()).hexdigest(),
     }
-    (OUT_DIR / "live_gpu_manifest.json").write_text(
+    tmp_manifest = OUT_DIR / "live_gpu_manifest.tmp.json"
+    tmp_manifest.write_text(
         json.dumps(live_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
+    tmp_manifest.replace(OUT_DIR / "live_gpu_manifest.json")
     print(f"[3.5] complete! Saved {len(df)} trajectories to {out_csv}", flush=True)
 
 

@@ -194,12 +194,17 @@ def diagnostics(out, truth):
     }
 
 
+def soft_proxy_delta(out, ref):
+    """Expected-utility gap of the frozen return set under the reference soft probabilities."""
+    gains = {d.candidate_id: out.contract.gain(d.probability) for d in ref.decisions}
+    return fsum(gains[i] for i in out.returned) - fsum(gains[i] for i in ref.returned)
+
+
 def certificate_check(cert, out, ref, metrics):
     if cert.spec.target == "hard":
         delta = metrics.proxy_delta
     else:
-        gains = {d.candidate_id: out.contract.gain(d.probability) for d in ref.decisions}
-        delta = fsum(gains[i] for i in out.returned) - fsum(gains[i] for i in ref.returned)
+        delta = soft_proxy_delta(out, ref)
     if delta is None:
         raise ValueError("no complete proxy for auditing")
     return {
