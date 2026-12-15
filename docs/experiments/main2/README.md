@@ -1,6 +1,6 @@
 # 主实验二 · 哪些查询值得改变判别方式
 
-2026-12-13 · 开发集报告 · [主实验一](../main1/README.md) · [论文 C2](../../../paper/method-narrative-draft.md#54-实验二机制的适用域支撑-c2) · [第一轮报告存档](../2026-12-13-main2-mechanism-admission.md)
+2026-12-13 · 开发集报告 · **[外部人工金标版（剔除 SemCEB）](external-gold/README.md)** · [主实验一](../main1/README.md) · [论文 C2](../../../paper/method-narrative-draft.md#54-实验二机制的适用域支撑-c2) · [第一轮报告存档](../2026-12-13-main2-mechanism-admission.md)
 
 **先看哪些候选放在一起，再看怎样判断它们，最后检验付费选择是否值得。** 以 Q068“两个商品是否同年发布”为例，BM25 能分出不同密度的桶。4B 每组 8 项时，前两桶用 S1、后两桶用 S2 最省。控制器用少量样本选结构时，三个种子都没选中这个组合。
 
