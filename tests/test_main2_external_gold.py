@@ -121,6 +121,41 @@ def test_construct_verified_controlled_pool_enforces_join_shared_entity_and_disj
         )
 
 
+def test_construct_verified_controlled_pool_round_robin_entity_diversity():
+    """Verify Join group construction spreads across distinct shared entities instead of greedily exhausting one."""
+    label_map: dict[str, int] = {}
+    gid_map: dict[str, str] = {}
+    s0_tok: dict[str, int] = {}
+    mem_chars: dict[str, int] = {}
+    # ent_0 has 15 positives + 30 negatives (could alone fill 5 pos3plus k=8 groups);
+    # ent_1..ent_4 each have 3 positives + 5 negatives (1 pos3plus k=8 group each).
+    for e_idx, (n_pos, n_neg) in enumerate([(15, 30), (3, 5), (3, 5), (3, 5), (3, 5)]):
+        ent = f"ent_{e_idx}"
+        for j in range(n_pos + n_neg):
+            cid = f"{ent}_{j}"
+            label_map[cid] = 1 if j < n_pos else 0
+            gid_map[cid] = ent
+            s0_tok[cid] = 1000
+            mem_chars[cid] = 100
+
+    pool = construct_verified_controlled_pool(
+        task="synthetic_join_rr",
+        op="join",
+        k=8,
+        label_map=label_map,
+        gid_map=gid_map,
+        s0_tok=s0_tok,
+        member_chars_map=mem_chars,
+        frozen_full_k={0: [], 1: [], 2: [], 3: []},
+        targets=(0, 0, 0, 5),
+        seed=42,
+    )
+    assert len(pool) == 5
+    assert all(r["stratum"] == "pos3plus" for r in pool)
+    entities_used = {r["shared_entity"] for r in pool}
+    assert entities_used == {"ent_0", "ent_1", "ent_2", "ent_3", "ent_4"}
+
+
 @pytest.mark.skipif(
     not Path("runs/main2/external-gold/manifest.json").exists(),
     reason="runs/main2/external-gold not generated yet",
@@ -168,18 +203,37 @@ def test_main2_external_gold_artifacts_and_reconciliation():
     assert e4["s2_tok_ratio_vs_member_s0"] == pytest.approx(0.9730, abs=0.001)
     assert e8["s2_tok_ratio_vs_member_s0"] == pytest.approx(0.9530, abs=0.001)
 
-    # P0-2 verify BioDEX entity cap & generated controlled manifest integrity
+    # P0-2 & Round-2 P1 verify Join entity capacity (including negative-supply constraint)
     ecap = pd.read_csv(out / "s23_entity_capacity.csv").set_index("task")
     assert int(ecap.loc["biodex_reaction", "total_positives"]) == 255
     assert int(ecap.loc["biodex_reaction", "entities_with_pos_ge1"]) == 95
-    assert int(ecap.loc["biodex_reaction", "max_disjoint_2pos_groups"]) == 95
-    assert int(ecap.loc["biodex_reaction", "max_disjoint_3pos_groups"]) == 53
+    assert int(ecap.loc["biodex_reaction", "max_disjoint_2pos_full_k4"]) == 95
+    assert int(ecap.loc["biodex_reaction", "max_disjoint_2pos_full_k8"]) == 91
+    assert int(ecap.loc["biodex_reaction", "max_disjoint_3pos_full_k4"]) == 53
+    assert int(ecap.loc["biodex_reaction", "max_disjoint_3pos_full_k8"]) == 53
+    assert int(ecap.loc["esci_exact", "max_disjoint_2pos_full_k4"]) == 3243
+    assert int(ecap.loc["esci_exact", "max_disjoint_2pos_full_k8"]) == 1381
+    assert rec["s23_controlled_suite_4tasks_requests_all4tiers"] == 5136
 
+    # Verify controlled manifest integrity, pos3plus naming, real-tokenizer <= 16,384, and entity diversity
     cman = pd.read_csv(out / "s23_controlled_groups_manifest.csv")
     assert len(cman) == 4 * (195 + 97)
+    assert set(cman["stratum"].unique()) == {"pos0", "pos1", "pos2", "pos3plus"}
+    assert (cman["actual_s1_prompt_tokens"] <= 16384).all()
+    assert (cman["actual_s2_prompt_tokens"] <= 16384).all()
     for (t, k), g in cman.groupby(["task", "k"]):
         all_mems = [m for s in g["member_ids"] for m in s.split("|")]
         assert len(all_mems) == len(set(all_mems)), f"duplicate member in controlled manifest {t} k={k}"
+
+    cdiag = pd.read_csv(out / "s23_controlled_pool_diagnostics.csv")
+    assert cdiag["real_tokenizer_checked"].all()
+    assert (cdiag["max_actual_s1_tok"] <= 16384).all()
+    assert (cdiag["max_actual_s2_tok"] <= 16384).all()
+    bio8 = cdiag[(cdiag["task"] == "biodex_reaction") & (cdiag["k"] == 8)].set_index("stratum")
+    assert int(bio8.loc["pos0", "unique_shared_entities"]) == 45
+    assert int(bio8.loc["pos1", "unique_shared_entities"]) == 22
+    assert int(bio8.loc["pos2", "unique_shared_entities"]) == 20
+    assert int(bio8.loc["pos3plus", "unique_shared_entities"]) == 10
 
     # Verify RotoWire op == 'join' (not 'filter')
     pfeat = pd.read_csv(out / "s21_ext_partial_features.csv").set_index("task_id")
@@ -196,6 +250,7 @@ def test_main2_external_gold_artifacts_and_reconciliation():
         ("s23_entity_capacity.csv", "task"),
         ("s23_replayability_matrix.csv", "task"),
         ("s23_controlled_groups_manifest.csv", "task"),
+        ("s23_controlled_pool_diagnostics.csv", "task"),
         ("s23_backfill_estimates.csv", "task"),
         ("s24_local_probe_baseline.csv", "task"),
         ("s24_routing_coverage_and_design.csv", "task"),

@@ -197,7 +197,8 @@ def construct_verified_controlled_pool(
     member_chars_map: dict[str, int],
     frozen_full_k: dict[int, list[tuple[tuple[str, ...], int, int]]],
     targets: tuple[int, int, int, int],
-    max_prefill_tokens: int = 16384,
+    max_prompt_tokens: int = 16384,
+    token_counter: Any = None,
     seed: int = CONTROLLED_SUITE_SEED,
 ) -> list[dict[str, Any]]:
     """Construct and strictly validate a disjoint master pool of controlled groups for R1-R4.
@@ -205,68 +206,89 @@ def construct_verified_controlled_pool(
     Enforces:
       - Exact group size `k` and zero duplicate candidates across the entire master pool.
       - Shared-entity constraint (`len({gid_map[m]}) == 1`) for `op == "join"`.
-      - Exact gold positive count per stratum `(pos0, pos1, pos2, pos3)`.
-      - Conservative prefill context length bound `<= max_prefill_tokens`.
-      - Maximum reuse of exact frozen `development-v1` groups (ordered members preserved)
-        to avoid unnecessary GPU collection.
+      - Round-robin entity selection for `op == "join"` to maximize distinct shared entities
+        per stratum and prevent single-entity length/difficulty confounding.
+      - Exact gold positive count per stratum (`pos0`, `pos1`, `pos2`, `pos3plus` where n_pos >= 3).
+      - Strict prompt length bound `max(actual_s1_tok, actual_s2_tok) <= max_prompt_tokens`
+        verified via `token_counter` (real New256 tokenizer in production runs).
+      - Maximum reuse of exact frozen `development-v1` groups (ordered members preserved).
     """
-    req_p0, req_p1, req_p2, req_p3 = targets
+    req_p0, req_p1, req_p2, req_p3plus = targets
     is_join = op == "join"
     rng = np.random.default_rng(seed + k * 100 + sum(ord(c) for c in task))
     used_cids: set[str] = set()
 
-    def fits_context(mems: list[str] | tuple[str, ...]) -> bool:
+    def measure_tokens(mems: tuple[str, ...]) -> tuple[int, int]:
+        if token_counter is not None:
+            return token_counter(mems)
         if not is_join:
-            return sum(s0_tok[m] for m in mems) + 300 <= max_prefill_tokens
+            est = int(sum(s0_tok[m] for m in mems) + 300)
+            return est, est + 80
         m_chars = sum(member_chars_map[m] for m in mems)
-        est = max(s0_tok[m] for m in mems) + int(m_chars / 2.5) + 400
-        return est <= max_prefill_tokens
+        est = int(max(s0_tok[m] for m in mems) + int(m_chars / 2.5) + 400)
+        return est, est + 100
 
-    def pick_new_groups(target_pos: int, count: int) -> list[dict[str, Any]]:
+    def _stratum_name(target_pos: int) -> str:
+        return "pos3plus" if target_pos >= 3 else f"pos{target_pos}"
+
+    def pick_new_groups(
+        target_pos: int,
+        count: int,
+        already_used_entities: set[str],
+    ) -> list[dict[str, Any]]:
         built: list[dict[str, Any]] = []
         if count <= 0:
             return built
+        sname = _stratum_name(target_pos)
         if is_join:
             by_ent: dict[str, list[list[str]]] = {}
             for cid, lbl in label_map.items():
                 if cid in used_cids:
                     continue
                 by_ent.setdefault(gid_map[cid], [[], []])[lbl].append(cid)
+            # Round-robin across distinct shared entities, prioritizing entities NOT yet
+            # represented in this stratum so entity diversity is maximized.
             ents = sorted(by_ent.keys())
             rng.shuffle(ents)
-            ents.sort(key=lambda e: len(by_ent[e][1]), reverse=True)
-            for ent in ents:
-                if len(built) >= count:
-                    break
-                negs, poss = by_ent[ent][0], by_ent[ent][1]
-                rng.shuffle(negs)
-                rng.shuffle(poss)
-                while len(built) < count:
-                    need_n = k - target_pos
+            ents.sort(key=lambda e: e in already_used_entities)
+            for e in ents:
+                rng.shuffle(by_ent[e][0])
+                rng.shuffle(by_ent[e][1])
+
+            need_n = k - target_pos
+            while len(built) < count:
+                progressed = False
+                for ent in ents:
+                    if len(built) >= count:
+                        break
+                    negs, poss = by_ent[ent][0], by_ent[ent][1]
                     if len(poss) >= target_pos and len(negs) >= need_n:
                         mems = [poss.pop() for _ in range(target_pos)] + [negs.pop() for _ in range(need_n)]
                         rng.shuffle(mems)
-                        if not fits_context(mems):
-                            continue
                         mems_t = tuple(mems)
+                        t1, t2 = measure_tokens(mems_t)
+                        if max(t1, t2) > max_prompt_tokens:
+                            continue
                         built.append(
                             {
                                 "task": task,
                                 "op": op,
                                 "k": k,
-                                "stratum": f"pos{target_pos}",
+                                "stratum": sname,
                                 "n_pos": target_pos,
                                 "shared_entity": ent,
                                 "reused_from_dev_v1": False,
                                 "member_s0_tok_sum": int(sum(s0_tok[m] for m in mems_t)),
-                                "frozen_s1_tok": np.nan,
-                                "frozen_s2_tok": np.nan,
+                                "actual_s1_prompt_tokens": int(t1),
+                                "actual_s2_prompt_tokens": int(t2),
                                 "member_ids": "|".join(mems_t),
                             }
                         )
                         used_cids.update(mems_t)
-                    else:
-                        break
+                        already_used_entities.add(ent)
+                        progressed = True
+                if not progressed:
+                    break
         else:
             negs = [c for c, l in label_map.items() if l == 0 and c not in used_cids]
             poss = [c for c, l in label_map.items() if l == 1 and c not in used_cids]
@@ -275,21 +297,22 @@ def construct_verified_controlled_pool(
             while len(built) < count and len(poss) >= target_pos and len(negs) >= (k - target_pos):
                 mems = [poss.pop() for _ in range(target_pos)] + [negs.pop() for _ in range(k - target_pos)]
                 rng.shuffle(mems)
-                if not fits_context(mems):
-                    continue
                 mems_t = tuple(mems)
+                t1, t2 = measure_tokens(mems_t)
+                if max(t1, t2) > max_prompt_tokens:
+                    continue
                 built.append(
                     {
                         "task": task,
                         "op": op,
                         "k": k,
-                        "stratum": f"pos{target_pos}",
+                        "stratum": sname,
                         "n_pos": target_pos,
                         "shared_entity": "filter",
                         "reused_from_dev_v1": False,
                         "member_s0_tok_sum": int(sum(s0_tok[m] for m in mems_t)),
-                        "frozen_s1_tok": np.nan,
-                        "frozen_s2_tok": np.nan,
+                        "actual_s1_prompt_tokens": int(t1),
+                        "actual_s2_prompt_tokens": int(t2),
                         "member_ids": "|".join(mems_t),
                     }
                 )
@@ -300,51 +323,101 @@ def construct_verified_controlled_pool(
         selected: list[dict[str, Any]] = []
         if count <= 0:
             return selected
-        pool = list(frozen_full_k.get(target_pos, []))
-        rng.shuffle(pool)
-        for mems_t, s1_t, s2_t in pool:
-            if len(selected) >= count:
-                break
-            if any(m in used_cids for m in mems_t):
-                continue
-            if is_join and len({gid_map[m] for m in mems_t}) != 1:
-                continue
-            if not fits_context(mems_t):
-                continue
-            ent = gid_map[mems_t[0]] if is_join else "filter"
-            selected.append(
-                {
-                    "task": task,
-                    "op": op,
-                    "k": k,
-                    "stratum": f"pos{target_pos}",
-                    "n_pos": int(sum(label_map[m] for m in mems_t)),
-                    "shared_entity": ent,
-                    "reused_from_dev_v1": True,
-                    "member_s0_tok_sum": int(sum(s0_tok[m] for m in mems_t)),
-                    "frozen_s1_tok": int(s1_t),
-                    "frozen_s2_tok": int(s2_t),
-                    "member_ids": "|".join(mems_t),
-                }
-            )
-            used_cids.update(mems_t)
+        sname = _stratum_name(target_pos)
+        used_ents: set[str] = set()
+
+        # Step 1: Reuse frozen groups, using round-robin over shared entities for joins
+        if is_join:
+            by_ent_f: dict[str, list[tuple[tuple[str, ...], int, int]]] = {}
+            for item in frozen_full_k.get(target_pos, []):
+                mems_t = item[0]
+                if any(m in used_cids for m in mems_t):
+                    continue
+                if len({gid_map[m] for m in mems_t}) != 1:
+                    continue
+                by_ent_f.setdefault(gid_map[mems_t[0]], []).append(item)
+            ents_f = sorted(by_ent_f.keys())
+            rng.shuffle(ents_f)
+            for e in ents_f:
+                rng.shuffle(by_ent_f[e])
+            while len(selected) < count:
+                progressed = False
+                for e in ents_f:
+                    if len(selected) >= count:
+                        break
+                    while by_ent_f[e]:
+                        mems_t, s1_f, s2_f = by_ent_f[e].pop()
+                        if any(m in used_cids for m in mems_t):
+                            continue
+                        t1, t2 = measure_tokens(mems_t) if token_counter is not None else (int(s1_f), int(s2_f))
+                        if max(t1, t2) > max_prompt_tokens:
+                            continue
+                        selected.append(
+                            {
+                                "task": task,
+                                "op": op,
+                                "k": k,
+                                "stratum": sname,
+                                "n_pos": int(sum(label_map[m] for m in mems_t)),
+                                "shared_entity": e,
+                                "reused_from_dev_v1": True,
+                                "member_s0_tok_sum": int(sum(s0_tok[m] for m in mems_t)),
+                                "actual_s1_prompt_tokens": int(t1),
+                                "actual_s2_prompt_tokens": int(t2),
+                                "member_ids": "|".join(mems_t),
+                            }
+                        )
+                        used_cids.update(mems_t)
+                        used_ents.add(e)
+                        progressed = True
+                        break
+                if not progressed:
+                    break
+        else:
+            pool = list(frozen_full_k.get(target_pos, []))
+            rng.shuffle(pool)
+            for mems_t, s1_f, s2_f in pool:
+                if len(selected) >= count:
+                    break
+                if any(m in used_cids for m in mems_t):
+                    continue
+                t1, t2 = measure_tokens(mems_t) if token_counter is not None else (int(s1_f), int(s2_f))
+                if max(t1, t2) > max_prompt_tokens:
+                    continue
+                selected.append(
+                    {
+                        "task": task,
+                        "op": op,
+                        "k": k,
+                        "stratum": sname,
+                        "n_pos": int(sum(label_map[m] for m in mems_t)),
+                        "shared_entity": "filter",
+                        "reused_from_dev_v1": True,
+                        "member_s0_tok_sum": int(sum(s0_tok[m] for m in mems_t)),
+                        "actual_s1_prompt_tokens": int(t1),
+                        "actual_s2_prompt_tokens": int(t2),
+                        "member_ids": "|".join(mems_t),
+                    }
+                )
+                used_cids.update(mems_t)
+
         rem = count - len(selected)
         if rem > 0:
-            selected.extend(pick_new_groups(target_pos, rem))
+            selected.extend(pick_new_groups(target_pos, rem, used_ents))
         return selected
 
-    # Construct hardest strata first (pos3 -> pos2 -> pos1 -> pos0) so high-positive entities are reserved cleanly.
-    g3 = pick_reused_then_new(3, req_p3)
+    # Construct hardest strata first (pos3plus -> pos2 -> pos1 -> pos0)
+    g3 = pick_reused_then_new(3, req_p3plus)
     g2 = pick_reused_then_new(2, req_p2)
     g1 = pick_reused_then_new(1, req_p1)
     g0 = pick_reused_then_new(0, req_p0)
     all_groups = g0 + g1 + g2 + g3
 
     # Strict post-construction invariant audit
-    if (len(g0), len(g1), len(g2), len(g3)) != (req_p0, req_p1, req_p2, req_p3):
+    if (len(g0), len(g1), len(g2), len(g3)) != (req_p0, req_p1, req_p2, req_p3plus):
         raise AssertionError(
             f"Infeasible controlled pool for {task} k={k}: "
-            f"got {(len(g0), len(g1), len(g2), len(g3))} vs requested {(req_p0, req_p1, req_p2, req_p3)}"
+            f"got {(len(g0), len(g1), len(g2), len(g3))} vs requested {(req_p0, req_p1, req_p2, req_p3plus)}"
         )
     seen_all: set[str] = set()
     for rec in all_groups:
@@ -354,13 +427,13 @@ def construct_verified_controlled_pool(
         seen_all.update(mems)
         actual_pos = sum(label_map[m] for m in mems)
         assert actual_pos == rec["n_pos"]
-        if rec["stratum"] == "pos3":
+        if rec["stratum"] == "pos3plus":
             assert actual_pos >= 3
         else:
             assert actual_pos == int(rec["stratum"][3:])
         if is_join:
             assert len({gid_map[m] for m in mems}) == 1
-        assert fits_context(mems)
+        assert max(rec["actual_s1_prompt_tokens"], rec["actual_s2_prompt_tokens"]) <= max_prompt_tokens
     return all_groups
 
 
@@ -681,28 +754,42 @@ def compute_section_23_and_24(
         else:
             member_chars_map = dict.fromkeys(t_labels, 0)
 
-        # Per-entity positive capacity table (documents P0-2 BioDEX / ESCI Join bounds explicitly)
+        # Per-entity positive & negative capacity table (P1 exact formula: sum_e min(P_e // r, N_e // (k - r)))
         by_ent = df_t.groupby("group_id")["label"].agg(["count", "sum"])
+        p_ent = by_ent["sum"].astype(int)
+        n_ent = (by_ent["count"] - by_ent["sum"]).astype(int)
+        tot_p = int(df_t["label"].sum())
+        tot_n = len(df_t) - tot_p
         entity_cap_rows.append(
             {
                 "task": task,
                 "op": str(meta["op"]),
                 "n_test_total": len(df_t),
-                "total_positives": int(df_t["label"].sum()),
+                "total_positives": tot_p,
                 "unique_entities": len(by_ent),
-                "entities_with_pos_ge1": int((by_ent["sum"] >= 1).sum()),
-                "max_disjoint_2pos_groups": int((by_ent["sum"] // 2).sum()) if meta["op"] == "join" else int(df_t["label"].sum() // 2),
+                "entities_with_pos_ge1": int((p_ent >= 1).sum()),
+                "entities_with_pos_ge2": int((p_ent >= 2).sum()),
+                "entities_with_pos_ge3": int((p_ent >= 3).sum()),
                 "max_disjoint_2pos_full_k4": (
-                    int(np.minimum(by_ent["sum"] // 2, by_ent["count"] // 4).sum())
+                    int(np.minimum(p_ent // 2, n_ent // 2).sum())
                     if meta["op"] == "join"
-                    else int(min(df_t["label"].sum() // 2, (len(df_t) - df_t["label"].sum()) // 2))
+                    else int(min(tot_p // 2, tot_n // 2))
                 ),
                 "max_disjoint_2pos_full_k8": (
-                    int(np.minimum(by_ent["sum"] // 2, by_ent["count"] // 8).sum())
+                    int(np.minimum(p_ent // 2, n_ent // 6).sum())
                     if meta["op"] == "join"
-                    else int(min(df_t["label"].sum() // 2, (len(df_t) - df_t["label"].sum()) // 6))
+                    else int(min(tot_p // 2, tot_n // 6))
                 ),
-                "max_disjoint_3pos_groups": int((by_ent["sum"] // 3).sum()) if meta["op"] == "join" else int(df_t["label"].sum() // 3),
+                "max_disjoint_3pos_full_k4": (
+                    int(np.minimum(p_ent // 3, n_ent // 1).sum())
+                    if meta["op"] == "join"
+                    else int(min(tot_p // 3, tot_n // 1))
+                ),
+                "max_disjoint_3pos_full_k8": (
+                    int(np.minimum(p_ent // 3, n_ent // 5).sum())
+                    if meta["op"] == "join"
+                    else int(min(tot_p // 3, tot_n // 5))
+                ),
             }
         )
 
@@ -893,6 +980,7 @@ def compute_section_23_and_24(
             "sides": sides,
             "t_labels": t_labels,
             "t_gids": t_gids,
+            "inputs_map": dict(zip(df_t["candidate_id"].astype(str), df_t["inputs_json"], strict=True)),
             "s0_tok": s0_tok,
             "member_chars_map": member_chars_map,
             "existing_by_k": existing_by_k,
@@ -1065,12 +1153,44 @@ def compute_section_23_and_24(
             }
         )
 
-    # Pass 3 (P0-2): Actually generate & validate executable controlled sparse group manifests
+    # Pass 3 (P0-2 + P1 entity diversity + real New256 tokenizer precheck <= 16,384):
+    # Actually generate, tokenize, and validate executable controlled sparse group manifests
     # for the 4 representative tasks (2 Join + 2 Filter), reusing frozen groups & sharing pool across R1-R4!
+    ST = import_module("experiments.e17-operator-structure.src.structures")
+    P_mod = ST.P
+    from system.layer2.acquisition.live import Encoder
+
+    tok_model_dir = Path("/srv/models/t-tech/T-Decision-1-4B")
+    encoder = Encoder(tok_model_dir) if tok_model_dir.exists() else None
+    controlled_prompt_limit = 16384
+
+    def _make_real_token_counter(meta_t: dict[str, Any], sides_t: dict[str, Any], inputs_m: dict[str, str]):
+        if encoder is None:
+            return None
+        tm = meta_t | {"_shared_alias": sides_t["shared_alias"]}
+        sh_alias, mem_alias = ST.resolve_sides(tm)
+
+        def _count(mems: tuple[str, ...]) -> tuple[int, int]:
+            objs = [json.loads(inputs_m[m]) for m in mems]
+            sh_val = objs[0][sh_alias] if sh_alias else None
+            mem_vals = [o[mem_alias] for o in objs]
+            p_s1 = ST.build_group_existence_item(tm, sh_val, mem_vals)
+            p_s2 = ST.build_count_witness_item(tm, sh_val, mem_vals)
+            _, ids1, _ = P_mod.encode_new256_prompt(
+                encoder.tokenizer, *p_s1, profile_token_ids=encoder.ids[: len(p_s1[2])], verify_single_token=False
+            )
+            _, ids2, _ = P_mod.encode_new256_prompt(
+                encoder.tokenizer, *p_s2, profile_token_ids=encoder.ids[: len(p_s2[2])], verify_single_token=False
+            )
+            return len(ids1), len(ids2)
+
+        return _count
+
+    controlled_diag_rows: list[dict[str, Any]] = []
     controlled_tasks = ("biodex_reaction", "esci_exact", "movie_negative", "fever_supports")
     for task in controlled_tasks:
         tc = task_cache[task]
-        ratios = tc["member_ratios"]
+        tok_fn = _make_real_token_counter(tc["meta"], tc["sides"], tc["inputs_map"])
         per_k_stats = {}
         for k in (4, 8):
             pool = construct_verified_controlled_pool(
@@ -1083,18 +1203,41 @@ def compute_section_23_and_24(
                 member_chars_map=tc["member_chars_map"],
                 frozen_full_k=tc["frozen_full_k"][k],
                 targets=CONTROLLED_POOL_TARGETS[k],
-                max_prefill_tokens=max_prefill,
+                max_prompt_tokens=controlled_prompt_limit,
+                token_counter=tok_fn,
                 seed=CONTROLLED_SUITE_SEED,
             )
             controlled_manifest_rows.extend(pool)
-            new_groups = [r for r in pool if not r["reused_from_dev_v1"]]
-            reused_groups = [r for r in pool if r["reused_from_dev_v1"]]
-            new_s0_sum = float(sum(r["member_s0_tok_sum"] for r in new_groups))
-            r_s1, r_s2 = ratios[k]
-            cost_k = estimate_tokens_backfill_cost(
-                len(new_groups), new_s0_sum * r_s1, new_s0_sum * r_s2, rates
-            )
-            per_k_stats[k] = (len(pool), len(reused_groups), len(new_groups), cost_k)
+            df_pool = pd.DataFrame(pool)
+
+            # Record stratum-level entity diversity, length balance, and real tokenizer bounds
+            for sname in ("pos0", "pos1", "pos2", "pos3plus"):
+                sg = df_pool[df_pool["stratum"] == sname]
+                controlled_diag_rows.append(
+                    {
+                        "task": task,
+                        "op": str(tc["meta"]["op"]),
+                        "k": k,
+                        "stratum": sname,
+                        "n_groups": len(sg),
+                        "reused_groups": int(sg["reused_from_dev_v1"].sum()),
+                        "new_gpu_groups": int((~sg["reused_from_dev_v1"]).sum()),
+                        "unique_shared_entities": int(sg["shared_entity"].nunique()),
+                        "mean_n_pos": float(sg["n_pos"].mean()),
+                        "max_n_pos": int(sg["n_pos"].max()),
+                        "mean_member_s0_tok": float(sg["member_s0_tok_sum"].mean()),
+                        "max_actual_s1_tok": int(sg["actual_s1_prompt_tokens"].max()),
+                        "max_actual_s2_tok": int(sg["actual_s2_prompt_tokens"].max()),
+                        "real_tokenizer_checked": encoder is not None,
+                    }
+                )
+
+            # Use EXACT real tokenized S1/S2 prompt tokens of the newly constructed groups!
+            new_groups = df_pool[~df_pool["reused_from_dev_v1"]]
+            s1_tok_sum = float(new_groups["actual_s1_prompt_tokens"].sum())
+            s2_tok_sum = float(new_groups["actual_s2_prompt_tokens"].sum())
+            cost_k = estimate_tokens_backfill_cost(len(new_groups), s1_tok_sum, s2_tok_sum, rates)
+            per_k_stats[k] = (len(pool), int(df_pool["reused_from_dev_v1"].sum()), len(new_groups), cost_k)
 
         tot4, reu4, new4, c4 = per_k_stats[4]
         tot8, reu8, new8, c8 = per_k_stats[8]
@@ -1119,8 +1262,8 @@ def compute_section_23_and_24(
                 "card_sec_all4tiers": float(c4["card_sec_all4tiers"] + c8["card_sec_all4tiers"]),
                 "card_min_all4tiers": float(c4["card_min_all4tiers"] + c8["card_min_all4tiers"]),
                 "note": (
-                    f"已实生成并校验无重叠/共享侧/上下文约束的主组池 (k=4:{tot4}组复用{reu4}组, "
-                    f"k=8:{tot8}组复用{reu8}组)，跨 R1–R4 共享池且各条件内零重叠，S0 100% 复用"
+                    f"已实生成并经实机 New256 tokenizer 预检 (≤16,384 tok) 与轮询共享实体去重的主组池 "
+                    f"(k=4:{tot4}组复用{reu4}组, k=8:{tot8}组复用{reu8}组)，S0 100% 复用"
                 ),
             }
         )
@@ -1148,6 +1291,7 @@ def compute_section_23_and_24(
         "s23_entity_capacity.csv": pd.DataFrame(entity_cap_rows),
         "s23_replayability_matrix.csv": pd.DataFrame(replay_rows),
         "s23_controlled_groups_manifest.csv": pd.DataFrame(controlled_manifest_rows),
+        "s23_controlled_pool_diagnostics.csv": pd.DataFrame(controlled_diag_rows),
         "s23_backfill_estimates.csv": pd.DataFrame(backfill_rows),
         "s24_local_probe_baseline.csv": probe_local_df,
         "s24_routing_coverage_and_design.csv": pd.DataFrame(routing_audit_rows),
