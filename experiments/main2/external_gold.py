@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from hashlib import sha256
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +49,7 @@ CANONICAL_B4_SCHEME: dict[str, str] = {
     "movie_negative": "bge_m3_cos__quantile__b4",
     "movie_positive": "bge_m3_cos__quantile__b4",
 }
-TASK_OP_KIND: dict[str, str] = {
+TASK_OP_DETAIL: dict[str, str] = {
     "biodex_reaction": "join_shared_long",
     "esci_exact": "join_shared_query",
     "fever_supports": "filter",
@@ -56,6 +58,8 @@ TASK_OP_KIND: dict[str, str] = {
     "movie_positive": "filter",
     "enron_entity": "filter",
     "enron_pipeline": "filter",
+    "rotowire_points20": "join",
+    "enron_nonnews": "filter",
 }
 # Reference controlled workload specifications for §2.3 CPU replayability audit
 # (aligned with vnext-optimization-plan.md §1.3).
@@ -73,6 +77,15 @@ CONTROLLED_REGIMES_K8: dict[str, dict[str, int]] = {
     "R4a_same_prev_dispersed_50g": {"pos0": 40, "pos1": 10, "pos2": 0},
     "R4b_same_prev_concentrated_50g": {"pos0": 45, "pos1": 0, "pos2": 5},
 }
+# Shared master-pool stratum targets that support ALL 5 regimes (R1-R4b) without replacement
+# inside each regime while reusing groups across regimes:
+#   k=4: max(pos0)=90, max(pos1)=45, max(multi)=60 split as 40 pos2 + 20 pos3 (>=10 pos2 for R4b)
+#   k=8: max(pos0)=45, max(pos1)=22, max(multi)=30 split as 20 pos2 + 10 pos3 (>=5 pos2 for R4b)
+CONTROLLED_POOL_TARGETS: dict[int, tuple[int, int, int, int]] = {
+    4: (90, 45, 40, 20),
+    8: (45, 22, 20, 10),
+}
+CONTROLLED_SUITE_SEED = 20261215
 
 
 def _pick_metric_row(df: pd.DataFrame, tid: str, sid: str) -> pd.Series | None:
@@ -86,45 +99,52 @@ def _pick_metric_row(df: pd.DataFrame, tid: str, sid: str) -> pd.Series | None:
 def classify_replayability(
     supply: dict[str, int],
     req: dict[str, int],
-) -> tuple[str, int, str]:
-    """Check whether frozen group supply satisfies a controlled regime specification.
+) -> tuple[str, int, int, str]:
+    """Check exact integer feasibility of frozen group supply against a controlled regime.
 
-    Returns (status, max_scale_pct, bottleneck_note) where:
-      - status in {"CPU_REPLAYABLE", "PARTIAL_SMALL_SCALE", "NEEDS_BACKFILL"}
-      - max_scale_pct is floor(100 * min_r(supply[r] / req[r])) across positive requirements.
+    Instead of continuous floor scaling, reduces positive stratum requirements by their
+    greatest common divisor `g = gcd(*nonzero_reqs)` to find the exact largest integer
+    multiple of the atomic composition block that fits within `supply`. This guarantees
+    any reported scaled-down workload preserves the exact target stratum proportions
+    and integer positive counts.
+
+    Returns (status, exact_integer_scale_pct, feasible_total_groups, bottleneck_note).
     """
-    ratios: list[tuple[float, str]] = []
-    deficits: list[str] = []
-    for key, needed in req.items():
-        if needed <= 0:
-            continue
-        avail = int(supply.get(key, 0))
-        ratios.append((avail / needed, key))
-        if avail < needed:
-            deficits.append(f"{key}:{avail}/{needed}")
-    if not ratios:
-        return "CPU_REPLAYABLE", 100, "none"
-    min_ratio = min(r for r, _ in ratios)
-    max_scale_pct = int(np.floor(min_ratio * 100.0))
-    if min_ratio >= 1.0:
-        return "CPU_REPLAYABLE", min(max_scale_pct, 999), "none"
-    if min_ratio >= 0.25:
-        return "PARTIAL_SMALL_SCALE", max_scale_pct, "; ".join(deficits)
-    return "NEEDS_BACKFILL", max_scale_pct, "; ".join(deficits)
+    nonzero = {k: int(v) for k, v in req.items() if int(v) > 0}
+    target_total = sum(nonzero.values())
+    if not nonzero:
+        return "CPU_REPLAYABLE", 100, 0, "none"
+
+    g = math.gcd(*nonzero.values())
+    unit_block = {k: v // g for k, v in nonzero.items()}
+    unit_total = sum(unit_block.values())
+
+    max_blocks = min(int(supply.get(k, 0)) // u for k, u in unit_block.items())
+    feasible_groups = max_blocks * unit_total
+    exact_scale_pct = round(100.0 * feasible_groups / target_total)
+
+    deficits = [
+        f"{k}:{int(supply.get(k, 0))}/{v}"
+        for k, v in nonzero.items()
+        if int(supply.get(k, 0)) < v
+    ]
+    if max_blocks >= g:
+        return "CPU_REPLAYABLE", min(exact_scale_pct, 999), min(feasible_groups, target_total), "none"
+    if max_blocks >= 1 and exact_scale_pct >= 25:
+        return "PARTIAL_SMALL_SCALE", exact_scale_pct, feasible_groups, "; ".join(deficits)
+    return "NEEDS_BACKFILL", exact_scale_pct, feasible_groups, "; ".join(deficits)
 
 
-def estimate_group_backfill_cost(
+def estimate_tokens_backfill_cost(
     n_groups: int,
-    mean_s1_tok: float,
-    mean_s2_tok: float,
+    s1_tokens_total: float,
+    s2_tokens_total: float,
     rates: dict[str, float],
     tiers: tuple[str, ...] = DM_TIERS,
 ) -> dict[str, float | int]:
-    """Estimate S1 + S2 requests, tokens, and GPU card-seconds across optimizer DM tiers."""
+    """Estimate S1 + S2 requests, tokens, and GPU card-seconds from actual/member-matched tokens."""
     n_g = max(int(n_groups), 0)
-    s1_tok_total = n_g * float(mean_s1_tok)
-    s2_tok_total = n_g * float(mean_s2_tok)
-    tok_per_tier = s1_tok_total + s2_tok_total
+    tok_per_tier = float(s1_tokens_total) + float(s2_tokens_total)
     per_tier_cs = {t: tok_per_tier * float(rates[t]) / 1e6 for t in tiers}
     return {
         "new_groups": n_g,
@@ -140,11 +160,218 @@ def estimate_group_backfill_cost(
     }
 
 
-def compute_section_21(partitions_dir: Path) -> dict[str, pd.DataFrame]:
+def evaluate_canonical_group_coverage(
+    canonical_groups_by_k: dict[int, set[tuple[str, ...]]],
+    existing_groups_by_k: dict[int, set[tuple[str, ...]]],
+) -> dict[str, int | bool]:
+    """Dynamically check ordered-member group coverage against canonical 4-bucket assembly."""
+    matched_k4 = len(canonical_groups_by_k[4] & existing_groups_by_k[4])
+    missing_k4 = len(canonical_groups_by_k[4] - existing_groups_by_k[4])
+    matched_k8 = len(canonical_groups_by_k[8] & existing_groups_by_k[8])
+    missing_k8 = len(canonical_groups_by_k[8] - existing_groups_by_k[8])
+    full_ready = (
+        len(canonical_groups_by_k[4]) > 0
+        and len(canonical_groups_by_k[8]) > 0
+        and missing_k4 == 0
+        and missing_k8 == 0
+    )
+    return {
+        "canonical_total_k4": len(canonical_groups_by_k[4]),
+        "canonical_matched_k4": matched_k4,
+        "canonical_missing_k4": missing_k4,
+        "canonical_total_k8": len(canonical_groups_by_k[8]),
+        "canonical_matched_k8": matched_k8,
+        "canonical_missing_k8": missing_k8,
+        "full_query_4b_replayable": full_ready,
+    }
+
+
+def construct_verified_controlled_pool(
+    *,
+    task: str,
+    op: str,
+    k: int,
+    label_map: dict[str, int],
+    gid_map: dict[str, str],
+    s0_tok: dict[str, int],
+    member_chars_map: dict[str, int],
+    frozen_full_k: dict[int, list[tuple[tuple[str, ...], int, int]]],
+    targets: tuple[int, int, int, int],
+    max_prefill_tokens: int = 16384,
+    seed: int = CONTROLLED_SUITE_SEED,
+) -> list[dict[str, Any]]:
+    """Construct and strictly validate a disjoint master pool of controlled groups for R1-R4.
+
+    Enforces:
+      - Exact group size `k` and zero duplicate candidates across the entire master pool.
+      - Shared-entity constraint (`len({gid_map[m]}) == 1`) for `op == "join"`.
+      - Exact gold positive count per stratum `(pos0, pos1, pos2, pos3)`.
+      - Conservative prefill context length bound `<= max_prefill_tokens`.
+      - Maximum reuse of exact frozen `development-v1` groups (ordered members preserved)
+        to avoid unnecessary GPU collection.
+    """
+    req_p0, req_p1, req_p2, req_p3 = targets
+    is_join = op == "join"
+    rng = np.random.default_rng(seed + k * 100 + sum(ord(c) for c in task))
+    used_cids: set[str] = set()
+
+    def fits_context(mems: list[str] | tuple[str, ...]) -> bool:
+        if not is_join:
+            return sum(s0_tok[m] for m in mems) + 300 <= max_prefill_tokens
+        m_chars = sum(member_chars_map[m] for m in mems)
+        est = max(s0_tok[m] for m in mems) + int(m_chars / 2.5) + 400
+        return est <= max_prefill_tokens
+
+    def pick_new_groups(target_pos: int, count: int) -> list[dict[str, Any]]:
+        built: list[dict[str, Any]] = []
+        if count <= 0:
+            return built
+        if is_join:
+            by_ent: dict[str, list[list[str]]] = {}
+            for cid, lbl in label_map.items():
+                if cid in used_cids:
+                    continue
+                by_ent.setdefault(gid_map[cid], [[], []])[lbl].append(cid)
+            ents = sorted(by_ent.keys())
+            rng.shuffle(ents)
+            ents.sort(key=lambda e: len(by_ent[e][1]), reverse=True)
+            for ent in ents:
+                if len(built) >= count:
+                    break
+                negs, poss = by_ent[ent][0], by_ent[ent][1]
+                rng.shuffle(negs)
+                rng.shuffle(poss)
+                while len(built) < count:
+                    need_n = k - target_pos
+                    if len(poss) >= target_pos and len(negs) >= need_n:
+                        mems = [poss.pop() for _ in range(target_pos)] + [negs.pop() for _ in range(need_n)]
+                        rng.shuffle(mems)
+                        if not fits_context(mems):
+                            continue
+                        mems_t = tuple(mems)
+                        built.append(
+                            {
+                                "task": task,
+                                "op": op,
+                                "k": k,
+                                "stratum": f"pos{target_pos}",
+                                "n_pos": target_pos,
+                                "shared_entity": ent,
+                                "reused_from_dev_v1": False,
+                                "member_s0_tok_sum": int(sum(s0_tok[m] for m in mems_t)),
+                                "frozen_s1_tok": np.nan,
+                                "frozen_s2_tok": np.nan,
+                                "member_ids": "|".join(mems_t),
+                            }
+                        )
+                        used_cids.update(mems_t)
+                    else:
+                        break
+        else:
+            negs = [c for c, l in label_map.items() if l == 0 and c not in used_cids]
+            poss = [c for c, l in label_map.items() if l == 1 and c not in used_cids]
+            rng.shuffle(negs)
+            rng.shuffle(poss)
+            while len(built) < count and len(poss) >= target_pos and len(negs) >= (k - target_pos):
+                mems = [poss.pop() for _ in range(target_pos)] + [negs.pop() for _ in range(k - target_pos)]
+                rng.shuffle(mems)
+                if not fits_context(mems):
+                    continue
+                mems_t = tuple(mems)
+                built.append(
+                    {
+                        "task": task,
+                        "op": op,
+                        "k": k,
+                        "stratum": f"pos{target_pos}",
+                        "n_pos": target_pos,
+                        "shared_entity": "filter",
+                        "reused_from_dev_v1": False,
+                        "member_s0_tok_sum": int(sum(s0_tok[m] for m in mems_t)),
+                        "frozen_s1_tok": np.nan,
+                        "frozen_s2_tok": np.nan,
+                        "member_ids": "|".join(mems_t),
+                    }
+                )
+                used_cids.update(mems_t)
+        return built
+
+    def pick_reused_then_new(target_pos: int, count: int) -> list[dict[str, Any]]:
+        selected: list[dict[str, Any]] = []
+        if count <= 0:
+            return selected
+        pool = list(frozen_full_k.get(target_pos, []))
+        rng.shuffle(pool)
+        for mems_t, s1_t, s2_t in pool:
+            if len(selected) >= count:
+                break
+            if any(m in used_cids for m in mems_t):
+                continue
+            if is_join and len({gid_map[m] for m in mems_t}) != 1:
+                continue
+            if not fits_context(mems_t):
+                continue
+            ent = gid_map[mems_t[0]] if is_join else "filter"
+            selected.append(
+                {
+                    "task": task,
+                    "op": op,
+                    "k": k,
+                    "stratum": f"pos{target_pos}",
+                    "n_pos": int(sum(label_map[m] for m in mems_t)),
+                    "shared_entity": ent,
+                    "reused_from_dev_v1": True,
+                    "member_s0_tok_sum": int(sum(s0_tok[m] for m in mems_t)),
+                    "frozen_s1_tok": int(s1_t),
+                    "frozen_s2_tok": int(s2_t),
+                    "member_ids": "|".join(mems_t),
+                }
+            )
+            used_cids.update(mems_t)
+        rem = count - len(selected)
+        if rem > 0:
+            selected.extend(pick_new_groups(target_pos, rem))
+        return selected
+
+    # Construct hardest strata first (pos3 -> pos2 -> pos1 -> pos0) so high-positive entities are reserved cleanly.
+    g3 = pick_reused_then_new(3, req_p3)
+    g2 = pick_reused_then_new(2, req_p2)
+    g1 = pick_reused_then_new(1, req_p1)
+    g0 = pick_reused_then_new(0, req_p0)
+    all_groups = g0 + g1 + g2 + g3
+
+    # Strict post-construction invariant audit
+    if (len(g0), len(g1), len(g2), len(g3)) != (req_p0, req_p1, req_p2, req_p3):
+        raise AssertionError(
+            f"Infeasible controlled pool for {task} k={k}: "
+            f"got {(len(g0), len(g1), len(g2), len(g3))} vs requested {(req_p0, req_p1, req_p2, req_p3)}"
+        )
+    seen_all: set[str] = set()
+    for rec in all_groups:
+        mems = rec["member_ids"].split("|")
+        assert len(mems) == k and len(set(mems)) == k
+        assert not (seen_all & set(mems)), f"duplicate candidate in {task} k={k}"
+        seen_all.update(mems)
+        actual_pos = sum(label_map[m] for m in mems)
+        assert actual_pos == rec["n_pos"]
+        if rec["stratum"] == "pos3":
+            assert actual_pos >= 3
+        else:
+            assert actual_pos == int(rec["stratum"][3:])
+        if is_join:
+            assert len({gid_map[m] for m in mems}) == 1
+        assert fits_context(mems)
+    return all_groups
+
+
+def compute_section_21(partitions_dir: Path, e16_dir: Path) -> dict[str, pd.DataFrame]:
     """§2.1 External-gold feature separation, bucket sweep, portfolio pruning, and stability."""
     metrics = pd.read_parquet(partitions_dir / "scheme_metrics.parquet")
     stab = pd.read_csv(partitions_dir / "cal_test_stability.csv")
     paired = pd.read_csv(partitions_dir / "paired_predicates.csv")
+    tasks_meta = {
+        t["id"]: t for t in json.loads((e16_dir / "sample_manifest/tasks.json").read_text(encoding="utf-8"))
+    }
 
     m_ext10 = filter_external_tasks(metrics, task_col="task_id", include_partial=True)
     _pt, ps = build_pruning_analysis(m_ext10, cal_only_tasks=set())
@@ -163,7 +390,6 @@ def compute_section_21(partitions_dir: Path) -> dict[str, pd.DataFrame]:
     tst8["s1_save"] = tst8["task_id"].map(base8["ideal_s1_call_ratio"]) - tst8["ideal_s1_call_ratio"]
     tst8["s2_save"] = tst8["task_id"].map(base8["ideal_s2_call_ratio"]) - tst8["ideal_s2_call_ratio"]
 
-    # Feature table for EXT8 and EXT_PARTIAL
     feat_cols = [
         ("bge_m3_cos", "bge_m3_cos__quantile__b4"),
         ("bm25", "bm25__zero_quantile__b4"),
@@ -180,10 +406,12 @@ def compute_section_21(partitions_dir: Path) -> dict[str, pd.DataFrame]:
     feat_rows = []
     for tid in EXT10_TASKS:
         base_r = base8.loc[tid]
+        op_native = str(tasks_meta[tid]["op"])
         row: dict[str, Any] = {
             "task_id": tid,
             "complete_labels": tid in EXT8_TASKS,
-            "op_kind": TASK_OP_KIND.get(tid, "filter"),
+            "op": op_native,
+            "op_kind": TASK_OP_DETAIL.get(tid, op_native),
             "n_total": int(base_r["n_total"]),
             "n_labeled": int(base_r["n_labeled"]),
             "pos_rate": float(base_r["pos_rate"]),
@@ -215,7 +443,6 @@ def compute_section_21(partitions_dir: Path) -> dict[str, pd.DataFrame]:
         feat_rows.append(row)
     feat_all = pd.DataFrame(feat_rows)
 
-    # Bucket count sweep (2,3,4,6,8 + 2D) strictly on EXT8
     sweep_rows = []
     for fname, tmpl, b_list in (
         ("bge_m3_cos", "bge_m3_cos__quantile__b{}", [2, 3, 4, 6, 8]),
@@ -269,7 +496,6 @@ def compute_section_21(partitions_dir: Path) -> dict[str, pd.DataFrame]:
             }
         )
 
-    # Cal->Test stability on EXT8 canonical B=4 schemes
     stab_ext8 = filter_external_tasks(stab, task_col="task_id", include_partial=False)
     canon_rows = []
     for tid in EXT8_TASKS:
@@ -309,26 +535,15 @@ def compute_section_22(
     main2_questions: Path,
     main2_audited: Path,
     e16_dir: Path,
+    e17_dir: Path,
 ) -> dict[str, pd.DataFrame]:
     """§2.2 Natural-distribution bucket choices on external 6 tasks / 8 buckets / 64 cells."""
     bc = filter_external_tasks(pd.read_csv(main2_questions / "bucket_choices.csv"), include_partial=False)
     outcomes = filter_external_tasks(pd.read_csv(main2_audited / "outcomes.csv"), include_partial=False)
     forced = outcomes[(outcomes["mode"] == "forced") & (outcomes["goal"] == "U_bal") & (outcomes["k"] > 0)].copy()
 
-    # Load full test candidate counts per external task for coverage rate
-    tasks_meta = json.loads((e16_dir / "sample_manifest/tasks.json").read_text(encoding="utf-8"))
-    test_n_map = {}
-    for tmeta in tasks_meta:
-        tid = tmeta["id"]
-        if tid in EXT8_TASKS:
-            test_n_map[tid] = int(tmeta.get("test_count", 0))
-    # Verify exact test_n from manifest when not in tasks.json
-    e17_dir = Path("runs/e17-operator-structure")
-    for tid in EXT8_TASKS:
-        if test_n_map.get(tid, 0) == 0:
-            test_n_map[tid] = len(load_manifest(e16_dir, e17_dir, tid, "test"))
+    test_n_map = {tid: len(load_manifest(e16_dir, e17_dir, tid, "test")) for tid in EXT8_TASKS}
 
-    # Merge S1/S2 TP, FP, FN, du, recall from forced outcomes into bucket_choices
     s1_f = forced[forced["kind"] == "S1"].set_index(["task", "bucket", "tier", "k"])
     s2_f = forced[forced["kind"] == "S2"].set_index(["task", "bucket", "tier", "k"])
     bc = bc.set_index(["task", "bucket", "tier", "k"]).sort_index()
@@ -351,10 +566,9 @@ def compute_section_22(
     bc["is_high_density_control"] = bc["prevalence"] >= 0.30
     bc = bc.reset_index()
 
-    # Exact reconciliation against vnext-optimization-plan.md §1.2 (48/14/2)
     counts = bc["choice"].value_counts().to_dict()
     assert len(bc) == 64
-    assert (counts.get("S0", 0), counts.get("S1", 0), counts.get("S2", 0)) == (48, 14, 2), f"unexpected choice counts: {counts}"
+    assert (counts.get("S0", 0), counts.get("S1", 0), counts.get("S2", 0)) == (48, 14, 2)
 
     by_bucket = (
         bc.groupby(["task", "bucket", "is_high_density_control"], as_index=False)
@@ -393,7 +607,6 @@ def compute_section_22(
             mean_S2_cr=("S2_cr", "mean"),
             S1_passed=("S1_passed", "sum"),
             S2_passed=("S2_passed", "sum"),
-            neither_passed=("choice", lambda s: 0),  # overwritten below
             win_S0=("choice", lambda s: int((s == "S0").sum())),
             win_S1=("choice", lambda s: int((s == "S1").sum())),
             win_S2=("choice", lambda s: int((s == "S2").sum())),
@@ -423,38 +636,86 @@ def compute_section_23_and_24(
     e16_dir: Path,
     e17_dir: Path,
 ) -> dict[str, pd.DataFrame]:
-    """§2.3 Frozen-group supply, CPU replayability matrix, backfill cost estimates, and §2.4 routing design."""
+    """§2.3 Exact E17 group diff, member-matched token ratios, verified controlled pools, and §2.4 dynamic coverage."""
+    sl = import_module("experiments.e17-operator-structure.src.slices")
+    e17_cfg = sl.load_config(Path("experiments/e17-operator-structure/config/default.yaml"))
+    tasks_meta = {t["id"]: t for t in sl.load_e16_tasks(e17_cfg)}
+    max_prefill = int(e17_cfg["serving"]["max_prefill_tokens"])
+
     snap = Snapshot(snapshot_dir)
     rates = read_rates(e16_dir / "cost_ledger.jsonl", "task_segment")
-    profiles = pd.read_parquet(partitions_dir / "bucket_profiles.parquet")
     outcomes = filter_external_tasks(pd.read_csv(main2_audited / "outcomes.csv"), include_partial=False)
-    feat_costs = {
-        r["task_id"]: float(r["bge_m3_gpu_card_sec"])
+    feat_cost_meta = {
+        r["task_id"]: r
         for r in json.loads((e16_dir / "features/feature_cost_summary.json").read_text(encoding="utf-8"))["by_task"]
     }
 
-    # 1. Exact frozen group supply inventory (test split primary, cal split counted for provenance)
-    supply_rows = []
-    replay_rows = []
-    # Keep per-task observed group token ratios for accurate backfill estimation
-    task_tok_stats: dict[str, dict[str, float]] = {}
+    supply_rows: list[dict[str, Any]] = []
+    replay_rows: list[dict[str, Any]] = []
+    entity_cap_rows: list[dict[str, Any]] = []
+    controlled_manifest_rows: list[dict[str, Any]] = []
+    backfill_rows: list[dict[str, Any]] = []
+    routing_audit_rows: list[dict[str, Any]] = []
 
+    # Cache per-task exact member-matched S1/S2 token ratios and S0 token maps
+    task_cache: dict[str, dict[str, Any]] = {}
+
+    # Pass 1: Load snapshot S0/S1/S2 rows, compute exact P1-1 member-matched token ratios and supply
     for task in EXT8_TASKS:
-        trows = load_manifest(e16_dir, e17_dir, task, "test")
-        crows = load_manifest(e16_dir, e17_dir, task, "cal")
-        t_labels = {str(r["candidate_id"]): int(r["label"]) for r in trows}
-        c_ids = {str(r["candidate_id"]) for r in crows}
+        meta = tasks_meta[task]
+        frame = sl.load_task_frame(e17_cfg, meta)
+        sides = sl.resolve_group_sides(meta, frame, sl.measure_sides(meta, frame), allow_long_member_side=True)
+        df_t = frame[frame["split"] == "test"].copy().reset_index(drop=True)
+        df_c = frame[frame["split"] == "cal"].copy().reset_index(drop=True)
 
-        # Single pass over 4B snapshot rows for this task (S0, S1, S2 token lengths are tier-invariant for T-Decision-1)
-        s0_t_toks = []
-        s1_t = []
-        s2_t = []
+        t_labels = dict(zip(df_t["candidate_id"].astype(str), df_t["label"].astype(int), strict=True))
+        t_gids = dict(zip(df_t["candidate_id"].astype(str), df_t["group_id"].astype(str), strict=True))
+        c_ids = set(df_c["candidate_id"].astype(str))
+
+        mem_alias = sides.get("member_alias")
+        member_chars_map: dict[str, int] = {}
+        if meta["op"] == "join" and mem_alias is not None:
+            for cid, ij in zip(df_t["candidate_id"].astype(str), df_t["inputs_json"], strict=True):
+                obj = json.loads(ij)
+                member_chars_map[cid] = len(json.dumps(obj.get(mem_alias, ""), ensure_ascii=False))
+        else:
+            member_chars_map = dict.fromkeys(t_labels, 0)
+
+        # Per-entity positive capacity table (documents P0-2 BioDEX / ESCI Join bounds explicitly)
+        by_ent = df_t.groupby("group_id")["label"].agg(["count", "sum"])
+        entity_cap_rows.append(
+            {
+                "task": task,
+                "op": str(meta["op"]),
+                "n_test_total": len(df_t),
+                "total_positives": int(df_t["label"].sum()),
+                "unique_entities": len(by_ent),
+                "entities_with_pos_ge1": int((by_ent["sum"] >= 1).sum()),
+                "max_disjoint_2pos_groups": int((by_ent["sum"] // 2).sum()) if meta["op"] == "join" else int(df_t["label"].sum() // 2),
+                "max_disjoint_2pos_full_k4": (
+                    int(np.minimum(by_ent["sum"] // 2, by_ent["count"] // 4).sum())
+                    if meta["op"] == "join"
+                    else int(min(df_t["label"].sum() // 2, (len(df_t) - df_t["label"].sum()) // 2))
+                ),
+                "max_disjoint_2pos_full_k8": (
+                    int(np.minimum(by_ent["sum"] // 2, by_ent["count"] // 8).sum())
+                    if meta["op"] == "join"
+                    else int(min(df_t["label"].sum() // 2, (len(df_t) - df_t["label"].sum()) // 6))
+                ),
+                "max_disjoint_3pos_groups": int((by_ent["sum"] // 3).sum()) if meta["op"] == "join" else int(df_t["label"].sum() // 3),
+            }
+        )
+
+        s0_tok: dict[str, int] = {}
+        s1_t: list[dict[str, Any]] = []
+        s2_t: list[dict[str, Any]] = []
         s1_c_cnt = 0
         for r in snap.rows(task, ["tdec_4b"]):
             st = r["structure"]
             if st == "S0":
-                if str(r["candidate_id"]) in t_labels:
-                    s0_t_toks.append(float(r["prompt_tokens"]))
+                cid = str(r["candidate_id"])
+                if cid in t_labels:
+                    s0_tok[cid] = int(r["prompt_tokens"])
             elif st == "S1":
                 mems = [str(x) for x in r["member_item_ids"]]
                 if all(m in t_labels for m in mems):
@@ -466,14 +727,22 @@ def compute_section_23_and_24(
                 if all(m in t_labels for m in mems):
                     s2_t.append(r)
 
-        mean_s0_tok = float(np.mean(s0_t_toks))
-        task_tok_stats[task] = {"mean_s0_tok": mean_s0_tok, "n_test": len(t_labels)}
+        assert len(s0_tok) == len(t_labels), f"incomplete S0 coverage for {task}"
+        mean_s0_tok = float(np.mean(list(s0_tok.values())))
+
+        existing_by_k: dict[int, set[tuple[str, ...]]] = {4: set(), 8: set()}
+        frozen_full_k: dict[int, dict[int, list[tuple[tuple[str, ...], int, int]]]] = {
+            4: {0: [], 1: [], 2: [], 3: []},
+            8: {0: [], 1: [], 2: [], 3: []},
+        }
+        member_ratios: dict[int, tuple[float, float]] = {}
 
         if not s1_t:
             supply_rows.append(
                 {
                     "task": task,
-                    "op_kind": TASK_OP_KIND[task],
+                    "op": str(meta["op"]),
+                    "op_kind": TASK_OP_DETAIL[task],
                     "bucket": "NONE",
                     "k": 0,
                     "n_test_total": len(t_labels),
@@ -490,246 +759,377 @@ def compute_section_23_and_24(
                     "fullk_pos1": 0,
                     "fullk_pos2": 0,
                     "fullk_pos3plus": 0,
-                    "mean_s0_tok": mean_s0_tok,
+                    "mean_s0_tok_task": mean_s0_tok,
+                    "mean_s0_tok_in_groups": float("nan"),
                     "mean_s1_tok": float("nan"),
                     "mean_s2_tok": float("nan"),
-                    "s1_tok_ratio_vs_s0": float("nan"),
-                    "s2_tok_ratio_vs_s0": float("nan"),
+                    "s1_tok_ratio_vs_member_s0": float("nan"),
+                    "s2_tok_ratio_vs_member_s0": float("nan"),
                     "cal_frozen_s1_groups": s1_c_cnt,
                 }
             )
-            continue
-
-        s2_by_key = {(r["bucket_id"], int(r["requested_k"]), r["group_key"]): int(r["prompt_tokens"]) for r in s2_t}
-        df_g = pd.DataFrame(
-            [
-                {
-                    "bucket": r["bucket_id"].split("::")[-1],
-                    "k": int(r["requested_k"]),
-                    "gsize": len(r["member_item_ids"]),
-                    "pos": sum(t_labels[str(m)] for m in r["member_item_ids"]),
-                    "s1_tok": int(r["prompt_tokens"]),
-                    "s2_tok": s2_by_key[(r["bucket_id"], int(r["requested_k"]), r["group_key"])],
-                }
-                for r in s1_t
-            ]
-        )
-
-        for k in (4, 8):
-            gk = df_g[(df_g["k"] == k) & (df_g["gsize"] > 1)]
-            if not gk.empty:
-                avg_sz = float(gk["gsize"].mean())
-                task_tok_stats[task][f"s1_tok_k{k}"] = float(gk["s1_tok"].mean())
-                task_tok_stats[task][f"s2_tok_k{k}"] = float(gk["s2_tok"].mean())
-                task_tok_stats[task][f"s1_ratio_k{k}"] = float(gk["s1_tok"].mean()) / (avg_sz * mean_s0_tok)
-                task_tok_stats[task][f"s2_ratio_k{k}"] = float(gk["s2_tok"].mean()) / (avg_sz * mean_s0_tok)
-
-        for (bkt, k), g in df_g.groupby(["bucket", "k"], sort=True):
-            ns = g[g["gsize"] > 1]
-            fk = g[g["gsize"] == k]
-            singletons = int((g["gsize"] == 1).sum())
-            avg_sz = float(ns["gsize"].mean()) if len(ns) else 1.0
-            m_s1 = float(ns["s1_tok"].mean()) if len(ns) else float("nan")
-            m_s2 = float(ns["s2_tok"].mean()) if len(ns) else float("nan")
-
-            m_pos0 = int((ns["pos"] == 0).sum())
-            m_pos1 = int((ns["pos"] == 1).sum())
-            m_pos2 = int((ns["pos"] == 2).sum())
-            m_pos3 = int((ns["pos"] >= 3).sum())
-            f_pos0 = int((fk["pos"] == 0).sum())
-            f_pos1 = int((fk["pos"] == 1).sum())
-            f_pos2 = int((fk["pos"] == 2).sum())
-            f_pos3 = int((fk["pos"] >= 3).sum())
-
-            supply_rows.append(
-                {
-                    "task": task,
-                    "op_kind": TASK_OP_KIND[task],
-                    "bucket": str(bkt),
-                    "k": int(k),
-                    "n_test_total": len(t_labels),
-                    "n_bucket_items": int(g["gsize"].sum()),
-                    "coverage_rate": float(g["gsize"].sum() / len(t_labels)),
-                    "multi_groups": len(ns),
-                    "full_k_groups": len(fk),
-                    "singletons": singletons,
-                    "multi_pos0": m_pos0,
-                    "multi_pos1": m_pos1,
-                    "multi_pos2": m_pos2,
-                    "multi_pos3plus": m_pos3,
-                    "fullk_pos0": f_pos0,
-                    "fullk_pos1": f_pos1,
-                    "fullk_pos2": f_pos2,
-                    "fullk_pos3plus": f_pos3,
-                    "mean_s0_tok": mean_s0_tok,
-                    "mean_s1_tok": m_s1,
-                    "mean_s2_tok": m_s2,
-                    "s1_tok_ratio_vs_s0": m_s1 / (avg_sz * mean_s0_tok) if len(ns) else float("nan"),
-                    "s2_tok_ratio_vs_s0": m_s2 / (avg_sz * mean_s0_tok) if len(ns) else float("nan"),
-                    "cal_frozen_s1_groups": s1_c_cnt,
-                }
-            )
-
-            # Evaluate replayability for all controlled regimes on this (task, bucket, k)
-            regimes = CONTROLLED_REGIMES_K4 if k == 4 else CONTROLLED_REGIMES_K8
-            for mode_name, sup_dict in (
-                (
-                    "strict_full_k",
-                    {"pos0": f_pos0, "pos1": f_pos1, "pos2": f_pos2, "pos_multi": f_pos2 + f_pos3},
-                ),
-                (
-                    "relaxed_multi_group",
-                    {"pos0": m_pos0, "pos1": m_pos1, "pos2": m_pos2, "pos_multi": m_pos2 + m_pos3},
-                ),
-            ):
-                for reg_name, req in regimes.items():
-                    status, scale_pct, bottleneck = classify_replayability(sup_dict, req)
-                    replay_rows.append(
-                        {
-                            "task": task,
-                            "op_kind": TASK_OP_KIND[task],
-                            "bucket": str(bkt),
-                            "k": int(k),
-                            "group_mode": mode_name,
-                            "regime": reg_name,
-                            "status": status,
-                            "max_scale_pct": scale_pct,
-                            "bottleneck": bottleneck,
-                            "avail_pos0": sup_dict["pos0"],
-                            "avail_pos1": sup_dict["pos1"],
-                            "avail_pos2": sup_dict["pos2"],
-                            "avail_pos_multi": sup_dict["pos_multi"],
-                        }
-                    )
-
-    # Fill token proxy ratios for tasks with 0 frozen groups (fever_refutes mirrors fever_supports; movie_positive mirrors movie_negative)
-    for dst, src in (("fever_refutes", "fever_supports"), ("movie_positive", "movie_negative")):
-        ratio_tok = task_tok_stats[dst]["mean_s0_tok"] / task_tok_stats[src]["mean_s0_tok"]
-        for k in (4, 8):
-            task_tok_stats[dst][f"s1_tok_k{k}"] = task_tok_stats[src][f"s1_tok_k{k}"] * ratio_tok
-            task_tok_stats[dst][f"s2_tok_k{k}"] = task_tok_stats[src][f"s2_tok_k{k}"] * ratio_tok
-            task_tok_stats[dst][f"s1_ratio_k{k}"] = task_tok_stats[src][f"s1_ratio_k{k}"]
-            task_tok_stats[dst][f"s2_ratio_k{k}"] = task_tok_stats[src][f"s2_ratio_k{k}"]
-
-    # 2. Backfill cost estimation:
-    #    (A) Natural missing buckets under canonical 4-bucket plans (needed for full-query §2.4 and full-coverage natural §2.2)
-    #    (B) Controlled sparse/dispersed/concentrated synthetic groups for §2.3 (400 k=4 + 200 k=8 groups per target task)
-    supply_df = pd.DataFrame(supply_rows)
-    backfill_rows = []
-
-    for task in EXT8_TASKS:
-        sid = CANONICAL_B4_SCHEME[task]
-        sub_p = profiles[
-            (profiles["task_id"] == task) & (profiles["split"] == "test") & (profiles["scheme_id"] == sid)
-        ]
-        if sub_p.empty and "__zero_quantile__" in sid:
-            sid = sid.replace("__zero_quantile__", "__quantile__")
-            sub_p = profiles[
-                (profiles["task_id"] == task) & (profiles["split"] == "test") & (profiles["scheme_id"] == sid)
-            ]
-
-        # Covered groups in development-v1
-        cov_k4 = int(supply_df[(supply_df["task"] == task) & (supply_df["k"] == 4)]["multi_groups"].sum())
-        cov_k8 = int(supply_df[(supply_df["task"] == task) & (supply_df["k"] == 8)]["multi_groups"].sum())
-        cov_items = int(supply_df[(supply_df["task"] == task) & (supply_df["k"] == 4)]["n_bucket_items"].sum())
-
-        p4 = sub_p[sub_p["k"] == 4]
-        p8 = sub_p[sub_p["k"] == 8]
-        tot_g4 = int(p4["groups_multi"].sum())
-        tot_g8 = int(p8["groups_multi"].sum())
-
-        # Determine reusable vs missing groups under canonical 4-bucket plan:
-        # - BioDEX b0 (8061/8061) is 100% reusable; only b1+b2+b3 need backfill.
-        # - Enron b0+b1+b2 is merged (376/376): reusable for 2-bucket {b0+b1+b2, b3} plan (only b3 missing);
-        #   if splitting b0/b1/b2 separately into 4 buckets, all 4 buckets must be re-collected.
-        # - ESCI/FEVER/Movie dev-v1 collected sub-slices (~25%) of high-density buckets; remaining ~75% of b2/b3 + 100% of b0/b1 need backfill.
-        if task == "biodex_reaction":
-            miss_g4 = int(p4[p4["bucket_id"] > 0]["groups_multi"].sum())
-            miss_g8 = int(p8[p8["bucket_id"] > 0]["groups_multi"].sum())
-            miss_items = int(p4[p4["bucket_id"] > 0]["n_items"].sum())
-            note = "复用 b0 (8,061 项)；补采 b1–b3 (4,439 项)"
-        elif task.startswith("enron_"):
-            miss_g4 = int(p4[p4["bucket_id"] == 3]["groups_multi"].sum())
-            miss_g8 = int(p8[p8["bucket_id"] == 3]["groups_multi"].sum())
-            miss_items = int(p4[p4["bucket_id"] == 3]["n_items"].sum())
-            note = "复用合并稀疏桶 b0+b1+b2 (376 项) 组成 2 桶对照，仅补采 b3 (124 项)；若拆为独立 4 桶须重采全域 500 项"
         else:
-            miss_g4 = max(tot_g4 - cov_k4, 0)
-            miss_g8 = max(tot_g8 - cov_k8, 0)
-            miss_items = max(int(p4["n_items"].sum()) - cov_items, 0)
+            s2_by_key = {
+                (r["bucket_id"], int(r["requested_k"]), r["group_key"]): int(r["prompt_tokens"])
+                for r in s2_t
+            }
+            g_records = []
+            for r in s1_t:
+                mems_t = tuple(str(m) for m in r["member_item_ids"])
+                k_req = int(r["requested_k"])
+                s1_p = int(r["prompt_tokens"])
+                s2_p = s2_by_key[(r["bucket_id"], k_req, r["group_key"])]
+                mem_s0_sum = int(sum(s0_tok[m] for m in mems_t))
+                npos = int(sum(t_labels[m] for m in mems_t))
+                if len(mems_t) > 1:
+                    existing_by_k[k_req].add(mems_t)
+                if len(mems_t) == k_req:
+                    frozen_full_k[k_req][min(npos, 3)].append((mems_t, s1_p, s2_p))
+                g_records.append(
+                    {
+                        "bucket": r["bucket_id"].split("::")[-1],
+                        "k": k_req,
+                        "gsize": len(mems_t),
+                        "pos": npos,
+                        "s1_tok": s1_p,
+                        "s2_tok": s2_p,
+                        "member_s0_sum": mem_s0_sum,
+                    }
+                )
+            df_g = pd.DataFrame(g_records)
+
+            # P1-1: Exact member-matched token ratio sum(group_tokens) / sum(member_s0_tokens)
+            for k in (4, 8):
+                gk = df_g[(df_g["k"] == k) & (df_g["gsize"] > 1)]
+                if not gk.empty:
+                    denom = float(gk["member_s0_sum"].sum())
+                    member_ratios[k] = (float(gk["s1_tok"].sum()) / denom, float(gk["s2_tok"].sum()) / denom)
+
+            for (bkt, k), g in df_g.groupby(["bucket", "k"], sort=True):
+                ns = g[g["gsize"] > 1]
+                fk = g[g["gsize"] == k]
+                singletons = int((g["gsize"] == 1).sum())
+                denom_ns = float(ns["member_s0_sum"].sum())
+                s1_ratio = float(ns["s1_tok"].sum()) / denom_ns if denom_ns > 0 else float("nan")
+                s2_ratio = float(ns["s2_tok"].sum()) / denom_ns if denom_ns > 0 else float("nan")
+                mean_s0_in_g = denom_ns / float(ns["gsize"].sum()) if len(ns) else float("nan")
+
+                m_pos0 = int((ns["pos"] == 0).sum())
+                m_pos1 = int((ns["pos"] == 1).sum())
+                m_pos2 = int((ns["pos"] == 2).sum())
+                m_pos3 = int((ns["pos"] >= 3).sum())
+                f_pos0 = int((fk["pos"] == 0).sum())
+                f_pos1 = int((fk["pos"] == 1).sum())
+                f_pos2 = int((fk["pos"] == 2).sum())
+                f_pos3 = int((fk["pos"] >= 3).sum())
+
+                supply_rows.append(
+                    {
+                        "task": task,
+                        "op": str(meta["op"]),
+                        "op_kind": TASK_OP_DETAIL[task],
+                        "bucket": str(bkt),
+                        "k": int(k),
+                        "n_test_total": len(t_labels),
+                        "n_bucket_items": int(g["gsize"].sum()),
+                        "coverage_rate": float(g["gsize"].sum() / len(t_labels)),
+                        "multi_groups": len(ns),
+                        "full_k_groups": len(fk),
+                        "singletons": singletons,
+                        "multi_pos0": m_pos0,
+                        "multi_pos1": m_pos1,
+                        "multi_pos2": m_pos2,
+                        "multi_pos3plus": m_pos3,
+                        "fullk_pos0": f_pos0,
+                        "fullk_pos1": f_pos1,
+                        "fullk_pos2": f_pos2,
+                        "fullk_pos3plus": f_pos3,
+                        "mean_s0_tok_task": mean_s0_tok,
+                        "mean_s0_tok_in_groups": mean_s0_in_g,
+                        "mean_s1_tok": float(ns["s1_tok"].mean()) if len(ns) else float("nan"),
+                        "mean_s2_tok": float(ns["s2_tok"].mean()) if len(ns) else float("nan"),
+                        "s1_tok_ratio_vs_member_s0": s1_ratio,
+                        "s2_tok_ratio_vs_member_s0": s2_ratio,
+                        "cal_frozen_s1_groups": s1_c_cnt,
+                    }
+                )
+
+                regimes = CONTROLLED_REGIMES_K4 if k == 4 else CONTROLLED_REGIMES_K8
+                for mode_name, sup_dict in (
+                    (
+                        "strict_full_k",
+                        {"pos0": f_pos0, "pos1": f_pos1, "pos2": f_pos2, "pos_multi": f_pos2 + f_pos3},
+                    ),
+                    (
+                        "relaxed_multi_group",
+                        {"pos0": m_pos0, "pos1": m_pos1, "pos2": m_pos2, "pos_multi": m_pos2 + m_pos3},
+                    ),
+                ):
+                    for reg_name, req in regimes.items():
+                        status, scale_pct, feas_g, bottleneck = classify_replayability(sup_dict, req)
+                        replay_rows.append(
+                            {
+                                "task": task,
+                                "op": str(meta["op"]),
+                                "op_kind": TASK_OP_DETAIL[task],
+                                "bucket": str(bkt),
+                                "k": int(k),
+                                "group_mode": mode_name,
+                                "regime": reg_name,
+                                "status": status,
+                                "exact_integer_scale_pct": scale_pct,
+                                "feasible_total_groups": feas_g,
+                                "bottleneck": bottleneck,
+                                "avail_pos0": sup_dict["pos0"],
+                                "avail_pos1": sup_dict["pos1"],
+                                "avail_pos2": sup_dict["pos2"],
+                                "avail_pos_multi": sup_dict["pos_multi"],
+                            }
+                        )
+
+        task_cache[task] = {
+            "meta": meta,
+            "df_t": df_t,
+            "sides": sides,
+            "t_labels": t_labels,
+            "t_gids": t_gids,
+            "s0_tok": s0_tok,
+            "member_chars_map": member_chars_map,
+            "existing_by_k": existing_by_k,
+            "frozen_full_k": frozen_full_k,
+            "member_ratios": member_ratios,
+        }
+
+    # Mirror member-matched token ratios for tasks with 0 frozen groups (identical prompt family)
+    for dst, src in (("fever_refutes", "fever_supports"), ("movie_positive", "movie_negative")):
+        task_cache[dst]["member_ratios"] = dict(task_cache[src]["member_ratios"])
+
+    # Pass 2 (P0-1 & P1-2): Re-assemble full canonical 4-bucket groups with E17 form_groups and diff by ordered members
+    supply_df = pd.DataFrame(supply_rows)
+    for task in EXT8_TASKS:
+        tc = task_cache[task]
+        meta = tc["meta"]
+        sid = CANONICAL_B4_SCHEME[task]
+        asgn = pd.read_parquet(partitions_dir / "assignments" / f"{task}.parquet")
+        df_t = tc["df_t"].merge(
+            asgn[asgn["split"] == "test"][["candidate_id", sid]],
+            on="candidate_id",
+            validate="one_to_one",
+        )
+        s0_tok = tc["s0_tok"]
+        existing_by_k = tc["existing_by_k"]
+        ratios = tc["member_ratios"]
+
+        # Full canonical 4-bucket assembly (Option 1: clean re-assembly, ordered-member diff)
+        canon_by_k: dict[int, set[tuple[str, ...]]] = {4: set(), 8: set()}
+        for k in (4, 8):
+            for b_id, cell in df_t.groupby(sid, sort=True):
+                gs = sl.form_groups(
+                    meta,
+                    cell,
+                    bucket_id=f"b{b_id}",
+                    k=k,
+                    seed=e17_cfg["seed"],
+                    sides=tc["sides"],
+                    max_prefill_tokens=max_prefill,
+                )
+                for g in gs:
+                    if g["group_size"] > 1:
+                        canon_by_k[k].add(tuple(str(x) for x in g["member_candidate_ids"]))
+
+        cov_eval = evaluate_canonical_group_coverage(canon_by_k, existing_by_k)
+
+        # For Enron, also evaluate merged-sparse 2-bucket {b0+b1+b2, b3} plan (reuses 100% of b0+b1+b2)
+        plan_variants: list[tuple[str, dict[int, set[tuple[str, ...]]], str]] = []
+        if task.startswith("enron_"):
+            merged_by_k: dict[int, set[tuple[str, ...]]] = {4: set(), 8: set()}
+            for k in (4, 8):
+                for b_lbl, mask in (("b0+b1+b2", df_t[sid] < 3), ("b3", df_t[sid] == 3)):
+                    gs = sl.form_groups(
+                        meta,
+                        df_t[mask],
+                        bucket_id=b_lbl,
+                        k=k,
+                        seed=e17_cfg["seed"],
+                        sides=tc["sides"],
+                        max_prefill_tokens=max_prefill,
+                    )
+                    for g in gs:
+                        if g["group_size"] > 1:
+                            merged_by_k[k].add(tuple(str(x) for x in g["member_candidate_ids"]))
+            plan_variants.append(
+                (
+                    "A_natural_full_reassembly",
+                    merged_by_k,
+                    "合并稀疏桶 {b0+b1+b2, b3} 两桶方案：有序成员精确复用 94/47 组，仅补采 b3",
+                )
+            )
+            plan_variants.append(
+                (
+                    "A_natural_enron_split4_alt",
+                    canon_by_k,
+                    "拆分为独立 4 桶 {b0,b1,b2,b3} 的备选方案：须几乎重采全域（有序成员仅匹配 0–1 组）",
+                )
+            )
+        else:
             note = (
-                "零冻结组，须全量补采 b0–b3"
-                if cov_items == 0
-                else f"仅高密桶子切片已采 ({cov_items} 项)，须补齐低密桶 b0–b1 及剩余高密候选 ({miss_items} 项)"
+                "零冻结组，按规范 4 桶全量组装并补采"
+                if len(existing_by_k[4]) == 0
+                else (
+                    "b0 (8,061 项) 有序成员 100% 精确复用 (2,029/1,046 组)；仅补采 b1–b3"
+                    if task == "biodex_reaction"
+                    else (
+                        f"规范 4 桶全量重组后有序成员仅匹配 {cov_eval['canonical_matched_k4']}(k=4)/"
+                        f"{cov_eval['canonical_matched_k8']}(k=8) 组，按干净控制方案补采全部差集"
+                    )
+                )
+            )
+            plan_variants.append(("A_natural_full_reassembly", canon_by_k, note))
+
+        for cat_name, target_by_k, note in plan_variants:
+            miss4 = target_by_k[4] - existing_by_k[4]
+            miss8 = target_by_k[8] - existing_by_k[8]
+            match4 = len(target_by_k[4] & existing_by_k[4])
+            match8 = len(target_by_k[8] & existing_by_k[8])
+
+            s0_sum4 = float(sum(s0_tok[m] for mems in miss4 for m in mems))
+            s0_sum8 = float(sum(s0_tok[m] for mems in miss8 for m in mems))
+            r4_s1, r4_s2 = ratios[4]
+            r8_s1, r8_s2 = ratios[8]
+
+            c4 = estimate_tokens_backfill_cost(len(miss4), s0_sum4 * r4_s1, s0_sum4 * r4_s2, rates)
+            c8 = estimate_tokens_backfill_cost(len(miss8), s0_sum8 * r8_s1, s0_sum8 * r8_s2, rates)
+            backfill_rows.append(
+                {
+                    "category": cat_name,
+                    "task": task,
+                    "op": str(meta["op"]),
+                    "op_kind": TASK_OP_DETAIL[task],
+                    "scheme_id": sid,
+                    "target_groups_k4": len(target_by_k[4]),
+                    "matched_groups_k4": match4,
+                    "missing_groups_k4": len(miss4),
+                    "target_groups_k8": len(target_by_k[8]),
+                    "matched_groups_k8": match8,
+                    "missing_groups_k8": len(miss8),
+                    "new_requests_all4tiers_k4_k8": int(
+                        c4["new_requests_all4tiers_s1_s2"] + c8["new_requests_all4tiers_s1_s2"]
+                    ),
+                    "tokens_per_tier_m_k4_k8": float(c4["tokens_per_tier_m"] + c8["tokens_per_tier_m"]),
+                    "card_sec_4b_only": float(c4["card_sec_4b"] + c8["card_sec_4b"]),
+                    "card_sec_all4tiers": float(c4["card_sec_all4tiers"] + c8["card_sec_all4tiers"]),
+                    "card_min_all4tiers": float(c4["card_min_all4tiers"] + c8["card_min_all4tiers"]),
+                    "note": note,
+                }
             )
 
-        c4 = estimate_group_backfill_cost(
-            miss_g4, task_tok_stats[task]["s1_tok_k4"], task_tok_stats[task]["s2_tok_k4"], rates
+        # §2.4 Dynamic routing coverage audit (P1-2: zero hardcoded constants!)
+        t_sup4 = supply_df[(supply_df["task"] == task) & (supply_df["k"] == 4)]
+        cov_items = int(t_sup4["n_bucket_items"].sum())
+        n_tot = len(tc["t_labels"])
+        buckets_present = [b for b in t_sup4["bucket"].tolist() if b != "NONE"]
+
+        fc_row = feat_cost_meta[task]
+        bge_full_cs = float(fc_row["bge_m3_gpu_card_sec"])
+        bge_test_cs = bge_full_cs * (n_tot / float(fc_row["n_items"]))
+
+        primary_bf = next(
+            r for r in backfill_rows if r["category"] == "A_natural_full_reassembly" and r["task"] == task
         )
-        c8 = estimate_group_backfill_cost(
-            miss_g8, task_tok_stats[task]["s1_tok_k8"], task_tok_stats[task]["s2_tok_k8"], rates
-        )
-        backfill_rows.append(
+        routing_audit_rows.append(
             {
-                "category": "A_natural_missing_buckets",
                 "task": task,
-                "op_kind": TASK_OP_KIND[task],
-                "scheme_id": sid,
-                "missing_items": miss_items,
-                "missing_groups_k4": miss_g4,
-                "missing_groups_k8": miss_g8,
-                "new_requests_all4tiers_k4_k8": int(c4["new_requests_all4tiers_s1_s2"] + c8["new_requests_all4tiers_s1_s2"]),
-                "tokens_per_tier_m_k4_k8": float(c4["tokens_per_tier_m"] + c8["tokens_per_tier_m"]),
-                "card_sec_4b_only": float(c4["card_sec_4b"] + c8["card_sec_4b"]),
-                "card_sec_all4tiers": float(c4["card_sec_all4tiers"] + c8["card_sec_all4tiers"]),
-                "card_min_all4tiers": float(c4["card_min_all4tiers"] + c8["card_min_all4tiers"]),
-                "note": note,
+                "op": str(meta["op"]),
+                "op_kind": TASK_OP_DETAIL[task],
+                "canonical_scheme": sid,
+                "n_test_total": n_tot,
+                "s1_s2_covered_items": cov_items,
+                "coverage_rate": cov_items / n_tot,
+                "frozen_buckets_present": ",".join(buckets_present) if buckets_present else "NONE",
+                "canonical_4b_matched_k4": int(cov_eval["canonical_matched_k4"]),
+                "canonical_4b_missing_k4": int(cov_eval["canonical_missing_k4"]),
+                "canonical_4b_matched_k8": int(cov_eval["canonical_matched_k8"]),
+                "canonical_4b_missing_k8": int(cov_eval["canonical_missing_k8"]),
+                "full_query_4b_replayable": bool(cov_eval["full_query_4b_replayable"]),
+                "bge_feature_card_sec_e16_full": bge_full_cs,
+                "bge_feature_card_sec_test_prorated": bge_test_cs,
+                "backfill_missing_groups_k4": int(primary_bf["missing_groups_k4"]),
+                "backfill_missing_groups_k8": int(primary_bf["missing_groups_k8"]),
+                "backfill_requests_all4tiers": int(primary_bf["new_requests_all4tiers_k4_k8"]),
+                "backfill_card_min_all4tiers": float(primary_bf["card_min_all4tiers"]),
+                "s24_priority": (
+                    "P1_low_cost_complete_routing"
+                    if task in ("enron_entity", "enron_pipeline", "movie_negative", "fever_supports")
+                    else ("P1_shared_long_join" if task == "biodex_reaction" else "P2_scale_or_complementary")
+                ),
             }
         )
 
-    # Category B: Targeted §2.3 controlled synthetic group backfill (only S1/S2; S0 100% reused!)
-    # Standard controlled suite per task:
-    #   k=4: 5 regimes (R1, R2, R3, R4a, R4b) -> after deduplicating overlapping empty/single groups,
-    #        a clean disjoint pool of 100 empty + 60 single + 60 double + 60 multi(3+) = 280 groups at k=4
-    #        suffices to assemble ALL 5 regimes without replacement!
-    #   k=8: 50 empty + 30 single + 30 double + 30 multi(3+) = 140 groups at k=8.
-    # For biodex_reaction, empty & single are already abundant in b0, so only double/multi (120 k=4 + 60 k=8) or full 4-regime pool is needed.
-    controlled_targets = [
-        ("biodex_reaction", 120, 60, "b0 已含足够空组/单正例组；补采 120(k=4)+60(k=8) 个双正例/多正例共享侧组即可覆盖 R1–R4 全套对照（复用全量 S0）"),
-        ("esci_exact", 280, 140, "共享 query 双表 Join；从全域金标抽样重建 280(k=4)+140(k=8) 满员组覆盖 R1–R4 全部密度与集中/分散对照（复用全量 S0）"),
-        ("movie_negative", 280, 140, "代表性语义过滤任务；重建 280(k=4)+140(k=8) 满员组覆盖 R1–R4 全套受控密度（复用全量 S0）"),
-        ("fever_supports", 280, 140, "事实核验过滤任务；重建 280(k=4)+140(k=8) 满员组覆盖 R1–R4（并与 FEVER− 检验方向鲁棒性，复用全量 S0）"),
-    ]
-    for task, g4_n, g8_n, note in controlled_targets:
-        c4 = estimate_group_backfill_cost(
-            g4_n, task_tok_stats[task]["s1_tok_k4"], task_tok_stats[task]["s2_tok_k4"], rates
-        )
-        c8 = estimate_group_backfill_cost(
-            g8_n, task_tok_stats[task]["s1_tok_k8"], task_tok_stats[task]["s2_tok_k8"], rates
-        )
+    # Pass 3 (P0-2): Actually generate & validate executable controlled sparse group manifests
+    # for the 4 representative tasks (2 Join + 2 Filter), reusing frozen groups & sharing pool across R1-R4!
+    controlled_tasks = ("biodex_reaction", "esci_exact", "movie_negative", "fever_supports")
+    for task in controlled_tasks:
+        tc = task_cache[task]
+        ratios = tc["member_ratios"]
+        per_k_stats = {}
+        for k in (4, 8):
+            pool = construct_verified_controlled_pool(
+                task=task,
+                op=str(tc["meta"]["op"]),
+                k=k,
+                label_map=tc["t_labels"],
+                gid_map=tc["t_gids"],
+                s0_tok=tc["s0_tok"],
+                member_chars_map=tc["member_chars_map"],
+                frozen_full_k=tc["frozen_full_k"][k],
+                targets=CONTROLLED_POOL_TARGETS[k],
+                max_prefill_tokens=max_prefill,
+                seed=CONTROLLED_SUITE_SEED,
+            )
+            controlled_manifest_rows.extend(pool)
+            new_groups = [r for r in pool if not r["reused_from_dev_v1"]]
+            reused_groups = [r for r in pool if r["reused_from_dev_v1"]]
+            new_s0_sum = float(sum(r["member_s0_tok_sum"] for r in new_groups))
+            r_s1, r_s2 = ratios[k]
+            cost_k = estimate_tokens_backfill_cost(
+                len(new_groups), new_s0_sum * r_s1, new_s0_sum * r_s2, rates
+            )
+            per_k_stats[k] = (len(pool), len(reused_groups), len(new_groups), cost_k)
+
+        tot4, reu4, new4, c4 = per_k_stats[4]
+        tot8, reu8, new8, c8 = per_k_stats[8]
         backfill_rows.append(
             {
                 "category": "B_controlled_sparse_suite_s23",
                 "task": task,
-                "op_kind": TASK_OP_KIND[task],
-                "scheme_id": "controlled_R1_to_R4_pool",
-                "missing_items": 0,  # S0 100% reused from existing gold test pool
-                "missing_groups_k4": g4_n,
-                "missing_groups_k8": g8_n,
-                "new_requests_all4tiers_k4_k8": int(c4["new_requests_all4tiers_s1_s2"] + c8["new_requests_all4tiers_s1_s2"]),
+                "op": str(tc["meta"]["op"]),
+                "op_kind": TASK_OP_DETAIL[task],
+                "scheme_id": "verified_disjoint_master_pool_R1_R4",
+                "target_groups_k4": tot4,
+                "matched_groups_k4": reu4,
+                "missing_groups_k4": new4,
+                "target_groups_k8": tot8,
+                "matched_groups_k8": reu8,
+                "missing_groups_k8": new8,
+                "new_requests_all4tiers_k4_k8": int(
+                    c4["new_requests_all4tiers_s1_s2"] + c8["new_requests_all4tiers_s1_s2"]
+                ),
                 "tokens_per_tier_m_k4_k8": float(c4["tokens_per_tier_m"] + c8["tokens_per_tier_m"]),
                 "card_sec_4b_only": float(c4["card_sec_4b"] + c8["card_sec_4b"]),
                 "card_sec_all4tiers": float(c4["card_sec_all4tiers"] + c8["card_sec_all4tiers"]),
                 "card_min_all4tiers": float(c4["card_min_all4tiers"] + c8["card_min_all4tiers"]),
-                "note": note,
+                "note": (
+                    f"已实生成并校验无重叠/共享侧/上下文约束的主组池 (k=4:{tot4}组复用{reu4}组, "
+                    f"k=8:{tot8}组复用{reu8}组)，跨 R1–R4 共享池且各条件内零重叠，S0 100% 复用"
+                ),
             }
         )
 
-    backfill_df = pd.DataFrame(backfill_rows)
-
-    # 3. §2.4 External coverage audit + local single-bucket probe baseline (384 runs)
     probes = outcomes[
-        (outcomes["mode"] == "probe") & (outcomes["size"] == 16) & (outcomes["goal"] == "U_bal") & (outcomes["k"] > 0)
+        (outcomes["mode"] == "probe")
+        & (outcomes["size"] == 16)
+        & (outcomes["goal"] == "U_bal")
+        & (outcomes["k"] > 0)
     ].copy()
     probe_local_df = (
         probes.groupby(["task", "bucket", "kind"], as_index=False)
@@ -743,42 +1143,12 @@ def compute_section_23_and_24(
         )
     )
 
-    routing_audit_rows = []
-    bf_nat = backfill_df[backfill_df["category"] == "A_natural_missing_buckets"].set_index("task")
-    for task in EXT8_TASKS:
-        t_sup = supply_df[(supply_df["task"] == task) & (supply_df["k"] == 4)]
-        cov_items = int(t_sup["n_bucket_items"].sum())
-        n_tot = int(task_tok_stats[task]["n_test"])
-        buckets_present = [b for b in t_sup["bucket"].tolist() if b != "NONE"]
-        full_4b_ready = False  # verified below
-        assert cov_items < n_tot, f"unexpected full coverage on {task}"
-        bf = bf_nat.loc[task]
-        routing_audit_rows.append(
-            {
-                "task": task,
-                "op_kind": TASK_OP_KIND[task],
-                "canonical_scheme": CANONICAL_B4_SCHEME[task],
-                "n_test_total": n_tot,
-                "s1_s2_covered_items": cov_items,
-                "coverage_rate": cov_items / n_tot,
-                "frozen_buckets_present": ",".join(buckets_present) if buckets_present else "NONE",
-                "full_query_4b_replayable": full_4b_ready,
-                "bge_feature_card_sec": feat_costs.get(task, 0.0),
-                "backfill_missing_groups_k4": int(bf["missing_groups_k4"]),
-                "backfill_missing_groups_k8": int(bf["missing_groups_k8"]),
-                "backfill_card_min_all4tiers": float(bf["card_min_all4tiers"]),
-                "s24_priority": (
-                    "P1_low_cost_complete_routing"
-                    if task in ("enron_entity", "enron_pipeline", "movie_negative", "fever_supports")
-                    else ("P1_shared_long_join" if task == "biodex_reaction" else "P2_scale_or_complementary")
-                ),
-            }
-        )
-
     return {
         "s23_frozen_group_supply.csv": supply_df,
+        "s23_entity_capacity.csv": pd.DataFrame(entity_cap_rows),
         "s23_replayability_matrix.csv": pd.DataFrame(replay_rows),
-        "s23_backfill_estimates.csv": backfill_df,
+        "s23_controlled_groups_manifest.csv": pd.DataFrame(controlled_manifest_rows),
+        "s23_backfill_estimates.csv": pd.DataFrame(backfill_rows),
         "s24_local_probe_baseline.csv": probe_local_df,
         "s24_routing_coverage_and_design.csv": pd.DataFrame(routing_audit_rows),
     }
@@ -800,6 +1170,8 @@ def build_delta_comparison(
     rep = s23_24_tables["s23_replayability_matrix.csv"]
     strict_ok = int((rep[rep["group_mode"] == "strict_full_k"]["status"] == "CPU_REPLAYABLE").sum())
     strict_tot = int((rep["group_mode"] == "strict_full_k").sum())
+    r24 = s23_24_tables["s24_routing_coverage_and_design.csv"]
+    full_ready_cnt = int(r24["full_query_4b_replayable"].sum())
 
     rows = [
         {
@@ -820,15 +1192,15 @@ def build_delta_comparison(
             "section": "2.3",
             "metric": "本节主题与受控稀疏负载可重放性",
             "original_mixed": "原 2.3 为 S4 标尺与闭包案例（正例全在 SemCEB Q064/Q068）",
-            "external_gold": f"新 2.3 受控稀疏可重放审计：严格满员组下仅 {strict_ok}/{strict_tot} 组合可直接 CPU 重放，无一任务能仅靠现有冻结组完成全部 R1–R4 对照",
-            "conclusion_change": "原 2.3 移入历史存档；新 2.3 量化了冻结组供给瓶颈（缺多正例组与满员稀疏组），给出复用全量 S0 后的低成本补采清单",
+            "external_gold": f"新 2.3 受控稀疏可重放审计：严格满员组下仅 {strict_ok}/{strict_tot} 组合可直接 CPU 重放；已实生成并校验 4 题无重叠主组池清单",
+            "conclusion_change": "原 2.3 移入历史存档；新 2.3 修正成员匹配 Token 比例（Enron 实际达 91.3%–97.3%，几乎无摊销）并交付可执行校验清单",
         },
         {
             "section": "2.4",
             "metric": "付费全局 vs 逐桶结构选择覆盖范围",
             "original_mixed": "仅 3 道 SemCEB 查询（Q023/Q068/Q083）有全域冻结组",
-            "external_gold": "外部 8 题全域 4 桶覆盖为 0/8；单桶本地探针（384 次）确认高密负对照 0/240 误放行、BioDEX b0 23/24 过线、Enron 小桶探针难摊销",
-            "conclusion_change": "外部全查询付费路由尚缺证据，不能直接沿用 SemCEB 三题结论；交付新同域对照方案与分阶段补采估算",
+            "external_gold": f"外部 8 题全域 4 桶覆盖为 {full_ready_cnt}/8；单桶本地探针（384 次）确认高密负对照 0/240 误放行、BioDEX b0 23/24 过线、Enron 小桶探针难摊销",
+            "conclusion_change": "外部全查询付费路由尚缺证据，不能直接沿用 SemCEB 三题结论；按 E17 全量重组精确差集交付补采清单与新同域对照方案",
         },
     ]
     return pd.DataFrame(rows)
@@ -848,8 +1220,8 @@ def run_external_gold(
     guard_sealed_paths(out_dir, partitions_dir, main2_questions, main2_audited, snapshot_dir, e16_dir, e17_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    s21 = compute_section_21(partitions_dir)
-    s22 = compute_section_22(main2_questions, main2_audited, e16_dir)
+    s21 = compute_section_21(partitions_dir, e16_dir)
+    s22 = compute_section_22(main2_questions, main2_audited, e16_dir, e17_dir)
     s23_24 = compute_section_23_and_24(snapshot_dir, partitions_dir, main2_audited, e16_dir, e17_dir)
     delta = build_delta_comparison(partitions_dir, s21, s22, s23_24)
 
@@ -868,6 +1240,10 @@ def run_external_gold(
     wins = bc_ext["choice"].value_counts().to_dict()
     rep = s23_24["s23_replayability_matrix.csv"]
     bf = s23_24["s23_backfill_estimates.csv"]
+    r24 = s23_24["s24_routing_coverage_and_design.csv"]
+
+    bf_nat = bf[bf["category"] == "A_natural_full_reassembly"]
+    bf_ctrl = bf[bf["category"] == "B_controlled_sparse_suite_s23"]
 
     tracked_inputs = [
         partitions_dir / "manifest.json",
@@ -887,6 +1263,7 @@ def run_external_gold(
         "external_complete_tasks": list(EXT8_TASKS),
         "external_partial_tasks": list(EXT_PARTIAL_TASKS),
         "bootstrap_seed": 20261213,
+        "controlled_suite_seed": CONTROLLED_SUITE_SEED,
         "gpu_executed": False,
         "bge_recomputed": False,
         "inputs": {
@@ -908,12 +1285,15 @@ def run_external_gold(
                 "S1": int(bc_ext["S1_passed"].sum()),
                 "S2": int(bc_ext["S2_passed"].sum()),
             },
-            "s23_strict_full_k_replayable": int((rep[rep["group_mode"] == "strict_full_k"]["status"] == "CPU_REPLAYABLE").sum()),
-            "s23_strict_full_k_total": int((rep["group_mode"] == "strict_full_k").sum()),
-            "s23_controlled_suite_4tasks_card_min_all4tiers": round(
-                float(bf[bf["category"] == "B_controlled_sparse_suite_s23"]["card_min_all4tiers"].sum()), 2
+            "s23_strict_full_k_replayable": int(
+                (rep[rep["group_mode"] == "strict_full_k"]["status"] == "CPU_REPLAYABLE").sum()
             ),
-            "s24_ext8_full_4bucket_replayable_tasks": 0,
+            "s23_strict_full_k_total": int((rep["group_mode"] == "strict_full_k").sum()),
+            "s23_natural_full_reassembly_requests_all4tiers": int(bf_nat["new_requests_all4tiers_k4_k8"].sum()),
+            "s23_natural_full_reassembly_card_min_all4tiers": round(float(bf_nat["card_min_all4tiers"].sum()), 2),
+            "s23_controlled_suite_4tasks_requests_all4tiers": int(bf_ctrl["new_requests_all4tiers_k4_k8"].sum()),
+            "s23_controlled_suite_4tasks_card_min_all4tiers": round(float(bf_ctrl["card_min_all4tiers"].sum()), 2),
+            "s24_ext8_full_4bucket_replayable_tasks": int(r24["full_query_4b_replayable"].sum()),
         },
         "digests": {
             str(p): sha256(p.read_bytes()).hexdigest()
@@ -962,8 +1342,7 @@ def plot_partition_features_ext(out_dir: Path, partitions_dir: Path, dest: Path)
         a.bar(x + 0.26 * (i - 1), vals, width=0.24, color=color, label=lbl)
     guide(a, 0.10)
     a.axvline(4.5, color="#c9d3dd", lw=1.1, ls=":")
-    tick_labels_a = [TASK_SHORT_LABELS[t].replace(" ", "\n") for t in order]
-    a.set_xticks(x, tick_labels_a, fontsize=8.8)
+    a.set_xticks(x, [TASK_SHORT_LABELS[t].replace(" ", "\n") for t in order], fontsize=8.8)
     a.set(
         ylim=(0, 0.275),
         xlabel="左侧五题语义主导  ·  右侧三题词法主导（Enron 关键词合并退化记 0）",
@@ -971,7 +1350,6 @@ def plot_partition_features_ext(out_dir: Path, partitions_dir: Path, dest: Path)
     )
     a.legend(loc="upper center", bbox_to_anchor=(0.5, -0.24), ncol=3, fontsize=9.0)
 
-    # Panel B: Movie direction flip + BioDEX/Enron lexical enrichment (normalized/percentage)
     mv_pos = paired[paired["anchor"] == "movie_positive"].sort_values("bucket_id")
     mv_neg = paired[paired["anchor"] == "movie_negative"].sort_values("bucket_id")
     b.plot(mv_pos["bucket_id"], mv_pos["anchor_pos_rate"] * 100, "o-", color=BLUE, lw=2.3, label="Movie+（好评词桶）")
@@ -1074,7 +1452,6 @@ def plot_groups_ext6(out_dir: Path, dest: Path) -> None:
     )
     a.legend(loc="upper center", bbox_to_anchor=(0.5, -0.27), ncol=2, fontsize=9.0)
 
-    # Panel B: Sparse 3 buckets comparing S0 vs S1 vs S2 mean recall across 4 tiers x 2 k
     sub_b = by_b[~by_b["is_high_density_control"]].reset_index(drop=True)
     xb = np.arange(len(sub_b))
     wb = 0.25
@@ -1107,22 +1484,19 @@ def plot_supply_and_backfill_ext(out_dir: Path, dest: Path) -> None:
 
     fig, a, b = panels(
         "A   外部冻结组供给分布（k=4 满员组，对照受控需求）",
-        "B   外部八题 S1/S2 缺口补采预估 GPU 卡分（四档合计）",
+        "B   外部八题精确差集补采预估 GPU 卡分（四档合计）",
     )
 
-    # Panel A: full-k=4 group supply stacked bar (pos0, pos1, pos2, pos3+) across captured buckets
     sup4 = sup[sup["k"] == 4].copy().reset_index(drop=True)
     xa = np.arange(len(sup4))
     lbls = [
         f"{TASK_SHORT_LABELS[r.task]}\n{r.bucket.replace('b0+b1+b2', 'b0-2')}"
         for r in sup4.itertuples()
     ]
-    # Use log1p or cap display? BioDEX has 1913 empty while others have 0-100; use log scale on y for grouped bars!
     w = 0.25
     v0 = sup4["fullk_pos0"].to_numpy(dtype=float)
     v1 = sup4["fullk_pos1"].to_numpy(dtype=float)
     vm = (sup4["fullk_pos2"] + sup4["fullk_pos3plus"]).to_numpy(dtype=float)
-    # Plot grouped bars with symlog y-axis so 0, 1, 13, 55, 1913 are all legible!
     a.bar(xa - w - 0.01, v0, w, color=TEAL, label="空组 (pos=0)")
     a.bar(xa, v1, w, color=GOLD, label="单正例组 (pos=1)")
     a.bar(xa + w + 0.01, vm, w, color=RED, label="多正例组 (pos≥2)")
@@ -1132,15 +1506,20 @@ def plot_supply_and_backfill_ext(out_dir: Path, dest: Path) -> None:
     for i in range(len(sup4)):
         for dx, val in ((-w - 0.01, v0[i]), (0.0, v1[i]), (w + 0.01, vm[i])):
             if val > 0:
-                y_txt = val * 1.15 if val >= 25 else val + 1.0
                 if 13 <= val <= 19:
-                    y_txt = val * 0.72
-                    va_txt = "top"
-                    c_txt = "white"
+                    y_txt, va_txt, c_txt = val * 0.72, "top", "white"
                 else:
-                    va_txt = "bottom"
-                    c_txt = INK
-                a.text(xa[i] + dx, y_txt, f"{int(val)}", ha="center", va=va_txt, fontsize=6.9, color=c_txt, fontweight="bold" if c_txt == "white" else "normal")
+                    y_txt, va_txt, c_txt = (val * 1.15 if val >= 25 else val + 1.0), "bottom", INK
+                a.text(
+                    xa[i] + dx,
+                    y_txt,
+                    f"{int(val)}",
+                    ha="center",
+                    va=va_txt,
+                    fontsize=6.9,
+                    color=c_txt,
+                    fontweight="bold" if c_txt == "white" else "normal",
+                )
     a.set_xticks(xa, lbls, fontsize=7.7)
     a.set(
         ylim=(0, 3800),
@@ -1149,8 +1528,7 @@ def plot_supply_and_backfill_ext(out_dir: Path, dest: Path) -> None:
     )
     a.legend(loc="upper center", bbox_to_anchor=(0.5, -0.24), ncol=3, fontsize=8.0, columnspacing=0.8)
 
-    # Panel B: Backfill card-minutes (all 4 tiers, S1+S2, k=4&8) comparing Category A (natural missing) vs Category B (controlled R1-R4)
-    bf_a = bf[bf["category"] == "A_natural_missing_buckets"].set_index("task")
+    bf_a = bf[bf["category"] == "A_natural_full_reassembly"].set_index("task")
     bf_b = bf[bf["category"] == "B_controlled_sparse_suite_s23"].set_index("task")
     order_b = [
         "enron_entity",
@@ -1166,20 +1544,20 @@ def plot_supply_and_backfill_ext(out_dir: Path, dest: Path) -> None:
     va = [float(bf_a.loc[t, "card_min_all4tiers"]) for t in order_b]
     vb = [float(bf_b.loc[t, "card_min_all4tiers"]) if t in bf_b.index else 0.0 for t in order_b]
     wb = 0.36
-    ba = b.bar(xb - wb / 2 - 0.01, va, wb, color=BLUE, label="A: 补齐自然缺失桶（解锁全域 §2.4）")
-    bb = b.bar(xb + wb / 2 + 0.01, vb, wb, color=TEAL, label="B: 补采受控稀疏组池（解锁 §2.3 R1–R4）")
+    ba = b.bar(xb - wb / 2 - 0.01, va, wb, color=BLUE, label="A: 全量重组精确差集（解锁全域 §2.4）")
+    bb = b.bar(xb + wb / 2 + 0.01, vb, wb, color=TEAL, label="B: 已校验受控稀疏主组池（解锁 §2.3 R1–R4）")
     for rect, v in zip(ba, va, strict=True):
-        b.text(rect.get_x() + rect.get_width() / 2, v + 3, f"{v:.1f}m", ha="center", va="bottom", fontsize=7.3, color=INK)
+        b.text(rect.get_x() + rect.get_width() / 2, v + 2.5, f"{v:.1f}m", ha="center", va="bottom", fontsize=7.3, color=INK)
     for rect, v in zip(bb, vb, strict=True):
         if v > 0:
-            b.text(rect.get_x() + rect.get_width() / 2, v + 3, f"{v:.1f}m", ha="center", va="bottom", fontsize=7.3, color=TEAL)
+            b.text(rect.get_x() + rect.get_width() / 2, v + 2.5, f"{v:.1f}m", ha="center", va="bottom", fontsize=7.3, color=TEAL)
     b.set_xticks(xb, [TASK_SHORT_LABELS[t].replace(" ", "\n") for t in order_b], fontsize=8.3)
     b.set(
         ylim=(0, max(va) * 1.18),
-        xlabel="外部八道完整任务（估算含四档 S1+S2 与 k=4/8；S0 全部复用）",
-        ylabel="预估四档合计补采耗时（GPU 卡分钟）",
+        xlabel="外部八题按成员匹配 Token 比例估算（四档 S1+S2, k=4/8；S0 复用）",
+        ylabel="预估四档合计补采卡分（不含加载/切档）",
     )
-    b.legend(loc="upper center", bbox_to_anchor=(0.5, -0.24), ncol=1, fontsize=8.6)
+    b.legend(loc="upper center", bbox_to_anchor=(0.5, -0.24), ncol=1, fontsize=8.5)
     save(fig, dest, "supply-and-backfill-ext")
 
 

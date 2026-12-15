@@ -592,6 +592,19 @@ def run_external_gold(
     esc_curves_ext8 = filter_external_tasks(esc_curves, include_partial=False)
     esc_captured_ext8 = summarize_captured_utility(esc_curves_ext8)
     esc_policy_ext8 = filter_external_tasks(esc_policy, include_partial=False)
+    esc_policy_summary = (
+        esc_policy_ext8.groupby("pair", as_index=False)
+        .agg(
+            n_tasks=("task", "size"),
+            mean_alpha_items=("alpha_items", "mean"),
+            mean_alpha_cost=("alpha_cost", "mean"),
+            mean_cost_ratio_vs_high=("cost_ratio_vs_high", "mean"),
+            mean_du_vs_low=("du_vs_low", "mean"),
+            mean_du_vs_high=("du_vs_high", "mean"),
+            util_beats_high_count=("du_vs_high", lambda s: int((s > 1e-12).sum())),
+            cost_exceeds_high_count=("cost_exceeds_high", lambda s: int(s.sum())),
+        )
+    )
 
     # Recompute grid check on EXT8 (item fraction vs cost fraction break-even)
     items_gt_be = int(
@@ -607,6 +620,7 @@ def run_external_gold(
                 "total_grid_points": len(esc_curves_ext8),
                 "items_gt_be_but_cost_below": items_gt_be,
                 "cal_policy_total_runs": len(esc_policy_ext8),
+                "cal_policy_util_beats_high_count": int((esc_policy_ext8["du_vs_high"] > 1e-12).sum()),
                 "cal_policy_exceeds_count": int(esc_policy_ext8["cost_exceeds_high"].sum()),
             }
         ]
@@ -637,6 +651,7 @@ def run_external_gold(
         "escalation_ext8_curves.csv": esc_curves_ext8,
         "escalation_ext8_captured.csv": esc_captured_ext8,
         "escalation_ext8_cal_policy.csv": esc_policy_ext8,
+        "escalation_ext8_cal_policy_summary.csv": esc_policy_summary,
         "escalation_ext8_grid_check.csv": esc_grid_ext8,
         "fallback_ext_tiers.csv": fb_ext_tiers,
         "fallback_ext_by_bucket.csv": fb_ext_by_bucket,

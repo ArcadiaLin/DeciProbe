@@ -174,6 +174,16 @@ def test_main1_external_gold_artifacts_invariants():
         df = pd.read_csv(out / csv_name)
         assert not df["task"].str.startswith("semceb_").any(), f"SemCEB leaked in {csv_name}"
 
+    # Verify §1.3 cal_policy distinguishes utility > high from cost > high
+    pol_sum = pd.read_csv(out / "escalation_ext8_cal_policy_summary.csv").set_index("pair")
+    assert (pol_sum["cost_exceeds_high_count"] == 0).all()
+    assert pol_sum.loc["tdec_0p8b->tdec_2b", "util_beats_high_count"] == 2
+    assert pol_sum.loc["tdec_0p8b->tdec_4b", "util_beats_high_count"] == 1
+    assert pol_sum.loc["tdec_0p8b->tdec_9b", "util_beats_high_count"] == 1
+    assert pol_sum.loc["tdec_2b->tdec_4b", "util_beats_high_count"] == 0
+    assert pol_sum.loc["tdec_2b->tdec_9b", "util_beats_high_count"] == 0
+    assert pol_sum.loc["tdec_4b->tdec_9b", "util_beats_high_count"] == 3
+
     # Verify §1.4 exact denominators and pass vs win counts
     fb = pd.read_csv(out / "fallback_ext_tiers.csv")
     assert (fb["cells"] == 16).all()
