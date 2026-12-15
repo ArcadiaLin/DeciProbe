@@ -187,10 +187,10 @@ def test_s23_controlled_sparse_eval_artifacts():
 
 
 @pytest.mark.skipif(
-    not Path("runs/main2/selectivity-sweep/protocol.json").exists(),
-    reason="selectivity sweep protocol not generated yet",
+    not Path("runs/main2/selectivity-sweep/eval_manifest.json").exists(),
+    reason="selectivity sweep eval not generated yet",
 )
-def test_selectivity_sweep_manifest_integrity():
+def test_selectivity_sweep_manifest_and_eval_integrity():
     sdir = Path("runs/main2/selectivity-sweep")
     proto = json.loads((sdir / "protocol.json").read_text(encoding="utf-8"))
     assert proto["workload_size_n"] == 400
@@ -199,3 +199,48 @@ def test_selectivity_sweep_manifest_integrity():
     assert (u["actual_s1_prompt_tokens"] <= 16384).all()
     assert (u["actual_s2_prompt_tokens"] <= 16384).all()
     assert not u["task"].str.startswith("semceb_").any()
+
+    ev = json.loads((sdir / "eval_manifest.json").read_text(encoding="utf-8"))
+    assert ev["total_seed_runs"] == 1872
+    assert ev["total_grid_cells"] == 312
+    opt = pd.read_csv(sdir / "sweep_optimal_regions.csv")
+    assert len(opt) == 312
+    assert not opt["task"].str.startswith("semceb_").any()
+    for fn in (
+        "s23-sweep-cost-curves.png",
+        "s23-sweep-utility-recall.png",
+        "s23-sweep-optimal-heatmap.png",
+    ):
+        p = Path("docs/experiments/main2/external-gold/figures") / fn
+        assert p.exists() and p.stat().st_size > 20_000
+
+
+@pytest.mark.skipif(
+    not Path("runs/main2/natural-routing-eval/manifest.json").exists(),
+    reason="natural-routing-eval not generated yet",
+)
+def test_natural_full_coverage_and_paid_routing_artifacts():
+    ndir = Path("runs/main2/natural-routing-eval")
+    man = json.loads((ndir / "manifest.json").read_text(encoding="utf-8"))
+    assert man["s22_bucket_cells"] == 224
+    assert man["s22_full_query_cells"] == 64
+    assert man["s24_natural_rows"] == 896
+    assert man["s24_synthetic_rows"] == 448
+
+    b = pd.read_csv(ndir / "s22_full_ext8_per_bucket.csv")
+    q = pd.read_csv(ndir / "s22_full_ext8_queries.csv")
+    r = pd.read_csv(ndir / "s24_paid_routing_ext8.csv")
+    syn = pd.read_csv(ndir / "s24_paid_routing_synthetic_4b.csv")
+    for df in (b, q, r, syn):
+        assert not df["task"].str.startswith("semceb_").any()
+    # Natural 8 tasks 100% coverage sum = 61,835
+    q4 = q[(q["tier"] == "tdec_4b") & (q["k"] == 4)]
+    assert int(q4["n_items"].sum()) == 61835
+    # Verify Oracle_PerBucket <= Direct_S0 on every cell
+    orc = r[r["mode"] == "Oracle_PerBucket"]
+    assert (orc["cr"] <= 1.0 + 1e-9).all()
+    # Verify synthetic tasks are strictly isolated (prefixed synthetic_4b_)
+    assert syn["task"].str.startswith("synthetic_4b_").all()
+    for fn in ("s22-full-ext8-buckets.png", "s24-paid-routing-ext8.png"):
+        p = Path("docs/experiments/main2/external-gold/figures") / fn
+        assert p.exists() and p.stat().st_size > 20_000

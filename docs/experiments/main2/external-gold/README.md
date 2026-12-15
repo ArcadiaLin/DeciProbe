@@ -1,33 +1,37 @@
-# 主实验二（外部人工金标版）· 分区与结构适用域
+# 主实验二（外部人工金标版）· 分区、受控选择率与结构适用域
 
-2026-12-15 · **事后开发集子集分析与可重放性审计** · [原版混合口径报告](../README.md) · [主实验一（外部金标版）](../../main1/external-gold/README.md) · [vNext 计划](../../main3/vnext-optimization-plan.md) · [重整代码](../../../../experiments/main2/external_gold.py)
+2026-12-15 · **完整外部人工金标开发集实测版（含全量自然补采 + R1–R4b + 0%–50% 选择率扫描）** · [原版混合口径报告](../README.md) · [主实验一（外部金标版）](../../main1/external-gold/README.md) · [vNext 计划](../../main3/vnext-optimization-plan.md)
 
-**本报告严格剔除采用 LLM 参考标签的 9 道 SemCEB 查询，复用 `runs/main2/partitions-v1/`、`runs/main2/questions2/` 与 `runs/main2/audited/` 已有开发产物，在外部人工金标口径下重整 §2.1–§2.2，并完成新 §2.3（受控稀疏可重放性与补采需求）和 §2.4（外部任务付费路由覆盖审计与新对照设计）。** 原版报告、配图、原 §2.3 标尺与闭包案例及运行目录保持原封不动；本轮不重算 BGE-M3、不启动 GPU 补采、不触碰封存确认集。
+**本报告严格剔除采用 LLM 参考标签的 9 道 SemCEB 查询，在完整外部人工金标开发集（8 道完整标注任务共 61,835 项 + 2 道部分标注辅助任务）上，完成分区有效性重整（§2.1）、基于方案 A 100% 全覆盖自然补采的 28 桶实测（§2.2）、基于受控主组池与 0%–50% 选择率扫描的 S1/S2 适用域与失效边界刻画（§2.3），以及外部八题全查询与独立构造异质四桶的付费结构路由实测（§2.4）。** 全部历史产物（`development-v1`、原版报告与图）保持原封不动，全程未触碰封存确认集。
 
-| 小节 | 外部金标重整内容 | 核心结果与相对原版的变化 |
+| 小节 | 外部人工金标完成内容 | 核心实测结果与结论边界 |
 |---|---|---|
-| [2.1 候选有序性与选择率](2.1-partition.md) | 从 `scheme_metrics.parquet` 筛出完整八题（部分标注两题单列），复用 53 套方案重绘分离度、方向、桶数与理想调用节省 | 与参考值精确对账：`Plan_C_bge_bm25_kw_4`（$k=8$）平均最佳方差占比 **16.45%**，理想 S1/S2 额外节省 **7.50% / 6.29%**；剔除总长度与 TF-IDF 的结论更强（边际增量均为精确 **0.00%**），但 B=6/8 在外部八题仍有提升 |
-| [2.2 自然分布下的结构收益](2.2-groups.md) | 复核六题、八个已采桶、四档、两种组大小的 **64 个外部配对条件**，比较成本、效用、召回与覆盖率，保留高密度负对照 | **重大变化**：64 格最低成本胜出 S0/S1/S2=**48/14/2**（原 160 格为 92/58/10）；高密度负对照 40/40 全部拒入；S2 仅在 Enron 两题 9B $k=4$ 省 1.7%/2.8%；BioDEX b0 上 S1 全胜 8 格但零真阳性召回 |
-| [2.3 受控选择率下的结构适用域](2.3-sparse-replay.md) | 盘点 `development-v1` 冻结整组供给与精确成员匹配 Token 比例，按整数块校验 R1–R4 重放可行性，按共享实体轮询实生成并经实机 New256 分词预检受控清单，按 E17 全量重组精确差集估算补采 | 严格满员组下仅 **4/80** 组合可全额 CPU 重放；Enron 判组实际占成员 S0 **91.3%–97.3%**（几乎无摊销）；已冻结 4 题无重叠受控主组池（全部 $\le 13,388$ 实测 Token、BioDEX $k=8$ `pos3plus` 覆盖 10/10 摘要），补采仅需 **5,136 请求 / 6.78 GPU 卡分** |
-| [2.4 付费结构选择](2.4-routing-design.md) | 动态审计外部八题规范 4 桶全量重组有序成员匹配率，汇总 384 次单桶本地探针基线，交付新对照设计与分阶段精确差集补采清单 | 原 2.4 三题均属 SemCEB；**外部八题全域 4 桶覆盖为 0/8**；本地探针高密负对照 0/240 误放行；按 E17 全量重组精确差集，首批 4 道低成本自然题需 **20.94 GPU 卡分**（全部八题 **173,136 请求 / 193.56 卡分**，纯计算估算） |
+| [2.1 候选有序性与选择率](2.1-partition.md) | 外部八题（部分标注两题单列）53 套分区方案复核，对账方差占比与理想调用节省 | `Plan_C_bge_bm25_kw_4`（$k=8$）平均最佳方差占比 **16.45%**，理想 S1/S2 节省 **7.50% / 6.29%**；语义与词法清晰互补（5:3），剔除总长度与 TF-IDF（边际增量精确 `0.00%`） |
+| [2.2 自然分布下的结构收益](2.2-groups.md) | 方案 A 双卡实采 173,136 请求发布 `external-natural-v1`，完成 **8 题 28 桶 / 224 桶格与 64 全查询格** 100% 覆盖重放 | 224 桶格胜出 **S0=182 / S1=42 / S2=0**（全部 42 个胜出格均位于阳性率 $\le 7.1\%$ 桶）；全查询仅 `biodex_reaction`（8/8，S1 `0.441×`）胜出；首次揭示低分难样本桶（`Movie− b0`、`ESCI b0`）S1 省钱但错关漏阳未过效用线 |
+| [2.3 受控稀疏与选择率扫描](2.3-sparse-replay.md) | (1) `controlled-sparse-v1` R1–R4b 160 格实测；(2) **新增 `selectivity-sweep-v1` 0%–50% 选择率扫描**（4 算子 × 9–10 档 × 3 种子 × 4 档 × $k\in\{4,8\}$，1,872 次运行 / 312 汇总格） | R1–R4b 胜出 **S0=85 / S1=65 / S2=10**（R4b 集中较 R4a 分散使 FEVER S1 再省 7.0 pct；BioDEX 9B R2/R3 与 FEVER 9B R4a 上 S2 严格胜出）；选择率扫描胜出 **S0=158 / S1=151 / S2=3**，精确标定 BioDEX `0%–30%`、Movie− `0%–5%`（质量受限）、FEVER+ `0%–2%`（成本受限；9B $k=8$ 1%–2% S2 胜出）、ESCI 仅 9B `0%–5%`（0.8B–4B 全阴性） |
+| [2.4 付费结构选择](2.4-routing-design.md) | 外部八题 100% 覆盖全查询付费路由（统一评测折算 BGE-M3 费）+ 严格单列的构造异质四桶稀疏路由验证 | `biodex_reaction` 在线实得 **50.5%–54.9%** 净节省（`0.451–0.495×` vs Oracle `0.433×`）；免费 `tok_ratio ≤ 0.90` 预筛将 Enron 试探税从 `+15%` 归零至 `1.000×`（八题总均 `1.009×`）；异质四桶对照暴露出 S0 误报导致零分歧探针误拒 `Movie− b0` 与小桶试探占比过高两大 Layer 3 核心瓶颈 |
 
-### 原结论变化与证据边界总览
+### 新增冻结快照与实测 GPU 账本（均严格隔离，未改动 `development-v1`）
 
-- **仍成立的原结论**：(1) 语义向量（BGE-M3）与词法匹配（BM25 / 关键词重合）在外部八题上保持清晰互补（5 题语义主导、3 题词法主导）；(2) 互补谓词（FEVER 正反、Movie 锚点切换）导致桶序翻转，控制器不能预设单调方向；(3) 四桶候选集 `{不分桶, BGE-M3, BM25, 关键词重合}` 足以剔除 `total_char_len` 与 `TF-IDF`（外部八题边际增量为精确 `0.00%`）；(4) 高密度负对照桶（阳性率 35.1%–75.6%）在强制执行下 40/40 失败，在付费单桶探针下 240/240 全部正确拒绝。
-- **发生显著变化的结论**：(1) 剔除 SemCEB Q068 后，**自然已采外部桶中 S2 几乎没有独立省钱优势**（仅 2/64 胜出且仅省 1.7%–2.8%）；(2) 外部八题上桶数增至 6–8 桶时理论方差占比与 S2 节省并未像原 17 题均值那样回落（Enron BM25 从 4 桶 0.206 升至 8 桶 0.445），锁定 4 桶的主要依据转为小样本任务（Enron 500 项）在 8 桶下的试探组数约束；(3) 极稀疏外部桶（BioDEX b0、Enron b0+b1+b2）上 S1 过线严重依赖关闭非空组抵消低档误报，存在“相对效用过线但真阳性召回归零”的边界风险。
-- **当前证据不足（须由后续独立补采验证）**：(1) 现有外部冻结组缺少 `2%–20%` 中等稀疏区与多正例组，无法仅靠 CPU 重放回答“同阳性率下分散 vs 集中分布如何区分 S1 与 S2”；(2) 外部八题尚无一题具备全域四桶 S1/S2 冻结组，无法直接评测“全查询统一选结构 vs 逐桶选结构”的付费净收益。
+| 冻结快照目录 | 用途与覆盖 | 实采新请求数 | 失败 / 未结 | 实测纯计算 GPU 耗时 | 快照版本哈希（前 12 位） |
+|---|---|---:|---:|---:|---|
+| `runs/acquisition/controlled-sparse-v1` | §2.3 R1–R4b 4 题受控主组池（复用 526 组 + 新采 642 组） | 5,136 | 0 / 0 | **9.41 卡分**（564.85 s） | `7b2ca7e93e26` |
+| `runs/acquisition/external-natural-v1` | §2.2 / §2.4 方案 A 外部八题规范全量重组（100% 覆盖 61,835 项） | 173,136 | 0 / 0 | **184.47 卡分**（11,068.21 s） | `575dbc25c5b0` |
+| `runs/acquisition/selectivity-sweep-v1` | §2.3 新增 0%–50% 受控选择率扫描（4 题 × 3 种子 × 耦合去重 8,696 组） | 69,568 | 0 / 0 | **67.95 卡分**（4,077.03 s） | `5b71fd7e8a36` |
+| **本轮 GPU 补采总计（GPU 0 & GPU 1）** | **全部四档 `T-Decision-1-{0.8B,2B,4B,9B}`，D2 New256 冻结协议** | **247,840** | **0 / 0** | **261.83 卡分**（15,710.08 s） | — |
 
-### 数据口径、版本与复现
-
-- **完整标注外部八题（主表，61,835 项）**：`biodex_reaction`、`esci_exact`、`fever_supports`、`fever_refutes`、`movie_negative`、`movie_positive`、`enron_entity`、`enron_pipeline`。
-- **部分标注外部两题（辅助单列）**：`rotowire_points20`（2,367 项 / 2,192 有标）、`enron_nonnews`（500 项 / 45 有标）。
-- **输入产物版本与种子**：`runs/main2/partitions-v1/`（`schema_version: main2-partitions-v1`，SHA256SUMS 校验锁定）、`runs/main2/questions2/`、`runs/main2/audited/`、`runs/acquisition/development-v1/`（版本 `576fc85d4f83...`）；E16 `task_segment` 费率；配对 Bootstrap 1,000 次，种子 `20261213`。
+### 复现入口
 
 ```bash
 export OPENBLAS_NUM_THREADS=1
-out=runs/main2/external-gold
-uv run --locked python -m experiments.main2.external_gold "$out" --dest docs/experiments/main2/external-gold/figures
-uv run --locked pytest -q tests/test_main2.py tests/test_main2_questions.py tests/test_main2_partitions.py tests/test_main2_external_gold.py
+# §2.1 & 历史对账基线
+uv run --locked python -m experiments.main2.external_gold runs/main2/external-gold --dest docs/experiments/main2/external-gold/figures
+# §2.3 R1–R4b 受控稀疏重放（纯 CPU，基于 controlled-sparse-v1）
+uv run --locked python -m experiments.main2.eval_controlled_sparse
+# §2.3 受控选择率扫描评测（纯 CPU，基于 selectivity-sweep-v1）
+uv run --locked python -m experiments.main2.selectivity_sweep evaluate
+# §2.2 全覆盖自然重放与 §2.4 付费结构路由（纯 CPU，基于 external-natural-v1 + selectivity-sweep-v1）
+uv run --locked python -m experiments.main2.eval_natural_routing
+# 全部单元测试与产物一致性测试
+uv run --locked pytest -q tests/test_main1*.py tests/test_main2*.py
 ```
-
-全部重整 CSV 与带对账摘要和 SHA-256 校验的 `manifest.json` 保存在本地 `runs/main2/external-gold/`。
