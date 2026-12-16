@@ -11,6 +11,8 @@
 | [2.3 受控稀疏与选择率扫描](2.3-sparse-replay.md) | (1) `controlled-sparse-v1` R1–R4b 160 格；(2) `selectivity-sweep-v1` 0%–50% 选择率扫描（312 格）；(3) **新增 S2 去复核 × 跨选择率离线校准 2×2 因子零重叠重放** | R1–R4b 胜出 **S0=85/S1=65/S2=10**；原版选择率扫描胜出 **S0=158/S1=151/S2=3**；引入跨选择率离线校准自适应 `S2*` 后样本外胜出跃升至 **S0=161/S1=76/S2*=75**（BioDEX 靠 `Verify_Cal` 60/72 格击败 S1 且自然全查询 `0.412×` 胜 `S1 0.452×`；FEVER+ 靠 `Direct_Cal` 15 格胜 S1 且优势带扩至 5%；ESCI 仍 0/80 阴性） |
 | [2.4 付费结构选择](2.4-routing-design.md) | 外部八题 100% 覆盖全查询付费路由（统一评测折算 BGE-M3 费）+ 严格单列的构造异质四桶稀疏路由验证 | `biodex_reaction` 在线实得 **50.5%–54.9%** 净节省（`0.451–0.495×` vs Oracle `0.433×`）；免费 `tok_ratio ≤ 0.90` 预筛将 Enron 试探税从 `+15%` 归零至 `1.000×`（八题总均 `1.009×`）；异质四桶对照暴露出 S0 误报导致零分歧探针误拒 `Movie− b0` 与小桶试探占比过高两大 Layer 3 核心瓶颈 |
 
+**2026-12-16 补充**　[§2.2 第 4 节](2.2-groups.md) 增加同桶长度分层、采集费率敏感性与五折风险预测检验。八题中 6 个桶格对费率口径敏感。长度的主要应用是预测费用，校准增益仍待验证。
+
 ### 新增冻结快照与实测 GPU 账本（均严格隔离，未改动 `development-v1`）
 
 | 冻结快照目录 | 用途与覆盖 | 实采新请求数 | 失败 / 未结 | 实测纯计算 GPU 耗时 | 快照版本哈希（前 12 位） |
@@ -34,6 +36,8 @@ uv run --locked python -m experiments.main2.selectivity_sweep evaluate
 uv run --locked python -m experiments.main2.eval_s2_direct_cal
 # §2.2 全覆盖自然重放与 §2.4 付费结构路由（纯 CPU，基于 external-natural-v1 + selectivity-sweep-v1）
 uv run --locked python -m experiments.main2.eval_natural_routing
+# 长度补充使用上面的自然分组与选择率扫描结果，已有结果时可单独执行
+uv run --locked python -m experiments.main2.length_effects
 # 全部单元测试与产物一致性测试
 uv run --locked pytest -q tests/test_main1*.py tests/test_main2*.py
 ```

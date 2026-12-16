@@ -75,6 +75,14 @@ from .layer3.valuation import (
     PointwiseVOI,
     _replacement_gain,
 )
+from .layer3.vnext import (
+    BinnedBetaEstimator,
+    BinnedBetaTierTable,
+    LengthRiskSliceModel,
+    OnlineBinnedBetaPolicy,
+    VNextGroupPolicy,
+    VNextS0Policy,
+)
 from .layer3.voi import ActionFeasibility, ConditionalCost, DensityAwareGroupCost, GroupRiskStats
 from .registry import Registry
 from .trace_audit import TraceAuditReport, audit_trace
@@ -106,6 +114,12 @@ for component in (
     FirstTouchVOI,
     PairedEscalationVOI,
     PointwiseVOI,
+    BinnedBetaEstimator,
+    BinnedBetaTierTable,
+    LengthRiskSliceModel,
+    OnlineBinnedBetaPolicy,
+    VNextGroupPolicy,
+    VNextS0Policy,
     ActionBucketPartition,
     FrozenGroups,
     ResidualFrozenGroups,
@@ -880,6 +894,15 @@ def run(
                 "calibration_records",
                 json.dumps(
                     [asdict(r) for r in state.memory["calibration_records"]], sort_keys=True
+                ),
+            ),
+        )
+    if "binned_beta_records" in state.memory:
+        components += (
+            (
+                "binned_beta_records",
+                json.dumps(
+                    [asdict(r) for r in state.memory["binned_beta_records"]], sort_keys=True
                 ),
             ),
         )

@@ -14,7 +14,13 @@ from math import fsum, inf, isclose, isfinite
 from pathlib import Path
 from typing import Any
 
-from .contracts import QueryContract, ReplayBundle, ReservationMode, RunOutcome
+from .contracts import (
+    QueryContract,
+    ReplayBundle,
+    ReservationMode,
+    RunOutcome,
+    group_required_paid_features,
+)
 
 REQUIRED_OUTCOME_FIELDS = (
     "contract",
@@ -204,6 +210,7 @@ def audit_trace(
     predicted_total = 0.0
     s4_entities_seen: set[tuple[str, str]] = set()
     feature_cost_map = {str(k): float(v) for k, v in (bundle.feature_costs or ())}
+    paid_feature_set = {k for k, v in feature_cost_map.items() if v > 0.0}
     has_all_entities = bool(candidates) and all(bool(c.entities) for c in candidates.values())
     all_entity_units = (
         {e for c in candidates.values() for e in c.entities} if has_all_entities else set()
@@ -459,6 +466,21 @@ def audit_trace(
                     raise ValueError(f"wave[{idx}] tampered observation for {p_key}")
                 if spec.kind in ("S1", "S2") and covered_in_wave.intersection(spec.members):
                     raise ValueError(f"wave[{idx}] overlapping group members dispatched in {p_key}")
+                if spec.kind in ("S1", "S2"):
+                    req_paid = group_required_paid_features(spec.bucket, paid_feature_set)
+                    # Note: an auxiliary `feature:<name>` charge in the SAME wave unlocks before dispatch
+                    in_wave_full = {
+                        str(ak).removeprefix("feature:")
+                        for ak, _ in aux_charges
+                        if str(ak).startswith("feature:")
+                    }
+                    missing_f = [
+                        f for f in req_paid if f not in full_paid_feats and f not in in_wave_full
+                    ]
+                    if missing_f:
+                        raise ValueError(
+                            f"wave[{idx}] dispatched group {p_key} before materializing paid feature {missing_f}"
+                        )
                 if spec.kind == "S4":
                     atom_id = (spec.tier, spec.entity_key)
                     if atom_id in s4_entities_seen:

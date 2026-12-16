@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from math import fsum, inf, isfinite
 
-from .contracts import ActionSpec, Balance, Observation
+from .contracts import ActionSpec, Balance, Observation, group_required_paid_features
 
 
 @dataclass
@@ -132,7 +132,11 @@ class Catalog:
         self.point = {}
         self.groups = defaultdict(list)
         self.entities = {}
-        for a in actions:
+        paid_feats = {k for k, v in self.feature_costs.items() if v > 0.0}
+        self._group_order: dict[str, int] = {}
+        self._group_paid_reqs: dict[str, tuple[str, ...]] = {}
+        self._gated_groups: dict[tuple[str, ...], list[ActionSpec]] = defaultdict(list)
+        for idx_a, a in enumerate(actions):
             if a.key in self.actions or not isfinite(a.cost) or a.cost < 0:
                 raise ValueError(a.key)
             self.actions[a.key] = a
@@ -141,7 +145,27 @@ class Catalog:
             elif a.kind == "S4":
                 self.entities[a.tier, a.entity_key] = a
             else:
-                self.groups[a.tier, a.kind, a.k].append(a)
+                self._group_order[a.key] = idx_a
+                reqs = group_required_paid_features(a.bucket, paid_feats)
+                if reqs:
+                    self._group_paid_reqs[a.key] = reqs
+                    self._gated_groups[reqs].append(a)
+                else:
+                    self.groups[a.tier, a.kind, a.k].append(a)
+
+    def is_action_unlocked(self, a: ActionSpec) -> bool:
+        reqs = self._group_paid_reqs.get(a.key)
+        if not reqs:
+            return True
+        return all(f in self.materialized_features for f in reqs)
+
+    def has_gated_groups_for(self, features) -> bool:
+        """Return whether materializing `features` (+ already materialized features) unlocks groups.
+
+        Exposes only a schema-level boolean (zero group membership, bucket, or token leakage).
+        """
+        avail = self.materialized_features | {str(f) for f in features if f}
+        return any(all(req in avail for req in reqs) for reqs in self._gated_groups)
 
     def price(self, a) -> float:
         if not self.curves:
@@ -220,3 +244,12 @@ class Catalog:
         if feat not in self.materialized_features:
             self.materialized_features.add(feat)
             self.paid_feature_charges[feat] += float(charge)
+            unlocked_keys: set[tuple[str, str, int]] = set()
+            for reqs in list(self._gated_groups):
+                if all(f in self.materialized_features for f in reqs):
+                    for act in self._gated_groups.pop(reqs):
+                        g_key = (act.tier, act.kind, act.k)
+                        self.groups[g_key].append(act)
+                        unlocked_keys.add(g_key)
+            for g_key in unlocked_keys:
+                self.groups[g_key].sort(key=lambda act: self._group_order[act.key])

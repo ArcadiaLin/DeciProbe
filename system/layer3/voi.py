@@ -53,6 +53,8 @@ class ActionFeasibility:
         eff_avail = avail + prior_commitment
         if action.key in state.requested or action.key in catalog.paid:
             return FeasibilityResult(False, "already requested", 0.0, 0.0, 0.0, 0.0)
+        if hasattr(catalog, "is_action_unlocked") and not catalog.is_action_unlocked(action):
+            return FeasibilityResult(False, "unmaterialized group feature", 0.0, 0.0, 0.0, 0.0)
         if action.kind == "S4" and not catalog.admissions.get("S4"):
             return FeasibilityResult(False, "S4 not admitted", 0.0, 0.0, 0.0, 0.0)
         imm = catalog.estimate(action)

@@ -443,3 +443,476 @@ def load_pair_map(bundle, *, root=ROOT):
     if not pairs or pairs.keys() != ids:
         raise ValueError("incomplete join endpoints")
     return pairs
+
+
+EXT8_HUMAN_GOLD = frozenset(
+    {
+        "biodex_reaction",
+        "esci_exact",
+        "fever_supports",
+        "fever_refutes",
+        "movie_negative",
+        "movie_positive",
+        "enron_entity",
+        "enron_pipeline",
+    }
+)
+
+
+def reprice_bundle_settlement(
+    bundle,
+    *,
+    cost_mode: str = "hardware_surface",
+    surface=None,
+    e16_rates: Mapping[str, float] | None = None,
+    wave_size: int = 32,
+):
+    """Return a copy of `bundle` whose `ActionSpec.cost` reflects the chosen settlement basis."""
+    if cost_mode == "snapshot_segment":
+        return bundle
+    if cost_mode == "hardware_surface":
+        from system.hardware_cost import HardwareCostSurface
+
+        surf = surface if surface is not None else HardwareCostSurface.load()
+        src_tag = f"hw_surface_w{int(wave_size)}:{surf.version[:12]}"
+        obs_by_k = {o.key: o for o in bundle.observations}
+        re_actions = []
+        for a in bundle.actions:
+            singleton = a.kind in ("S1", "S2") and len(a.members) == 1
+            o = obs_by_k[a.key]
+            new_c = (
+                0.0
+                if (singleton or o.overflow or a.tokens <= 0)
+                else surf.call_cost(a.tier, a.kind, a.tokens, wave_size=wave_size)
+            )
+            re_actions.append(replace(a, cost=float(new_c), rate_source=src_tag))
+        return replace(
+            bundle,
+            actions=tuple(re_actions),
+            provenance=tuple(bundle.provenance) + (("settlement_basis", src_tag),),
+        )
+    if cost_mode == "e16_linear":
+        rates_map = dict(e16_rates) if e16_rates is not None else dict(bundle.rates)
+        obs_by_k = {o.key: o for o in bundle.observations}
+        re_actions = []
+        for a in bundle.actions:
+            singleton = a.kind in ("S1", "S2") and len(a.members) == 1
+            o = obs_by_k[a.key]
+            new_c = (
+                0.0
+                if (singleton or o.overflow or a.tokens <= 0)
+                else float(a.tokens) * float(rates_map[a.tier]) / 1e6
+            )
+            re_actions.append(replace(a, cost=float(new_c), rate_source="e16_linear:tier"))
+        return replace(
+            bundle,
+            actions=tuple(re_actions),
+            provenance=tuple(bundle.provenance) + (("settlement_basis", "e16_linear:tier"),),
+        )
+    raise ValueError(f"unknown cost_mode {cost_mode!r}")
+
+
+def load_external_natural_bundle(
+    task_id: str,
+    split: str = "test",
+    *,
+    root=ROOT,
+    tiers=TIERS,
+    snapshot=None,
+    cost_mode: str = "hardware_surface",
+    surface=None,
+    wave_size: int = 32,
+    feature_costs=(),
+    calibrate: bool = True,
+    raw_s1: bool = True,
+    include_groups: bool = True,
+):
+    """Load an external human-gold task from `external-natural-v1` (test) or `development-v1` (cal).
+
+    Strictly rejects SemCEB LLM-reference tasks, preserves S0 in-task `cal` Platt scaling,
+    defaults S1 to raw probability (`raw_s1=True`), and prices settlement via `cost_mode`.
+    """
+    if task_id.startswith("semceb_") or task_id not in EXT8_HUMAN_GOLD:
+        raise ValueError(f"expected external human-gold task in EXT8, got {task_id!r}")
+    if split not in ("cal", "test"):
+        raise ValueError(f"expected split in ('cal', 'test'), got {split!r}")
+    if not set(tiers) <= set(TIERS):
+        raise ValueError("unknown tier")
+
+    root = Path(root)
+    e16 = root / "e16-bucket-criteria/active_e02_semceb"
+    e17 = root / "e17-operator-structure"
+    protocol = json.loads((e17 / "protocol.json").read_text())
+    rows = manifest(e16, e17, task_id, split)
+    if not rows:
+        raise ValueError(f"no records for {task_id}/{split}")
+
+    items = {str(r["candidate_id"]): {"candidate_id": str(r["candidate_id"])} for r in rows}
+    features = [
+        "bm25",
+        "tfidf_cos",
+        "keyword_overlap",
+        "constraint_cnt",
+        "total_char_len",
+        "bge_m3_cos",
+    ]
+    for r in pq.read_table(
+        e16 / "features" / f"{task_id}.parquet", columns=["candidate_id", *features]
+    ).to_pylist():
+        if r["candidate_id"] in items:
+            items[r["candidate_id"]]["features"] = {k: r[k] for k in features if r[k] is not None}
+
+    e16_rates = read_rates(e16 / "cost_ledger.jsonl", "task_segment")
+    bucket_specs = []
+    bdefs_path = e16 / "bucket_definitions.json"
+    if bdefs_path.exists():
+        for name, spec in json.loads(bdefs_path.read_text()).get(task_id, {}).items():
+            m = re.search(r"__k(\d+)$", name)
+            if spec.get("kind") == "1d" and m and spec.get("feat_name") in features:
+                bucket_specs.append(
+                    (
+                        str(spec["feat_name"]),
+                        spec.get("variant") == "zero_bucket_then_quantile",
+                        int(m.group(1)),
+                        bool(spec.get("has_zero_bucket")),
+                        tuple(map(float, spec["edges"])),
+                    )
+                )
+
+    snap_path = (
+        Path(snapshot)
+        if snapshot is not None
+        else (root / "acquisition" / ("external-natural-v1" if split == "test" else "development-v1"))
+    )
+    frozen = Snapshot(snap_path)
+    allowed_sources = {"external_natural_full_v1", "e16_e17_development"}
+    if frozen.meta.get("source") not in allowed_sources:
+        raise ValueError(f"unexpected snapshot source {frozen.meta.get('source')!r}")
+
+    if calibrate:
+        if raw_s1:
+            calibration = tuple(frozen_s0(e16, e17, task_id, tier) for tier in tiers)
+        else:
+            from .acquired import calibration_for
+
+            calibration = tuple(calibration_for(frozen, e16, e17, task_id, tiers, split))
+    else:
+        calibration = ()
+
+    meta = (
+        ("task", task_id),
+        ("split", split),
+        ("config_sha256", protocol["config_sha256"]),
+        ("protocol", protocol["base_protocol"]),
+        ("templates", protocol["structure_version"]),
+    )
+    if not include_groups:
+        tier_set = set(tiers)
+        points = []
+        domain = {k: dict(v) for k, v in items.items()}
+        for row in frozen.rows(task_id, tiers):
+            if row["structure"] == "S0" and row["candidate_id"] in domain:
+                row["rendered_input_hash"] = row["fingerprint"]
+                domain[row["candidate_id"]]["entity_keys"] = row["entity_keys"]
+                points.append(row)
+        if {(r["tier"], r["candidate_id"]) for r in points} != {
+            (t, c) for t in tier_set for c in domain
+        }:
+            raise ValueError("incomplete S0 snapshot domain")
+        raw_bundle = build_bundle(
+            list(domain.values()),
+            points,
+            (),
+            (),
+            rates={t: e16_rates[t] for t in tiers},
+            provenance=meta
+            + (("snapshot", frozen.version), ("executor", frozen.meta["executor"])),
+            calibration=calibration,
+            bucket_specs=bucket_specs,
+        )
+    else:
+        raw_bundle = frozen.bundle(
+            task_id,
+            split,
+            tiers,
+            items=items,
+            calibration=calibration,
+            bucket_specs=bucket_specs,
+            provenance=meta,
+            rates={t: e16_rates[t] for t in tiers},
+        )
+    priced = reprice_bundle_settlement(
+        raw_bundle,
+        cost_mode=cost_mode,
+        surface=surface,
+        e16_rates=e16_rates,
+        wave_size=wave_size,
+    )
+    return _attach_feature_costs(priced, feature_costs), truth_for(rows)
+
+
+CONTROLLED_REGIME_SPEC: dict[int, dict[str, dict[str, int]]] = {
+    4: {
+        "R1_empty_dom": {"pos0": 80, "pos1": 15, "pos2": 4, "pos3plus": 1},
+        "R2_single_heavy": {"pos0": 50, "pos1": 45, "pos2": 4, "pos3plus": 1},
+        "R3_multi_heavy": {"pos0": 20, "pos1": 20, "pos2": 40, "pos3plus": 20},
+        "R4a_dispersed": {"pos0": 80, "pos1": 20, "pos2": 0, "pos3plus": 0},
+        "R4b_clustered": {"pos0": 90, "pos1": 0, "pos2": 10, "pos3plus": 0},
+    },
+    8: {
+        "R1_empty_dom": {"pos0": 40, "pos1": 8, "pos2": 1, "pos3plus": 1},
+        "R2_single_heavy": {"pos0": 25, "pos1": 22, "pos2": 2, "pos3plus": 1},
+        "R3_multi_heavy": {"pos0": 10, "pos1": 10, "pos2": 20, "pos3plus": 10},
+        "R4a_dispersed": {"pos0": 40, "pos1": 10, "pos2": 0, "pos3plus": 0},
+        "R4b_clustered": {"pos0": 45, "pos1": 0, "pos2": 5, "pos3plus": 0},
+    },
+}
+
+
+def _build_constructed_workload_bundle(
+    *,
+    task_id: str,
+    member_tuples_by_k: Mapping[int, list[tuple[str, ...]]],
+    snapshot_path: Path,
+    expected_source: str,
+    shuffle_tag: str,
+    root: Path = ROOT,
+    tiers: tuple[str, ...] = TIERS,
+    cost_mode: str = "hardware_surface",
+    surface=None,
+    wave_size: int = 32,
+    feature_costs=(),
+    raw_s1: bool = True,
+    provenance_extra: tuple[tuple[str, str], ...] = (),
+):
+    """Build a leak-free constructed `ReplayBundle` with anonymized buckets & shuffled order."""
+    import hashlib
+
+    if task_id.startswith("semceb_") or task_id not in EXT8_HUMAN_GOLD:
+        raise ValueError(f"expected external human-gold task in EXT8, got {task_id!r}")
+    if not set(tiers) <= set(TIERS):
+        raise ValueError("unknown tier")
+
+    root = Path(root)
+    e16 = root / "e16-bucket-criteria/active_e02_semceb"
+    e17 = root / "e17-operator-structure"
+    test_rows = {str(r["candidate_id"]): r for r in manifest(e16, e17, task_id, "test")}
+
+    # Shuffle group order deterministically by member-tuple hash (never by stratum or label!)
+    ordered_by_k: dict[int, list[tuple[str, ...]]] = {}
+    all_cids_set: set[str] = set()
+    for k_val, m_list in sorted(member_tuples_by_k.items()):
+        shuf = sorted(
+            m_list,
+            key=lambda mems: hashlib.sha256(
+                f"{shuffle_tag}|k={k_val}|{'|'.join(mems)}".encode()
+            ).digest(),
+        )
+        cids_k = [cid for mems in shuf for cid in mems]
+        if len(set(cids_k)) != len(cids_k):
+            raise ValueError(f"duplicate candidate inside constructed k={k_val} workload")
+        if not all_cids_set:
+            all_cids_set = set(cids_k)
+        elif set(cids_k) != all_cids_set:
+            raise ValueError("k slices in constructed workload do not cover identical candidates")
+        ordered_by_k[int(k_val)] = shuf
+
+    ordered_cids = sorted(
+        all_cids_set,
+        key=lambda cid: hashlib.sha256(f"{shuffle_tag}|cid|{cid}".encode()).digest(),
+    )
+    workload_rows = [test_rows[cid] for cid in ordered_cids]
+    items = {cid: {"candidate_id": cid} for cid in ordered_cids}
+    features = [
+        "bm25",
+        "tfidf_cos",
+        "keyword_overlap",
+        "constraint_cnt",
+        "total_char_len",
+        "bge_m3_cos",
+    ]
+    for r in pq.read_table(
+        e16 / "features" / f"{task_id}.parquet", columns=["candidate_id", *features]
+    ).to_pylist():
+        cid = str(r["candidate_id"])
+        if cid in items:
+            items[cid]["features"] = {k: r[k] for k in features if r[k] is not None}
+
+    e16_rates = read_rates(e16 / "cost_ledger.jsonl", "task_segment")
+    frozen = Snapshot(snapshot_path)
+    if frozen.meta.get("source") != expected_source:
+        raise ValueError(
+            f"unexpected snapshot source {frozen.meta.get('source')!r} != {expected_source!r}"
+        )
+
+    wanted_groups = {(k_val, mems) for k_val, m_list in ordered_by_k.items() for mems in m_list}
+    points = []
+    grp_lookup: dict[tuple[str, str, int, tuple[str, ...]], dict] = {}
+    tier_set = set(tiers)
+    for row in frozen.rows(task_id, tiers):
+        if row.get("split") != "test":
+            continue
+        st = row["structure"]
+        tr = row["tier"]
+        if tr not in tier_set:
+            continue
+        if st == "S0":
+            cid = str(row["candidate_id"])
+            if cid in items:
+                r_copy = dict(row)
+                r_copy["rendered_input_hash"] = row["fingerprint"]
+                items[cid]["entity_keys"] = row.get("entity_keys", ())
+                points.append(r_copy)
+        elif st in ("S1", "S2"):
+            rk = int(row["requested_k"])
+            mems = tuple(str(x) for x in row["member_item_ids"])
+            if (rk, mems) in wanted_groups:
+                r_copy = dict(row)
+                r_copy["rendered_input_hash"] = row["fingerprint"]
+                # Strip all stratum / selectivity tags from online-visible bucket_id!
+                r_copy["bucket_id"] = "constructed_b0"
+                grp_lookup[tr, st, rk, mems] = r_copy
+
+    groups = []
+    for tr in tiers:
+        for st in ("S1", "S2"):
+            for k_val, m_list in sorted(ordered_by_k.items()):
+                for mems in m_list:
+                    g_row = grp_lookup.get((tr, st, k_val, mems))
+                    if g_row is None:
+                        raise ValueError(
+                            f"missing {st} group in {snapshot_path} for {task_id}/{tr}/k={k_val}"
+                        )
+                    groups.append(g_row)
+
+    calibration = tuple(frozen_s0(e16, e17, task_id, tier) for tier in tiers) if raw_s1 else ()
+    raw_bundle = build_bundle(
+        [items[cid] for cid in ordered_cids],
+        points,
+        groups,
+        (),
+        rates={t: e16_rates[t] for t in tiers},
+        calibration=calibration,
+        provenance=(
+            ("task", task_id),
+            ("split", "constructed_test"),
+            ("snapshot", frozen.version),
+            *provenance_extra,
+        ),
+    )
+    priced = reprice_bundle_settlement(
+        raw_bundle,
+        cost_mode=cost_mode,
+        surface=surface,
+        e16_rates=e16_rates,
+        wave_size=wave_size,
+    )
+    return _attach_feature_costs(priced, feature_costs), truth_for(workload_rows)
+
+
+def load_controlled_sparse_bundle(
+    task_id: str,
+    k: int,
+    regime: str,
+    *,
+    root=ROOT,
+    tiers=TIERS,
+    snapshot=None,
+    manifest_csv=None,
+    cost_mode: str = "hardware_surface",
+    surface=None,
+    wave_size: int = 32,
+    shuffle_seed: int = 20261215,
+):
+    """Load an anonymized `controlled-sparse-v1` workload (`R1..R4b`, `N=400`)."""
+    import csv
+
+    k_int = int(k)
+    if k_int not in CONTROLLED_REGIME_SPEC or regime not in CONTROLLED_REGIME_SPEC[k_int]:
+        raise ValueError(f"unknown controlled sparse (k={k!r}, regime={regime!r})")
+    root_p = Path(root)
+    snap_p = Path(snapshot) if snapshot is not None else (root_p / "acquisition/controlled-sparse-v1")
+    man_p = (
+        Path(manifest_csv)
+        if manifest_csv is not None
+        else (root_p / "main2/external-gold/s23_controlled_groups_manifest.csv")
+    )
+    by_stratum: dict[str, list[tuple[str, ...]]] = {}
+    with man_p.open(encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            if row["task"] == task_id and int(row["k"]) == k_int:
+                by_stratum.setdefault(row["stratum"], []).append(
+                    tuple(str(row["member_ids"]).split("|"))
+                )
+    selected: list[tuple[str, ...]] = []
+    for stratum, cnt in CONTROLLED_REGIME_SPEC[k_int][regime].items():
+        if cnt <= 0:
+            continue
+        avail = by_stratum.get(stratum, [])
+        if len(avail) < cnt:
+            raise ValueError(f"insufficient {stratum} groups for {task_id} k={k_int} {regime}")
+        selected.extend(avail[:cnt])
+    return _build_constructed_workload_bundle(
+        task_id=task_id,
+        member_tuples_by_k={k_int: selected},
+        snapshot_path=snap_p,
+        expected_source="controlled_sparse_manifest_v1",
+        shuffle_tag=f"ctrl_sparse|{shuffle_seed}|{task_id}|{k_int}",
+        root=root_p,
+        tiers=tiers,
+        cost_mode=cost_mode,
+        surface=surface,
+        wave_size=wave_size,
+        provenance_extra=(("workload_family", "controlled_sparse_v1"),),
+    )
+
+
+def load_selectivity_sweep_bundle(
+    task_id: str,
+    target_selectivity: float,
+    sweep_seed: int,
+    *,
+    root=ROOT,
+    tiers=TIERS,
+    snapshot=None,
+    manifest_csv=None,
+    cost_mode: str = "hardware_surface",
+    surface=None,
+    wave_size: int = 32,
+):
+    """Load an anonymized `selectivity-sweep-v1` workload (`N=400`, both `k=4` and `k=8`)."""
+    import csv
+
+    root_p = Path(root)
+    snap_p = Path(snapshot) if snapshot is not None else (root_p / "acquisition/selectivity-sweep-v1")
+    man_p = (
+        Path(manifest_csv)
+        if manifest_csv is not None
+        else (root_p / "main2/selectivity-sweep/workloads_manifest.csv")
+    )
+    by_k: dict[int, list[tuple[str, ...]]] = {}
+    with man_p.open(encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            if (
+                row["task"] == task_id
+                and int(row["seed"]) == int(sweep_seed)
+                and abs(float(row["target_selectivity"]) - float(target_selectivity)) <= 1e-9
+            ):
+                by_k.setdefault(int(row["k"]), []).append(tuple(str(row["member_ids"]).split("|")))
+    if not by_k:
+        raise ValueError(
+            f"no selectivity-sweep workload found for {task_id} sel={target_selectivity} seed={sweep_seed}"
+        )
+    return _build_constructed_workload_bundle(
+        task_id=task_id,
+        member_tuples_by_k=by_k,
+        snapshot_path=snap_p,
+        expected_source="selectivity_sweep_v1",
+        shuffle_tag=f"sel_sweep|{sweep_seed}|{task_id}",
+        root=root_p,
+        tiers=tiers,
+        cost_mode=cost_mode,
+        surface=surface,
+        wave_size=wave_size,
+        provenance_extra=(("workload_family", "selectivity_sweep_v1"),),
+    )

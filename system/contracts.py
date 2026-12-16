@@ -11,6 +11,15 @@ VerificationOrder = Literal[
 ]
 
 
+def group_required_paid_features(bucket: str, paid_features: set[str]) -> tuple[str, ...]:
+    """Identify paid features whose full materialization is required before seeing a frozen group."""
+    if not bucket or not paid_features:
+        return ()
+    parts = bucket.split("::")
+    scheme = parts[1] if len(parts) >= 2 else bucket
+    return tuple(sorted(f for f in paid_features if scheme == f or scheme.startswith(f"{f}__")))
+
+
 @dataclass(frozen=True)
 class QueryContract:
     budget: float = inf

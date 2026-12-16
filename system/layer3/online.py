@@ -1398,6 +1398,10 @@ class OnlinePartitionSelector:
     allow_group_pruning: bool = True
     stop_when_quota_met: bool = True
     seed: int = 20261212
+    max_probe_budget_fraction: float | None = None
+    min_budget_probe: int = 8
+    max_paid_feature_budget_share: float = 1.0
+    order_within_buckets: bool = False
 
     def __post_init__(self):
         if self.sample_size < 0:
@@ -1414,6 +1418,14 @@ class OnlinePartitionSelector:
             raise ValueError(f"unknown feature_access {self.feature_access!r}")
         if not (0.0 <= self.max_sample_feature_fraction <= 1.0):
             raise ValueError("max_sample_feature_fraction must lie in [0, 1]")
+        if self.max_probe_budget_fraction is not None and not (
+            0.0 < self.max_probe_budget_fraction <= 1.0
+        ):
+            raise ValueError("max_probe_budget_fraction must lie in (0, 1]")
+        if self.min_budget_probe < 1:
+            raise ValueError("min_budget_probe must be >= 1")
+        if not (0.0 < self.max_paid_feature_budget_share <= 1.0):
+            raise ValueError("max_paid_feature_budget_share must lie in (0, 1]")
 
     def _resolve_tier(self, catalog) -> str:
         if self.probe_tier:
@@ -1469,6 +1481,20 @@ class OnlinePartitionSelector:
         ]
         ranked = sorted(pool, key=lambda cid: _rank_bytes("part_select_probe", self.seed, cid))
         m_eff = min(self.sample_size, len(ranked))
+        if (
+            self.max_probe_budget_fraction is not None
+            and m_eff > 0
+            and isfinite(contract.budget)
+            and contract.budget > 0.0
+        ):
+            head_n = min(len(ranked), max(m_eff, 32))
+            c_mean = fsum(catalog.estimate(catalog.point[tier, cid]) for cid in ranked[:head_n]) / head_n
+            if c_mean > 1e-12:
+                m_bud = max(
+                    min(self.min_budget_probe, len(ranked)),
+                    int((self.max_probe_budget_fraction * contract.budget) / c_mean),
+                )
+                m_eff = min(m_eff, m_bud)
         info = {
             "tier": tier,
             "sample_ids": tuple(ranked[:m_eff]),
@@ -1518,7 +1544,7 @@ class OnlinePartitionSelector:
         c0_mean = (fsum(c0_map.values()) / len(c0_map)) if c0_map else 0.0
         min_act_cost = min(c0_map.values()) if c0_map else 0.0
 
-        has_groups = self.allow_group_pruning and any(
+        has_unlocked_groups = self.allow_group_pruning and any(
             t == tier and kind in ("S1", "S2") for t, kind, _ in catalog.groups
         )
         alpha_0 = (
@@ -1527,12 +1553,74 @@ class OnlinePartitionSelector:
             else _COLD_START_S1_EMPTY_OPEN
         )
         gamma_k = self.group_overhead
-        grp_specs = catalog.groups.get((tier, "S1", self.group_k), ()) if has_groups else ()
+        grp_specs = (
+            catalog.groups.get((tier, "S1", self.group_k), ()) if has_unlocked_groups else ()
+        )
         if grp_specs and c0_mean > 1e-12:
             per_item_grp = fsum(
                 catalog.estimate(g) / max(len(g.members), 1) for g in grp_specs
             ) / len(grp_specs)
             gamma_k = per_item_grp / c0_mean
+
+        def _estimate_sample_paid_gamma(sample_cids) -> float:
+            """Estimate group per-item cost ratio from sample-materialized S0 lengths only."""
+            if not sample_cids or c0_mean <= 1e-12:
+                return self.group_overhead
+            curve_s1 = catalog.curves.get((tier, "S1"))
+            s0_toks = [
+                catalog.point[tier, cid].tokens
+                for cid in sample_cids
+                if (tier, cid) in catalog.point and catalog.point[tier, cid].tokens > 0
+            ]
+            if not s0_toks:
+                return self.group_overhead
+            mean_tok = fsum(s0_toks) / len(s0_toks)
+            has_ent = all(bool(state.candidates[cid].entities) for cid in sample_cids)
+            # Conservative shared instruction/entity prompt estimate from S0 token scale
+            shared_tok = min(mean_tok * (0.45 if has_ent else 0.35), 240.0 if has_ent else 120.0)
+            est_grp_tok = int(round(shared_tok + self.group_k * max(16.0, mean_tok - shared_tok)))
+            if curve_s1 is not None:
+                c_grp = float(curve_s1(est_grp_tok))
+            elif tier in catalog.rates:
+                c_grp = float(est_grp_tok) * float(catalog.rates[tier]) / 1e6
+            else:
+                return self.group_overhead
+            return (c_grp / float(self.group_k)) / c0_mean
+
+        def _free_bucket_rel_group_cost(b_ids: tuple[str, ...], p_b: float, c_b: float) -> float:
+            if not has_unlocked_groups or c_b <= 1e-12:
+                return 1.0
+            b_set = set(b_ids)
+            best_rel = 1.0
+            for k_cand in (8, 4, self.group_k):
+                cand_grps = catalog.groups.get((tier, "S1", k_cand), ())
+                if not cand_grps:
+                    continue
+                used_m: set[str] = set()
+                cov_items = 0
+                grp_c_sum = 0.0
+                s0_c_sum = 0.0
+                for g in cand_grps:
+                    if len(g.members) < 2 or not b_set.issuperset(g.members) or not used_m.isdisjoint(g.members):
+                        continue
+                    fresh_m = [m for m in g.members if m in c0_map]
+                    if len(fresh_m) < 2:
+                        continue
+                    used_m.update(g.members)
+                    cov_items += len(fresh_m)
+                    grp_c_sum += catalog.estimate(g)
+                    s0_c_sum += fsum(c0_map[m] for m in fresh_m)
+                if cov_items <= 0 or s0_c_sum <= 1e-12:
+                    continue
+                rem_n = sum(1 for cid in b_ids if cid in c0_map)
+                cov_frac = min(1.0, cov_items / float(max(rem_n, 1)))
+                gamma_b = grp_c_sum / s0_c_sum
+                q_emp = (1.0 - _clip_prob(p_b, 1e-6)) ** k_cand
+                rel_cov = min(1.0, gamma_b + 1.0 - (1.0 - alpha_0) * q_emp)
+                rel_total = cov_frac * rel_cov + (1.0 - cov_frac) * 1.0
+                if rel_total < best_rel:
+                    best_rel = rel_total
+            return best_rel
 
         k_rem = None
         if contract.limit is not None:
@@ -1591,6 +1679,24 @@ class OnlinePartitionSelector:
                 post_b: dict[str, float] = {}
                 bucket_rows: list[tuple[float, float, float, float, float]] = []
                 n_vis = float(len(sample_items))
+                paid_has_groups = (
+                    self.allow_group_pruning
+                    and (
+                        has_unlocked_groups
+                        or (
+                            hasattr(catalog, "has_gated_groups_for")
+                            and catalog.has_gated_groups_for(req_feats)
+                        )
+                    )
+                    # Do not credit speculative group pruning to unlock a paid feature when
+                    # the table is already dense (`p_bar > 0.20`) and budget covers full scan.
+                    and not (p_bar > 0.20 and state.available >= float(len(rem_all)) * c0_mean)
+                )
+                paid_gamma = (
+                    _estimate_sample_paid_gamma([c.candidate_id for c in sample_items])
+                    if paid_has_groups
+                    else gamma_k
+                )
                 for b_name, s_ids in sample_parts.items():
                     j_b = [paid_probs[cid] for cid in s_ids if cid in paid_probs]
                     p_b = _clip_prob(
@@ -1602,7 +1708,11 @@ class OnlinePartitionSelector:
                     n_rem_est = (len(s_ids) / n_vis) * float(len(rem_all))
                     if n_rem_est <= 1e-12:
                         continue
-                    rel_c = self._rel_group_cost(p_b, gamma_k, alpha_0) if has_groups else 1.0
+                    rel_c = (
+                        self._rel_group_cost(p_b, paid_gamma, alpha_0)
+                        if paid_has_groups
+                        else 1.0
+                    )
                     eff_unit_cost = c0_mean * rel_c
                     eff_unit_util = p_b * a_pos
                     bucket_rows.append(
@@ -1637,7 +1747,7 @@ class OnlinePartitionSelector:
                     if not rem_b:
                         continue
                     c_b = fsum(c0_map[cid] for cid in rem_b) / len(rem_b)
-                    rel_c = self._rel_group_cost(p_b, gamma_k, alpha_0) if has_groups else 1.0
+                    rel_c = _free_bucket_rel_group_cost(ids, p_b, c_b)
                     eff_unit_cost = c_b * rel_c
                     eff_unit_util = p_b * a_pos
                     bucket_rows.append(
@@ -1802,8 +1912,12 @@ class OnlinePartitionSelector:
                     1e-6,
                 )
 
+        if self.order_within_buckets and paid_probs:
+            chosen_parts = self._apply_directional_order(chosen_parts, chosen_feats, paid_probs, state)
+
         state.repartition(chosen_parts)
         state.memory["partition_posteriors"] = dict(chosen_post)
+        state.memory["probe_sample_ids"] = frozenset(info["sample_ids"])
 
         if hasattr(self.inner, "prepare"):
             self.inner.prepare(state, catalog, contract)
@@ -1837,6 +1951,76 @@ class OnlinePartitionSelector:
         state.memory["partition_selection"] = record
         info["queued_features"] = tuple(queued_now)
         info["fallback_single"] = (single_parts, single_post, baseline_rep_cost)
+
+    def _apply_directional_order(
+        self,
+        parts: dict[str, tuple[str, ...]],
+        chosen_feats: tuple[str, ...],
+        paid_probs: dict[str, float],
+        state,
+    ) -> dict[str, tuple[str, ...]]:
+        """Order candidates within each bucket along probe-inferred feature correlation direction."""
+        cand_feats: list[str] = [f for f in chosen_feats if f]
+        if not cand_feats:
+            # Even when `single` is kept, pick the strongest visible free lexical ranking feature
+            for free_f in ("bm25", "keyword_overlap"):
+                if any(_feature_value(c, free_f) is not None for c in state.candidates.values()):
+                    cand_feats.append(free_f)
+        best_feat = None
+        best_abs_corr = 0.0
+        best_sign = 1.0
+        for feat in cand_feats:
+            pairs = [
+                (_feature_value(state.candidates[cid], feat), prob)
+                for cid, prob in paid_probs.items()
+            ]
+            valid = [(fv, pr) for fv, pr in pairs if fv is not None]
+            if len(valid) < 8:
+                if chosen_feats and feat == chosen_feats[0]:
+                    best_feat = feat
+                    best_sign = 1.0
+                continue
+            xs = np.asarray([fv for fv, _ in valid], dtype=np.float64)
+            ys = np.asarray([pr for _, pr in valid], dtype=np.float64)
+            sx = float(np.std(xs))
+            sy = float(np.std(ys))
+            y_span = float(np.max(ys) - np.min(ys))
+            if sx <= 1e-12 or sy <= 1e-12:
+                if chosen_feats and feat == chosen_feats[0]:
+                    best_feat = feat
+                    best_sign = 1.0
+                continue
+            corr = float(np.mean((xs - np.mean(xs)) * (ys - np.mean(ys))) / (sx * sy))
+            # Only reverse default descending similarity order on strong negative evidence
+            is_reversed = len(valid) >= 16 and y_span >= 0.15 and corr <= -0.20
+            if chosen_feats and feat == chosen_feats[0]:
+                best_feat = feat
+                best_sign = -1.0 if is_reversed else 1.0
+                break
+            if abs(corr) > best_abs_corr and abs(corr) >= 0.20:
+                best_abs_corr = abs(corr)
+                best_feat = feat
+                best_sign = -1.0 if is_reversed else 1.0
+
+        if best_feat is None:
+            return parts
+        state.memory["within_bucket_order"] = (best_feat, best_sign)
+        ordered: dict[str, tuple[str, ...]] = {}
+        for b_name, ids in parts.items():
+            ordered[b_name] = tuple(
+                cid
+                for _k, _idx, cid in sorted(
+                    (
+                        (
+                            -best_sign * (_feature_value(state.candidates[cid], best_feat) or 0.0),
+                            idx,
+                            cid,
+                        )
+                        for idx, cid in enumerate(ids)
+                    )
+                )
+            )
+        return ordered
 
     def prepare(self, state, catalog, contract) -> None:
         self._init_plan(state, catalog, contract)
@@ -1902,6 +2086,8 @@ class OnlinePartitionSelector:
                         if (
                             0.0 <= s_fee <= rem_after_probe + 1e-12
                             and info["sample_feature_spent"] + s_fee <= sample_cap + 1e-12
+                            and catalog.feature_fee(f)
+                            <= self.max_paid_feature_budget_share * state.available + 1e-12
                             and catalog.feature_fee(f) <= state.available - probe_act_cost + 1e-12
                             and (s_fee > 0.0 or catalog.feature_state(f) == "sample_materialized")
                         ):
