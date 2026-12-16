@@ -244,3 +244,77 @@ def test_natural_full_coverage_and_paid_routing_artifacts():
     for fn in ("s22-full-ext8-buckets.png", "s24-paid-routing-ext8.png"):
         p = Path("docs/experiments/main2/external-gold/figures") / fn
         assert p.exists() and p.stat().st_size > 20_000
+
+
+def test_eval_s2_direct_vs_verify_exact_cost_and_fp_math():
+    from experiments.main2.eval_s2_direct_cal import eval_s2_group_list
+
+    # 2 groups of k=4: g0 closed (all neg); g1 single-witness at idx 1 (true pos -> saves 1 S0 call when direct!)
+    mems = [("a0", "a1", "a2", "a3"), ("b0", "b1", "b2", "b3")]
+    y_map = {"a0": 0, "a1": 0, "a2": 0, "a3": 0, "b0": 0, "b1": 1, "b2": 0, "b3": 0}
+    cl_map = {k: k for k in y_map}
+    s0_map = {k: {"prompt_tokens": 1000, "prob_true": 0.9 if y_map[k] else 0.05} for k in y_map}
+    s2_map = {
+        mems[0]: {"prompt_tokens": 1200, "choice_probs": [0.95, 0.01, 0.01, 0.01, 0.01, 0.01]},
+        mems[1]: {"prompt_tokens": 1200, "choice_probs": [0.10, 0.01, 0.87, 0.005, 0.005, 0.01]},
+    }
+    r_ver = eval_s2_group_list(
+        member_lists=mems,
+        s0_map=s0_map,
+        s2_map=s2_map,
+        y_map=y_map,
+        cl_map=cl_map,
+        op="filter",
+        rate=50.0,
+        s0_ab=(1.0, 0.0),
+        theta0=0.90,
+        theta1=0.95,
+        direct=False,
+        n_boot=50,
+    )
+    r_dir = eval_s2_group_list(
+        member_lists=mems,
+        s0_map=s0_map,
+        s2_map=s2_map,
+        y_map=y_map,
+        cl_map=cl_map,
+        op="filter",
+        rate=50.0,
+        s0_ab=(1.0, 0.0),
+        theta0=0.90,
+        theta1=0.95,
+        direct=True,
+        witness_ab=(1.0, 0.0),
+        n_boot=50,
+    )
+    # Verify: (2400 + 1000) / 8000 = 0.425; Direct: 2400 / 8000 = 0.300 (saves exactly 1/8 = 0.125!)
+    assert r_ver["cr"] == pytest.approx(0.425)
+    assert r_ver["sv_s0_share"] == pytest.approx(0.125)
+    assert r_dir["cr"] == pytest.approx(0.300)
+    assert r_dir["sv_s0_share"] == pytest.approx(0.0)
+    assert r_dir["recall"] == pytest.approx(1.0)
+    assert r_dir["sv_direct_fp_rate"] == pytest.approx(0.0)
+
+
+@pytest.mark.skipif(
+    not Path("runs/main2/s2-direct-cal-eval/manifest.json").exists(),
+    reason="s2-direct-cal-eval not generated yet",
+)
+def test_s2_direct_cal_artifacts_and_zero_leakage():
+    odir = Path("runs/main2/s2-direct-cal-eval")
+    man = json.loads((odir / "manifest.json").read_text(encoding="utf-8"))
+    assert man["zero_overlap_verified"] is True
+    assert man["prevalence_agnostic_threshold_selection"] is True
+    assert man["sweep_grid_cells"] == 312
+    assert sum(man["sweep_winner_counts_with_s2_auto"].values()) == 312
+
+    for fn in ("s2_cal_params.csv", "s2_sweep_oos_summary.csv", "s2_natural_oos_summary.csv"):
+        df = pd.read_csv(odir / fn)
+        assert not df["task"].str.startswith("semceb_").any(), f"SemCEB leaked in {fn}"
+    # BioDEX auto-cal must achieve 0 OOS violations across all 72 sweep cells
+    agg = pd.read_csv(odir / "s2_sweep_oos_summary.csv")
+    bio_auto = agg[(agg["task"] == "biodex_reaction") & (agg["arm"] == "S2_Auto_Cal")]
+    assert int((bio_auto["ci_lo_min"] < -0.01).sum()) == 0
+    for fn in ("s23-s2-direct-factorial.png", "s23-s2-direct-heatmap.png"):
+        p = Path("docs/experiments/main2/external-gold/figures") / fn
+        assert p.exists() and p.stat().st_size > 20_000

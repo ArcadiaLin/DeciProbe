@@ -8,7 +8,7 @@
 |---|---|---|
 | [2.1 候选有序性与选择率](2.1-partition.md) | 外部八题（部分标注两题单列）53 套分区方案复核，对账方差占比与理想调用节省 | `Plan_C_bge_bm25_kw_4`（$k=8$）平均最佳方差占比 **16.45%**，理想 S1/S2 节省 **7.50% / 6.29%**；语义与词法清晰互补（5:3），剔除总长度与 TF-IDF（边际增量精确 `0.00%`） |
 | [2.2 自然分布下的结构收益](2.2-groups.md) | 方案 A 双卡实采 173,136 请求发布 `external-natural-v1`，完成 **8 题 28 桶 / 224 桶格与 64 全查询格** 100% 覆盖重放 | 224 桶格胜出 **S0=182 / S1=42 / S2=0**（全部 42 个胜出格均位于阳性率 $\le 7.1\%$ 桶）；全查询仅 `biodex_reaction`（8/8，S1 `0.441×`）胜出；首次揭示低分难样本桶（`Movie− b0`、`ESCI b0`）S1 省钱但错关漏阳未过效用线 |
-| [2.3 受控稀疏与选择率扫描](2.3-sparse-replay.md) | (1) `controlled-sparse-v1` R1–R4b 160 格实测；(2) **新增 `selectivity-sweep-v1` 0%–50% 选择率扫描**（4 算子 × 9–10 档 × 3 种子 × 4 档 × $k\in\{4,8\}$，1,872 次运行 / 312 汇总格） | R1–R4b 胜出 **S0=85 / S1=65 / S2=10**（R4b 集中较 R4a 分散使 FEVER S1 再省 7.0 pct；BioDEX 9B R2/R3 与 FEVER 9B R4a 上 S2 严格胜出）；选择率扫描胜出 **S0=158 / S1=151 / S2=3**，精确标定 BioDEX `0%–30%`、Movie− `0%–5%`（质量受限）、FEVER+ `0%–2%`（成本受限；9B $k=8$ 1%–2% S2 胜出）、ESCI 仅 9B `0%–5%`（0.8B–4B 全阴性） |
+| [2.3 受控稀疏与选择率扫描](2.3-sparse-replay.md) | (1) `controlled-sparse-v1` R1–R4b 160 格；(2) `selectivity-sweep-v1` 0%–50% 选择率扫描（312 格）；(3) **新增 S2 去复核 × 跨选择率离线校准 2×2 因子零重叠重放** | R1–R4b 胜出 **S0=85/S1=65/S2=10**；原版选择率扫描胜出 **S0=158/S1=151/S2=3**；引入跨选择率离线校准自适应 `S2*` 后样本外胜出跃升至 **S0=161/S1=76/S2*=75**（BioDEX 靠 `Verify_Cal` 60/72 格击败 S1 且自然全查询 `0.412×` 胜 `S1 0.452×`；FEVER+ 靠 `Direct_Cal` 15 格胜 S1 且优势带扩至 5%；ESCI 仍 0/80 阴性） |
 | [2.4 付费结构选择](2.4-routing-design.md) | 外部八题 100% 覆盖全查询付费路由（统一评测折算 BGE-M3 费）+ 严格单列的构造异质四桶稀疏路由验证 | `biodex_reaction` 在线实得 **50.5%–54.9%** 净节省（`0.451–0.495×` vs Oracle `0.433×`）；免费 `tok_ratio ≤ 0.90` 预筛将 Enron 试探税从 `+15%` 归零至 `1.000×`（八题总均 `1.009×`）；异质四桶对照暴露出 S0 误报导致零分歧探针误拒 `Movie− b0` 与小桶试探占比过高两大 Layer 3 核心瓶颈 |
 
 ### 新增冻结快照与实测 GPU 账本（均严格隔离，未改动 `development-v1`）
@@ -30,6 +30,8 @@ uv run --locked python -m experiments.main2.external_gold runs/main2/external-go
 uv run --locked python -m experiments.main2.eval_controlled_sparse
 # §2.3 受控选择率扫描评测（纯 CPU，基于 selectivity-sweep-v1）
 uv run --locked python -m experiments.main2.selectivity_sweep evaluate
+# §2.3 补充重放：简化 S2（去复核 × 跨选择率离线校准）2×2 因子零重叠验证（纯 CPU）
+uv run --locked python -m experiments.main2.eval_s2_direct_cal
 # §2.2 全覆盖自然重放与 §2.4 付费结构路由（纯 CPU，基于 external-natural-v1 + selectivity-sweep-v1）
 uv run --locked python -m experiments.main2.eval_natural_routing
 # 全部单元测试与产物一致性测试
