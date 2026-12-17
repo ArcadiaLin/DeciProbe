@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import hashlib
 import heapq
+from bisect import bisect_left, insort
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from math import fsum, isfinite, log, prod, sqrt
+from math import ceil, fsum, isfinite, log, prod, sqrt
 
 import numpy as np
 from scipy.optimize import minimize
@@ -262,6 +263,25 @@ def _prevalence_adjusted_bin_delta(
     return (f_lo * (f_neg + mu) - t_lo * (a_pos - mu)) / z_norm
 
 
+class _RemSlice:
+    """Lightweight view exposing `bool`, `len`, and `[:k]` prefix without copying full tail."""
+
+    __slots__ = ("_front", "_total")
+
+    def __init__(self, front: list[str], total: int) -> None:
+        self._front = front
+        self._total = int(total)
+
+    def __bool__(self) -> bool:
+        return self._total > 0
+
+    def __len__(self) -> int:
+        return self._total
+
+    def __getitem__(self, item):
+        return self._front[item]
+
+
 @dataclass(frozen=True)
 class VNextS0Policy:
     """vNext Stage-A1 multi-tier S0 wave policy with Pareto shadow-price scheduling & UCB stop guard."""
@@ -276,6 +296,13 @@ class VNextS0Policy:
     ucb_high_tier_quota: int = 32
     enforce_upgrade_break_even: bool = True
     max_actions_per_wave: int = 32
+    incremental_index: bool = False
+    adaptive_wave_sizes: tuple[int, ...] = ()
+    cost_surface: Any = None
+    tail_guard_mode: str = "none"
+    tail_guard_z: float = 1.645
+    tail_guard_min_margin: float = 0.05
+    tail_guard_ewma_alpha: float = 0.30
 
     def __post_init__(self):
         if not self.tiers or len(set(self.tiers)) != len(self.tiers):
@@ -284,6 +311,13 @@ class VNextS0Policy:
             raise ValueError("invalid prior settings")
         if self.frontier_window < 1 or self.max_actions_per_wave < 1:
             raise ValueError("invalid window or wave cap")
+        if self.tail_guard_mode not in ("none", "static_5pct", "static_10pct", "adaptive_drift"):
+            raise ValueError(f"invalid tail_guard_mode {self.tail_guard_mode!r}")
+        if self.adaptive_wave_sizes:
+            norm_ws = tuple(sorted({int(w) for w in self.adaptive_wave_sizes}))
+            if any(w < 1 for w in norm_ws):
+                raise ValueError("adaptive_wave_sizes must be positive integers")
+            object.__setattr__(self, "adaptive_wave_sizes", norm_ws)
         norm_sr: dict[str, tuple[float, float]] = {}
         for t, (tpr, fpr) in self.signal_rates.items():
             tv, fv = float(tpr), float(fpr)
@@ -439,6 +473,927 @@ class VNextS0Policy:
                 spent_up += catalog.price(act)
         return max(0.0, delta_cap - spent_up)
 
+    def _pair_upgrade_allowance_incremental(
+        self, low_tier: str, high_tier: str, state, catalog
+    ) -> float:
+        """Exact O(1)-amortized version of `_pair_upgrade_allowance`."""
+        base_cache = state.memory.setdefault("_vnext_pair_up_base", {})
+        pair = (low_tier, high_tier)
+        cache_sig = len(catalog.curves)
+        if pair not in base_cache or base_cache[pair][0] != cache_sig:
+            domain = [
+                cid
+                for cid, d in state.decisions.items()
+                if d.source != "rule"
+                and (low_tier, cid) in catalog.point
+                and (high_tier, cid) in catalog.point
+            ]
+            if not domain:
+                base_cache[pair] = (cache_sig, 0.0, frozenset())
+            else:
+                c_low = fsum(catalog.price(catalog.point[low_tier, cid]) for cid in domain)
+                c_high = fsum(catalog.price(catalog.point[high_tier, cid]) for cid in domain)
+                base_cache[pair] = (cache_sig, max(0.0, c_high - c_low), frozenset(domain))
+        _sig, delta_cap, domain_set = base_cache[pair]
+        if not domain_set:
+            return 0.0
+
+        # Incrementally maintain `spent_up` per `(low_tier, high_tier)` across requested S0 keys
+        inc = state.memory.get("_vnext_inc_pair_spent")
+        if inc is None or inc["sig"] != cache_sig:
+            inc = {
+                "sig": cache_sig,
+                "synced_req": set(),
+                "req_tiers": {},  # cid -> set of requested S0 tiers
+                "spent": {},      # (lo, hi) -> float
+            }
+            state.memory["_vnext_inc_pair_spent"] = inc
+
+        if len(state.requested) != len(inc["synced_req"]):
+            new_keys = state.requested - inc["synced_req"]
+            tier_ranks = {t: i for i, t in enumerate(self.tiers)}
+            req_tiers = inc["req_tiers"]
+            spent_map = inc["spent"]
+            for key in new_keys:
+                act = catalog.actions.get(key)
+                if act is None or act.kind != "S0":
+                    continue
+                cid = act.members[0]
+                t_new = act.tier
+                r_new = tier_ranks.get(t_new, -1)
+                if r_new < 0:
+                    continue
+                prev_set = req_tiers.setdefault(cid, set())
+                if t_new in prev_set:
+                    continue
+                c_new = catalog.price(act)
+                for t_other in prev_set:
+                    r_oth = tier_ranks.get(t_other, -1)
+                    if r_oth < 0:
+                        continue
+                    if r_oth < r_new:
+                        # t_other is low, t_new is high
+                        b_info = base_cache.get((t_other, t_new))
+                        if b_info is not None and cid in b_info[2]:
+                            spent_map[t_other, t_new] = spent_map.get((t_other, t_new), 0.0) + c_new
+                    elif r_new < r_oth:
+                        # t_new is low, t_other is high (was already requested)
+                        b_info = base_cache.get((t_new, t_other))
+                        if b_info is not None and cid in b_info[2]:
+                            c_hi = catalog.price(catalog.point[t_other, cid])
+                            spent_map[t_new, t_other] = spent_map.get((t_new, t_other), 0.0) + c_hi
+                prev_set.add(t_new)
+            inc["synced_req"] = set(state.requested)
+
+        # Ensure pair has been seeded if requested keys existed before base_cache[pair] was populated
+        if pair not in inc["spent"]:
+            spent_up = 0.0
+            req_tiers = inc["req_tiers"]
+            for cid, t_set in req_tiers.items():
+                if high_tier in t_set and low_tier in t_set and cid in domain_set:
+                    spent_up += catalog.price(catalog.point[high_tier, cid])
+            inc["spent"][pair] = spent_up
+        return max(0.0, delta_cap - inc["spent"][pair])
+
+    def _update_drift_tracker(self, state, catalog) -> None:
+        """Track online measured/predicted latency ratio strictly from already-settled waves."""
+        if self.tail_guard_mode == "none":
+            return
+        dt = state.memory.get("_vnext_drift_tracker")
+        if dt is None:
+            dt = {
+                "seen_paid": 0,
+                "g_mean": 1.0,
+                "g_var": 0.04 * 0.04,
+                "g_waves": 0,
+                "tier_mean": {},
+                "tier_var": {},
+                "tier_waves": {},
+            }
+            state.memory["_vnext_drift_tracker"] = dt
+        paid_items = list(catalog.paid.items())
+        n_paid = len(paid_items)
+        if n_paid <= dt["seen_paid"]:
+            return
+        new_slice = paid_items[dt["seen_paid"] :]
+        dt["seen_paid"] = n_paid
+        alpha = float(self.tail_guard_ewma_alpha)
+        by_tier_pred: dict[str, float] = {}
+        by_tier_meas: dict[str, float] = {}
+        for k_act, obs in new_slice:
+            if obs.card_seconds is None:
+                continue
+            act = catalog.actions.get(k_act)
+            if act is None:
+                continue
+            c_pred = float(catalog.estimate(act))
+            c_meas = float(obs.card_seconds)
+            if c_pred <= 1e-12:
+                continue
+            by_tier_pred[act.tier] = by_tier_pred.get(act.tier, 0.0) + c_pred
+            by_tier_meas[act.tier] = by_tier_meas.get(act.tier, 0.0) + c_meas
+        if not by_tier_pred:
+            return
+        tot_p = fsum(by_tier_pred.values())
+        tot_m = fsum(by_tier_meas.values())
+        if tot_p > 1e-12:
+            r_g = max(0.5, min(2.5, tot_m / tot_p))
+            diff = r_g - dt["g_mean"]
+            if dt["g_waves"] == 0:
+                dt["g_mean"] = r_g
+                dt["g_var"] = max(0.03 * 0.03, (r_g - 1.0) ** 2)
+            else:
+                dt["g_mean"] = (1.0 - alpha) * dt["g_mean"] + alpha * r_g
+                dt["g_var"] = (1.0 - alpha) * dt["g_var"] + alpha * (diff * diff)
+            dt["g_waves"] += 1
+        for tier, tp in by_tier_pred.items():
+            if tp <= 1e-12:
+                continue
+            r_t = max(0.5, min(2.5, by_tier_meas[tier] / tp))
+            tw = dt["tier_waves"].get(tier, 0)
+            if tw == 0:
+                dt["tier_mean"][tier] = r_t
+                dt["tier_var"][tier] = max(0.03 * 0.03, (r_t - 1.0) ** 2)
+            else:
+                pm = dt["tier_mean"][tier]
+                d_t = r_t - pm
+                dt["tier_mean"][tier] = (1.0 - alpha) * pm + alpha * r_t
+                dt["tier_var"][tier] = (1.0 - alpha) * dt["tier_var"][tier] + alpha * (d_t * d_t)
+            dt["tier_waves"][tier] = tw + 1
+
+    def after_wave(self, state, catalog, contract) -> None:
+        self._update_drift_tracker(state, catalog)
+
+    def _tail_guard_factor(self, state, catalog, tier: str | None = None) -> float:
+        if self.tail_guard_mode == "none":
+            return 1.0
+        if self.tail_guard_mode == "static_5pct":
+            return 1.05
+        if self.tail_guard_mode == "static_10pct":
+            return 1.10
+        # adaptive_drift
+        self._update_drift_tracker(state, catalog)
+        dt = state.memory.get("_vnext_drift_tracker")
+        base_min = 1.0 + float(self.tail_guard_min_margin)
+        if not dt or dt["g_waves"] == 0:
+            return base_min
+        g_ucb = dt["g_mean"] + float(self.tail_guard_z) * sqrt(max(0.0, dt["g_var"]))
+        fac = max(base_min, g_ucb)
+        if tier is not None and dt["tier_waves"].get(tier, 0) >= 2:
+            t_ucb = dt["tier_mean"][tier] + float(self.tail_guard_z) * sqrt(
+                max(0.0, dt["tier_var"][tier])
+            )
+            fac = max(fac, t_ucb)
+        return min(2.0, fac)
+
+    def _pending_guard_reserve(self, state, catalog, gamma: float) -> float:
+        """Extra safety margin above committed nominal cost for queued pending verifications."""
+        if self.tail_guard_mode == "none" or not state.pending:
+            return 0.0
+        by_tier: dict[str, list[ActionSpec]] = {}
+        nom_sum = 0.0
+        for p in state.pending.values():
+            by_tier.setdefault(p.tier, []).append(p)
+            nom_sum += float(catalog.estimate(p))
+        if self.cost_surface is not None:
+            surf_sum = 0.0
+            for t, acts in by_tier.items():
+                w_t = min(64, max(1, len(acts)))
+                surf_sum += fsum(
+                    self.cost_surface.call_cost(t, a.kind, a.tokens, wave_size=w_t)
+                    if a.tokens > 0
+                    else 0.0
+                    for a in acts
+                )
+            eff_sum = max(nom_sum, surf_sum)
+        else:
+            eff_sum = nom_sum
+        return max(0.0, gamma * eff_sum - nom_sum)
+
+    def _predicted_wave_cost(self, actions: list[ActionSpec], catalog) -> float:
+        if not actions:
+            return 0.0
+        if self.cost_surface is None:
+            return fsum(float(catalog.estimate(a)) for a in actions)
+        by_tier: dict[str, list[ActionSpec]] = {}
+        for a in actions:
+            by_tier.setdefault(a.tier, []).append(a)
+        total = 0.0
+        for t, batch_a in by_tier.items():
+            w_t = max(1, len(batch_a))
+            for a in batch_a:
+                if a.kind in ("S1", "S2") and len(a.members) == 1:
+                    continue
+                if a.tokens <= 0:
+                    continue
+                total += float(self.cost_surface.call_cost(t, a.kind, a.tokens, wave_size=w_t))
+        return total
+
+    def _enforce_tail_guard(
+        self,
+        selected: list[ActionSpec],
+        sel_gains: list[float],
+        sel_costs: list[float],
+        sel_extra_commits: list[float],
+        state,
+        catalog,
+        avail_guarded: float,
+    ) -> tuple[list[ActionSpec], float, float]:
+        if self.tail_guard_mode == "none" or not selected:
+            return selected, fsum(sel_gains), fsum(sel_costs)
+        n = len(selected)
+        while n > 0:
+            sub = selected[:n]
+            gamma = max(self._tail_guard_factor(state, catalog, a.tier) for a in sub)
+            pred_w = self._predicted_wave_cost(sub, catalog)
+            extra_c = fsum(sel_extra_commits[:n]) * gamma
+            if gamma * pred_w + extra_c <= avail_guarded + 1e-12:
+                break
+            n -= 1
+        return selected[:n], fsum(sel_gains[:n]), fsum(sel_costs[:n])
+
+    def _choose_adaptive_wave_cap(
+        self,
+        wave_pool: list,
+        bucket_states: list,
+        state,
+        catalog,
+        contract,
+        avail_guarded: float,
+        mu_disc: float,
+    ) -> int:
+        hard_cap = min(int(self.max_actions_per_wave), int(contract.wave_size))
+        if not self.adaptive_wave_sizes or not wave_pool:
+            return hard_cap
+        max_cand = min(int(contract.wave_size), max(1, len(wave_pool)))
+        lead_act = wave_pool[0][5]
+        t_lead = lead_act.tier
+        kind_lead = lead_act.kind
+        tok_lead = max(1, int(lead_act.tokens))
+        gamma = self._tail_guard_factor(state, catalog, t_lead)
+
+        # Observable uncertainty & bucket competition signals
+        top_pi = self.default_prevalence
+        top_ucb = self.default_prevalence + 0.1
+        if bucket_states:
+            # Find highest-prevalence non-empty bucket as lead proxy
+            non_empty = [b for b in bucket_states if b[4]]
+            if non_empty:
+                lead_b = max(non_empty, key=lambda b: b[5])
+                top_pi = float(lead_b[5])
+                top_ucb = float(lead_b[7])
+        rel_unc = (top_ucb - top_pi) / max(top_pi, 0.05)
+
+        # Top-2 distinct-bucket ROI separation from wave_pool
+        seen_b: dict[int, float] = {}
+        for row in wave_pool:
+            b_key = int(row[3])
+            if b_key not in seen_b:
+                seen_b[b_key] = float(row[0])
+                if len(seen_b) >= 2:
+                    break
+        rois = sorted(seen_b.values(), reverse=True)
+        close_buckets = (
+            len(rois) >= 2 and rois[0] > 1e-12 and ((rois[0] - rois[1]) / rois[0]) < 0.12
+        )
+
+        # Quota & replacement boundary dynamics
+        prev_mu = float(state.memory.get("_a4_prev_mu", 0.0))
+        mu_shifted = abs(mu_disc - prev_mu) > 1e-9
+        state.memory["_a4_prev_mu"] = float(mu_disc)
+
+        beta_stale = 0.002
+        if rel_unc > 0.55:
+            beta_stale += 0.008
+        if close_buckets:
+            beta_stale += 0.006
+
+        n_fill_est: float | None = None
+        if contract.limit is not None:
+            k_lim = int(contract.limit)
+            n_ret = len(state.returned)
+            if n_ret < k_lim:
+                k_gap = max(1, k_lim - n_ret)
+                n_fill_est = float(ceil(k_gap / max(top_pi, 0.05)))
+                beta_stale += 0.004
+            else:
+                beta_stale += 0.012 if mu_shifted else 0.004
+
+        best_w = 1
+        best_score = -1.0
+        for w in self.adaptive_wave_sizes:
+            if w > max_cand:
+                continue
+            if self.cost_surface is not None:
+                c_call = float(
+                    self.cost_surface.call_cost(t_lead, kind_lead, tok_lead, wave_size=w)
+                )
+            else:
+                c_call = float(catalog.estimate(lead_act))
+            if c_call <= 1e-12:
+                c_call = 1e-6
+            if w > 1 and (float(w) * c_call * gamma) > avail_guarded + 1e-12:
+                continue
+            retention = 1.0 / (1.0 + beta_stale * float(w - 1))
+            quota_fit = 1.0
+            if n_fill_est is not None and float(w) > n_fill_est:
+                quota_fit = max(0.15, n_fill_est / float(w))
+            score = (1.0 / c_call) * retention * quota_fit
+            if score > best_score + 1e-15:
+                best_score = score
+                best_w = int(w)
+
+        w_log = state.memory.setdefault("_a4_wave_log", [])
+        w_log.append(
+            {
+                "wave": int(state.wave),
+                "chosen_w": int(best_w),
+                "gamma": round(float(gamma), 4),
+                "avail_guarded": round(float(avail_guarded), 6),
+                "rel_unc": round(float(rel_unc), 4),
+                "tier": t_lead,
+            }
+        )
+        return best_w
+
+    def _collect_bucket_states_incremental(
+        self,
+        state,
+        catalog,
+        tier_w: dict[str, float],
+        high_tiers: set[str],
+        wave_cap: int,
+        *,
+        include_closed_groups: bool,
+        unified_s0: bool,
+        probe_override: frozenset[str] | None = None,
+    ) -> tuple[dict[str, str], dict[str, float], list]:
+        """Exact O(W + frontier_window) incremental version of bucket state & posterior scan."""
+        probe_set = (
+            probe_override
+            if probe_override is not None
+            else (state.memory.get("probe_sample_ids") or frozenset())
+        )
+        if not isinstance(probe_set, (set, frozenset)):
+            probe_set = frozenset(probe_set)
+        sel_rec = state.memory.get("partition_selection")
+        p_global_base = (
+            float(sel_rec.global_posterior_rate)
+            if sel_rec is not None
+            else self.default_prevalence
+        )
+        post_init = state.memory.get("partition_posteriors") or {}
+        risk_map = getattr(self, "_risk_map", {})
+
+        cursor_cache = state.memory.get("_vnext_cursors")
+        if cursor_cache is None or cursor_cache[0] != id(state.partitions):
+            cursor_cache = (id(state.partitions), {b: 0 for b in state.partitions})
+            state.memory["_vnext_cursors"] = cursor_cache
+        cursors: dict[str, int] = cursor_cache[1]
+
+        sig = (
+            id(state.partitions),
+            len(probe_set),
+            bool(include_closed_groups),
+            bool(unified_s0),
+        )
+        inc = state.memory.get("_vnext_inc_bstate")
+
+        def _compute_contrib(cid: str, b_name: str, p_glob: float):
+            d = state.decisions[cid]
+            if d.probability is None or not d.dependencies:
+                return None
+            if d.source == "S0":
+                t_obs = catalog.actions[d.dependencies[0]].tier
+                is_hi = t_obs in high_tiers
+                wt = tier_w.get(t_obs, 0.5)
+                prob = float(d.probability)
+                return ("S0", wt, prob, is_hi)
+            if include_closed_groups and d.source in ("S1:closed", "S2:closed"):
+                g_act = catalog.actions[d.dependencies[0]]
+                t_obs = g_act.tier
+                base_st = risk_map.get((g_act.kind, t_obs))
+                nc_rate = base_st.nonempty_close_rate if base_st is not None else 0.15
+                p_fc = (p_glob * nc_rate) / max(1e-6, 1.0 - p_glob * (1.0 - nc_rate))
+                wt = tier_w.get(t_obs, 0.5) * max(0.25, 1.0 - nc_rate)
+                return ("closed", wt, p_fc, False)
+            return None
+
+        if inc is None or inc["sig"] != sig:
+            cid_to_bucket: dict[str, str] = {}
+            cid_to_pos: dict[str, int] = {}
+            probe_positions: dict[str, list[tuple[int, str]]] = {}
+            nonprobe_s0_idx: dict[str, list[int]] = {}
+            nonprobe_s0_val: dict[str, dict[int, tuple[float, float]]] = {}
+            nonprobe_cl_idx: dict[str, list[int]] = {}
+            nonprobe_cl_val: dict[str, dict[int, tuple[float, float]]] = {}
+            n_rem_map: dict[str, int] = {}
+            non_prior_cids: set[str] = set()
+            w_all_map: dict[str, float] = {}
+            s_all_map: dict[str, float] = {}
+            n_hi_map: dict[str, int] = {}
+            tracked: dict[str, tuple[str, int, str, float, float, bool]] = {}
+            p_glob_by_b: dict[str, float] = {}
+
+            for b_name, part in state.partitions.items():
+                p_g = float(post_init[b_name]) if (not probe_set and b_name in post_init) else p_global_base
+                p_glob_by_b[b_name] = p_g
+                p_pos: list[tuple[int, str]] = []
+                s0_idx: list[int] = []
+                s0_val: dict[int, tuple[float, float]] = {}
+                cl_idx: list[int] = []
+                cl_val: dict[int, tuple[float, float]] = {}
+                rem_cnt = 0
+                w_all = 0.0
+                s_all = 0.0
+                n_hi = 0
+                for idx, cid in enumerate(part):
+                    cid_to_bucket[cid] = b_name
+                    cid_to_pos[cid] = idx
+                    d = state.decisions[cid]
+                    if d.source == "prior":
+                        rem_cnt += 1
+                    else:
+                        non_prior_cids.add(cid)
+                    if cid in probe_set:
+                        p_pos.append((idx, cid))
+                    c_info = _compute_contrib(cid, b_name, p_g)
+                    if c_info is not None:
+                        tag, wt, prob, is_hi = c_info
+                        w_all += wt
+                        s_all += wt * prob
+                        if is_hi:
+                            n_hi += 1
+                        tracked[cid] = (b_name, idx, tag, wt, prob, is_hi)
+                        if tag == "S0" and cid not in probe_set:
+                            s0_idx.append(idx)
+                            s0_val[idx] = (wt, prob)
+                        elif tag == "closed":
+                            cl_idx.append(idx)
+                            cl_val[idx] = (wt, prob)
+                probe_positions[b_name] = p_pos
+                nonprobe_s0_idx[b_name] = s0_idx
+                nonprobe_s0_val[b_name] = s0_val
+                nonprobe_cl_idx[b_name] = cl_idx
+                nonprobe_cl_val[b_name] = cl_val
+                n_rem_map[b_name] = rem_cnt
+                w_all_map[b_name] = w_all
+                s_all_map[b_name] = s_all
+                n_hi_map[b_name] = n_hi
+
+            inc = {
+                "sig": sig,
+                "paid_len": len(catalog.paid),
+                "cid_to_bucket": cid_to_bucket,
+                "cid_to_pos": cid_to_pos,
+                "probe_positions": probe_positions,
+                "nonprobe_s0_idx": nonprobe_s0_idx,
+                "nonprobe_s0_val": nonprobe_s0_val,
+                "nonprobe_cl_idx": nonprobe_cl_idx,
+                "nonprobe_cl_val": nonprobe_cl_val,
+                "n_rem": n_rem_map,
+                "non_prior": non_prior_cids,
+                "w_all": w_all_map,
+                "s_all": s_all_map,
+                "n_hi": n_hi_map,
+                "tracked": tracked,
+                "p_glob_by_b": p_glob_by_b,
+            }
+            state.memory["_vnext_inc_bstate"] = inc
+        else:
+            paid_len = len(catalog.paid)
+            if paid_len > inc["paid_len"]:
+                paid_keys = list(catalog.paid.keys())[inc["paid_len"] :]
+                inc["paid_len"] = paid_len
+                touched_cids: list[str] = []
+                seen_t: set[str] = set()
+                for k_act in paid_keys:
+                    act = catalog.actions[k_act]
+                    for m_cid in act.members:
+                        if m_cid not in seen_t:
+                            seen_t.add(m_cid)
+                            touched_cids.append(m_cid)
+                cid_to_bucket = inc["cid_to_bucket"]
+                cid_to_pos = inc["cid_to_pos"]
+                tracked = inc["tracked"]
+                non_prior = inc["non_prior"]
+                for cid in touched_cids:
+                    b_name = cid_to_bucket.get(cid)
+                    if b_name is None:
+                        continue
+                    idx = cid_to_pos[cid]
+                    d = state.decisions[cid]
+                    if d.source != "prior" and cid not in non_prior:
+                        non_prior.add(cid)
+                        inc["n_rem"][b_name] -= 1
+                    old = tracked.pop(cid, None)
+                    if old is not None:
+                        ob, oidx, otag, owt, oprob, ohi = old
+                        inc["w_all"][ob] -= owt
+                        inc["s_all"][ob] -= owt * oprob
+                        if ohi:
+                            inc["n_hi"][ob] -= 1
+                        if otag == "S0" and cid not in probe_set:
+                            inc["nonprobe_s0_val"][ob].pop(oidx, None)
+                            pos_del = bisect_left(inc["nonprobe_s0_idx"][ob], oidx)
+                            if (
+                                pos_del < len(inc["nonprobe_s0_idx"][ob])
+                                and inc["nonprobe_s0_idx"][ob][pos_del] == oidx
+                            ):
+                                inc["nonprobe_s0_idx"][ob].pop(pos_del)
+                        elif otag == "closed":
+                            inc["nonprobe_cl_val"][ob].pop(oidx, None)
+                            pos_del = bisect_left(inc["nonprobe_cl_idx"][ob], oidx)
+                            if (
+                                pos_del < len(inc["nonprobe_cl_idx"][ob])
+                                and inc["nonprobe_cl_idx"][ob][pos_del] == oidx
+                            ):
+                                inc["nonprobe_cl_idx"][ob].pop(pos_del)
+                    p_g = inc["p_glob_by_b"][b_name]
+                    c_info = _compute_contrib(cid, b_name, p_g)
+                    if c_info is not None:
+                        tag, wt, prob, is_hi = c_info
+                        inc["w_all"][b_name] += wt
+                        inc["s_all"][b_name] += wt * prob
+                        if is_hi:
+                            inc["n_hi"][b_name] += 1
+                        tracked[cid] = (b_name, idx, tag, wt, prob, is_hi)
+                        if tag == "S0" and cid not in probe_set:
+                            insort(inc["nonprobe_s0_idx"][b_name], idx)
+                            inc["nonprobe_s0_val"][b_name][idx] = (wt, prob)
+                        elif tag == "closed":
+                            insort(inc["nonprobe_cl_idx"][b_name], idx)
+                            inc["nonprobe_cl_val"][b_name][idx] = (wt, prob)
+
+        win = self.frontier_window if (not include_closed_groups or unified_s0) else max(self.frontier_window, 64)
+        bucket_pi_map: dict[str, float] = {}
+        bucket_states: list = []
+        cid_to_bucket = inc["cid_to_bucket"]
+
+        for b_idx, (b_name, part) in enumerate(state.partitions.items()):
+            cur = cursors.get(b_name, 0)
+            n_part = len(part)
+            while cur < n_part and state.decisions[part[cur]].source != "prior":
+                cur += 1
+            cursors[b_name] = cur
+
+            p_g = inc["p_glob_by_b"][b_name]
+            w_tail = 0.0
+            s_tail = 0.0
+            for p_idx, p_cid in inc["probe_positions"][b_name]:
+                tr = inc["tracked"].get(p_cid)
+                if tr is None or tr[2] != "S0":
+                    continue
+                mul = 1.0 if p_idx >= cur else 0.5
+                w_tail += mul * tr[3]
+                s_tail += mul * tr[3] * tr[4]
+            pi_tail = (self.prior_strength * p_g + s_tail) / (self.prior_strength + w_tail)
+            pi_tail = max(1e-5, min(1.0 - 1e-5, pi_tail))
+
+            s0_idxs = inc["nonprobe_s0_idx"][b_name]
+            s0_vals = inc["nonprobe_s0_val"][b_name]
+            if (not include_closed_groups) or unified_s0:
+                k_end = bisect_left(s0_idxs, cur)
+            else:
+                k_end = len(s0_idxs)
+            s0_tail_idxs = s0_idxs[max(0, k_end - win) : k_end]
+
+            cl_idxs = inc["nonprobe_cl_idx"][b_name] if include_closed_groups else []
+            if not cl_idxs:
+                rec_slice = [s0_vals[i] for i in s0_tail_idxs]
+            else:
+                cl_vals = inc["nonprobe_cl_val"][b_name]
+                cl_tail_idxs = cl_idxs[-win:]
+                merged = [(i, s0_vals[i]) for i in s0_tail_idxs] + [
+                    (i, cl_vals[i]) for i in cl_tail_idxs
+                ]
+                merged.sort(key=lambda x: x[0])
+                rec_slice = [pair[1] for pair in merged[-win:]]
+
+            w_front = w_tail + fsum(w for w, _ in rec_slice)
+            s_front = s_tail + fsum(w * p for w, p in rec_slice)
+            pi_front = (self.prior_strength * p_g + s_front) / (self.prior_strength + w_front)
+            pi_front = max(1e-5, min(1.0 - 1e-5, pi_front))
+
+            w_all = max(0.0, inc["w_all"][b_name])
+            p_ref = max(pi_front, pi_tail)
+            denom_ucb = self.prior_strength + w_all + 1.0
+            pi_ucb = min(
+                1.0 - 1e-5,
+                p_ref
+                + self.ucb_z * sqrt(p_ref * (1.0 - p_ref) / denom_ucb)
+                + 1.0 / (denom_ucb + 1.0),
+            )
+            n_high_obs = int(inc["n_hi"][b_name])
+            bucket_pi_map[b_name] = pi_front
+
+            n_rem = inc["n_rem"][b_name]
+            front_cids: list[str] = []
+            if n_rem > 0 and cur < n_part:
+                need = wave_cap
+                for j in range(cur, n_part):
+                    c_j = part[j]
+                    if state.decisions[c_j].source == "prior":
+                        front_cids.append(c_j)
+                        if len(front_cids) >= need:
+                            break
+            rem_view = _RemSlice(front_cids, n_rem)
+            bucket_states.append(
+                (b_idx, b_name, part, cur, rem_view, pi_front, pi_tail, pi_ucb, n_high_obs)
+            )
+        return cid_to_bucket, bucket_pi_map, bucket_states
+
+    def _collect_upgrade_candidates_incremental(
+        self,
+        state,
+        catalog,
+        contract,
+        tier_ranks: dict[str, int],
+        cid_to_bucket: dict[str, str],
+        bucket_pi_map: dict[str, float],
+        incumbents_set: frozenset[str],
+        mu_disc: float,
+        run_g: float,
+        avail_tol: float,
+        wave_cap: int,
+    ) -> tuple[list, list, dict[tuple[str, str], float]]:
+        """Exact O(W + #active_bins) incremental cross-tier S0 escalation collector."""
+        upgrade_actions: list[tuple[float, float, float, int, ActionSpec, str]] = []
+        knapsack_slices: list[tuple[float, float]] = []
+        pair_caps: dict[tuple[str, str], float] = {}
+        if self.escalation_valuer is None:
+            return upgrade_actions, knapsack_slices, pair_caps
+
+        casc_meta = self._cascade_bonus_cache(state, catalog, contract)
+        pi_cal_by_low: dict[str, float] = {
+            low_k: rows_k[0][2] for low_k, rows_k in casc_meta.items() if rows_k
+        }
+        sig = (id(state.partitions), id(self.escalation_valuer), len(catalog.curves))
+        idx_state = state.memory.get("_vnext_inc_up")
+
+        def _register_cid(cid: str, prev_t: str, idx_s: dict) -> None:
+            prev_r = tier_ranks.get(prev_t, -1)
+            if prev_r < 0 or prev_r >= len(self.tiers) - 1:
+                return
+            d_cur = state.decisions[cid]
+            if d_cur.source != "S0" or d_cur.probability is None:
+                return
+            p_low = float(d_cur.probability)
+            b_name = cid_to_bucket.get(cid, "")
+            seq = idx_s["cid_first_seq"].get(cid)
+            if seq is None:
+                seq = idx_s["seq"]
+                idx_s["seq"] = seq + 1
+                idx_s["cid_first_seq"][cid] = seq
+            my_slices: list[tuple] = []
+            for tgt_t in self.tiers[prev_r + 1 :]:
+                act_u = catalog.point.get((tgt_t, cid))
+                if act_u is None or act_u.key in state.requested or act_u.key in catalog.paid:
+                    continue
+                b_obj = self.escalation_valuer._lookup_bin(prev_t, tgt_t, p_low)
+                if b_obj is None:
+                    continue
+                c_u = float(catalog.estimate(act_u))
+                sk = (prev_t, tgt_t, b_name, id(b_obj))
+                sl_dict = idx_s["slices"].setdefault(sk, {})
+                idx_s["slice_bin"][sk] = b_obj
+                sl_dict[cid] = (c_u, p_low, act_u, seq)
+                idx_s["slice_cache"].pop(sk, None)
+                my_slices.append(sk)
+            if my_slices:
+                idx_s["cid_slices"][cid] = my_slices
+
+        def _evict_cid(cid: str, idx_s: dict) -> None:
+            old_sl = idx_s["cid_slices"].pop(cid, None)
+            if not old_sl:
+                return
+            for sk in old_sl:
+                sl_dict = idx_s["slices"].get(sk)
+                if sl_dict is not None and cid in sl_dict:
+                    sl_dict.pop(cid, None)
+                    idx_s["slice_cache"].pop(sk, None)
+                    if not sl_dict:
+                        idx_s["slices"].pop(sk, None)
+                        idx_s["slice_bin"].pop(sk, None)
+
+        if idx_state is None or idx_state["sig"] != sig:
+            idx_state = {
+                "sig": sig,
+                "paid_len": 0,
+                "seq": 0,
+                "cid_first_seq": {},
+                "synced_req": set(),
+                "slices": {},
+                "slice_bin": {},
+                "slice_cache": {},
+                "cid_slices": {},
+            }
+            state.memory["_vnext_inc_up"] = idx_state
+            seen_init: dict[str, str] = {}
+            for k_paid in catalog.paid:
+                act_p = catalog.actions[k_paid]
+                if act_p.kind == "S0":
+                    cid_p = act_p.members[0]
+                    d_p = state.decisions[cid_p]
+                    if d_p.source == "S0" and d_p.dependencies:
+                        seen_init[cid_p] = catalog.actions[d_p.dependencies[0]].tier
+            for cid_p, prev_t in seen_init.items():
+                _register_cid(cid_p, prev_t, idx_state)
+            idx_state["paid_len"] = len(catalog.paid)
+            idx_state["synced_req"] = set(state.requested)
+        else:
+            # Sync newly paid S0 actions
+            n_paid = len(catalog.paid)
+            if n_paid > idx_state["paid_len"]:
+                new_keys = list(catalog.paid.keys())[idx_state["paid_len"] :]
+                idx_state["paid_len"] = n_paid
+                touched: list[str] = []
+                seen_t: set[str] = set()
+                for k_paid in new_keys:
+                    act_p = catalog.actions[k_paid]
+                    if act_p.kind == "S0":
+                        cid_p = act_p.members[0]
+                        if cid_p not in seen_t:
+                            seen_t.add(cid_p)
+                            touched.append(cid_p)
+                for cid_p in touched:
+                    _evict_cid(cid_p, idx_state)
+                    d_p = state.decisions[cid_p]
+                    if d_p.source == "S0" and d_p.dependencies:
+                        _register_cid(
+                            cid_p, catalog.actions[d_p.dependencies[0]].tier, idx_state
+                        )
+            # Evict any target actions that were requested without settling as S0
+            if len(state.requested) != len(idx_state["synced_req"]):
+                new_req = state.requested - idx_state["synced_req"]
+                idx_state["synced_req"] = set(state.requested)
+                for k_req in new_req:
+                    act_r = catalog.actions.get(k_req)
+                    if act_r is None or act_r.kind != "S0":
+                        continue
+                    cid_r = act_r.members[0]
+                    if cid_r in idx_state["cid_slices"]:
+                        _evict_cid(cid_r, idx_state)
+                        d_p = state.decisions[cid_r]
+                        if d_p.source == "S0" and d_p.dependencies:
+                            _register_cid(
+                                cid_r, catalog.actions[d_p.dependencies[0]].tier, idx_state
+                            )
+
+        r_tp_w, l_fp_w, l_fn_w = contract.weights
+        a_pos_w = float(r_tp_w + l_fn_w)
+        f_neg_w = float(l_fp_w)
+        denom_w = a_pos_w + f_neg_w
+        has_inc = bool(incumbents_set)
+
+        grouped_ups: dict[tuple, list[tuple[float, str, ActionSpec]]] = {}
+        grouped_gain: dict[tuple, float] = {}
+        grouped_first_seq: dict[tuple, int] = {}
+        grouped_fast_stats: dict[tuple, tuple[float, int, list[tuple[float, str, ActionSpec]]]] = {}
+
+        for sk, sl_dict in idx_state["slices"].items():
+            if not sl_dict:
+                continue
+            prev_t, tgt_t, b_name, b_id = sk
+            if self.enforce_upgrade_break_even:
+                cap = pair_caps.get((prev_t, tgt_t))
+                if cap is None:
+                    cap = self._pair_upgrade_allowance_incremental(prev_t, tgt_t, state, catalog)
+                    pair_caps[prev_t, tgt_t] = cap
+                eff_cap = min(avail_tol, cap - 1e-12)
+            else:
+                eff_cap = avail_tol
+            if eff_cap < 0.0:
+                continue
+
+            b_obj = idx_state["slice_bin"][sk]
+            pi_b_cid = bucket_pi_map.get(b_name, self.default_prevalence)
+            pi_cal = pi_cal_by_low.get(prev_t, pi_b_cid)
+
+            # Evaluate bin delta for relevant `(adm_l, is_inc)` combinations BEFORE scanning items
+            tau_noninc = ((f_neg_w + mu_disc) / denom_w) if denom_w > 0.0 else 0.0
+            sg_noninc_f = _prevalence_adjusted_bin_delta(
+                b_obj, 0.0, pi_b_cid, pi_cal, contract, mu_disc
+            )
+            sg_noninc_t = _prevalence_adjusted_bin_delta(
+                b_obj, 1.0, pi_b_cid, pi_cal, contract, mu_disc
+            )
+            if not has_inc:
+                if sg_noninc_f <= 1e-15 and sg_noninc_t <= 1e-15:
+                    continue
+                # Fast path when entire slice shares one `adm_l` and all items fit `eff_cap`
+                all_f = b_obj.high < tau_noninc - 1e-12
+                all_t = b_obj.low >= tau_noninc + 1e-12
+                if all_f or all_t:
+                    adm_flag = all_t
+                    sg = sg_noninc_t if adm_flag else sg_noninc_f
+                    if sg <= 1e-15:
+                        continue
+                    gk = (prev_t, tgt_t, b_name, b_id, adm_flag, False)
+                    sc = idx_state["slice_cache"].get(sk)
+                    if sc is None:
+                        vals_seq = sorted(
+                            ((sq, c_u, cid, act_u) for cid, (c_u, _pl, act_u, sq) in sl_dict.items()),
+                            key=lambda x: x[0],
+                        )
+                        vals = [(c_u, cid, act_u) for _sq, c_u, cid, act_u in vals_seq]
+                        first_sq = vals_seq[0][0]
+                        tot_c = fsum(x[0] for x in vals)
+                        max_c = max(x[0] for x in vals)
+                        top_k = (
+                            vals
+                            if len(vals) <= wave_cap
+                            else heapq.nsmallest(wave_cap, vals, key=lambda x: (x[0], x[1]))
+                        )
+                        sc = (tot_c, max_c, len(vals), wave_cap, top_k, first_sq)
+                        idx_state["slice_cache"][sk] = sc
+                    tot_c, max_c, cnt_v, cached_wc, top_k, first_sq = sc
+                    if max_c <= eff_cap and cached_wc == wave_cap:
+                        grouped_gain[gk] = sg
+                        grouped_first_seq[gk] = first_sq
+                        grouped_fast_stats[gk] = (tot_c, cnt_v, top_k)
+                        continue
+                    # Partial affordability cut inside slice
+                    filt_seq = sorted(
+                        (
+                            (sq, c_u, cid, act_u)
+                            for cid, (c_u, _pl, act_u, sq) in sl_dict.items()
+                            if c_u <= eff_cap
+                        ),
+                        key=lambda x: x[0],
+                    )
+                    if filt_seq:
+                        grouped_first_seq[gk] = filt_seq[0][0]
+                        grouped_gain[gk] = sg
+                        grouped_ups[gk] = [(c_u, cid, act_u) for _sq, c_u, cid, act_u in filt_seq]
+                    continue
+                # Straddling bin (`tau_noninc` inside `[b_obj.low, b_obj.high]`)
+                for cid, (c_u, p_low, act_u, sq) in sorted(sl_dict.items(), key=lambda kv: kv[1][3]):
+                    if c_u > eff_cap:
+                        continue
+                    adm_l = (p_low * a_pos_w - (1.0 - p_low) * f_neg_w - mu_disc) >= -1e-15
+                    sg = sg_noninc_t if adm_l else sg_noninc_f
+                    if sg > 1e-15:
+                        gk = (prev_t, tgt_t, b_name, b_id, adm_l, False)
+                        grouped_gain[gk] = sg
+                        if gk not in grouped_first_seq:
+                            grouped_first_seq[gk] = sq
+                        grouped_ups.setdefault(gk, []).append((c_u, cid, act_u))
+            else:
+                sg_inc_f = _prevalence_adjusted_bin_delta(
+                    b_obj, 0.0, pi_b_cid, pi_cal, contract, run_g
+                )
+                sg_inc_t = _prevalence_adjusted_bin_delta(
+                    b_obj, 1.0, pi_b_cid, pi_cal, contract, run_g
+                )
+                if (
+                    sg_noninc_f <= 1e-15
+                    and sg_noninc_t <= 1e-15
+                    and sg_inc_f <= 1e-15
+                    and sg_inc_t <= 1e-15
+                ):
+                    continue
+                for cid, (c_u, p_low, act_u, sq) in sorted(sl_dict.items(), key=lambda kv: kv[1][3]):
+                    if c_u > eff_cap:
+                        continue
+                    is_inc = cid in incumbents_set
+                    mu_val = run_g if is_inc else mu_disc
+                    adm_l = (p_low * a_pos_w - (1.0 - p_low) * f_neg_w - mu_val) >= -1e-15
+                    if is_inc:
+                        sg = sg_inc_t if adm_l else sg_inc_f
+                    else:
+                        sg = sg_noninc_t if adm_l else sg_noninc_f
+                    if sg > 1e-15:
+                        gk = (prev_t, tgt_t, b_name, b_id, adm_l, is_inc)
+                        grouped_gain[gk] = sg
+                        if gk not in grouped_first_seq:
+                            grouped_first_seq[gk] = sq
+                        grouped_ups.setdefault(gk, []).append((c_u, cid, act_u))
+
+        ordered_gks = sorted(
+            grouped_first_seq.keys(), key=lambda g: (grouped_first_seq[g], tier_ranks.get(g[1], 0))
+        )
+        for gk in ordered_gks:
+            sg = grouped_gain[gk]
+            if gk in grouped_fast_stats:
+                tot_c, cnt_v, top_u = grouped_fast_stats[gk]
+            else:
+                items_u = grouped_ups[gk]
+                tot_c = fsum(x[0] for x in items_u)
+                cnt_v = len(items_u)
+                top_u = (
+                    items_u
+                    if cnt_v <= wave_cap
+                    else heapq.nsmallest(wave_cap, items_u, key=lambda x: (x[0], x[1]))
+                )
+            mean_cu = tot_c / cnt_v
+            knapsack_slices.append((sg / max(mean_cu, 1e-12), tot_c))
+            for rank_idx, (c_u, _cid, act_u) in enumerate(top_u):
+                upgrade_actions.append(
+                    (sg / max(c_u, 1e-12), sg, c_u, rank_idx, act_u, f"upgrade/{gk[0]}->{gk[1]}")
+                )
+        return upgrade_actions, knapsack_slices, pair_caps
+
     def _bucket_posteriors(
         self,
         b_name: str,
@@ -510,19 +1465,19 @@ class VNextS0Policy:
         if contract.limit == 0:
             return Proposal(reason="zero limit")
 
-        wave_cap = min(int(self.max_actions_per_wave), int(contract.wave_size))
+        base_cap = (
+            max(int(self.max_actions_per_wave), max(self.adaptive_wave_sizes))
+            if self.adaptive_wave_sizes
+            else int(self.max_actions_per_wave)
+        )
+        wave_cap = min(base_cap, int(contract.wave_size))
         feas = getattr(state, "feasibility", None) or ActionFeasibility()
         avail = state.available
         avail_tol = avail + 1e-12
+        gamma_global = self._tail_guard_factor(state, catalog)
+        avail_guarded = max(0.0, avail - self._pending_guard_reserve(state, catalog, gamma_global))
         tier_w, high_tiers = self._tier_weights()
         tier_ranks = {t: i for i, t in enumerate(self.tiers)}
-
-        # Maintain per-bucket scan cursors so finding the next unjudged prefix is O(1) amortized
-        cursor_cache = state.memory.get("_vnext_cursors")
-        if cursor_cache is None or cursor_cache[0] != id(state.partitions):
-            cursor_cache = (id(state.partitions), {b: 0 for b in state.partitions})
-            state.memory["_vnext_cursors"] = cursor_cache
-        cursors: dict[str, int] = cursor_cache[1]
 
         topk_info = (
             _wave_topk_cache(state, contract)
@@ -533,113 +1488,146 @@ class VNextS0Policy:
         run_g = topk_info["runner_up"] if topk_info is not None else 0.0
         incumbents_set = topk_info["incumbents"] if topk_info is not None else frozenset()
 
-        # Pre-compute bucket posteriors and per-candidate bucket mapping for prevalence-aware upgrades
-        cid_to_bucket: dict[str, str] = {}
-        bucket_pi_map: dict[str, float] = {}
-        bucket_states: list[tuple[int, str, tuple[str, ...], int, list[str], float, float, float, int]] = []
         any_unjudged = False
         any_affordable_unjudged = False
-
-        for b_idx, (b_name, part) in enumerate(state.partitions.items()):
-            for c_id in part:
-                cid_to_bucket[c_id] = b_name
-            cur = cursors.get(b_name, 0)
-            n_part = len(part)
-            while cur < n_part and state.decisions[part[cur]].source != "prior":
-                cur += 1
-            cursors[b_name] = cur
-            pi_front, pi_tail, pi_ucb, n_high_obs = self._bucket_posteriors(
-                b_name, part, cur, state, catalog, tier_w, high_tiers
+        if self.incremental_index:
+            cid_to_bucket, bucket_pi_map, bucket_states = self._collect_bucket_states_incremental(
+                state,
+                catalog,
+                tier_w,
+                high_tiers,
+                wave_cap,
+                include_closed_groups=False,
+                unified_s0=True,
             )
-            bucket_pi_map[b_name] = pi_front
-            rem_cids = [cid for cid in part[cur:] if state.decisions[cid].source == "prior"] if cur < n_part else []
-            bucket_states.append((b_idx, b_name, part, cur, rem_cids, pi_front, pi_tail, pi_ucb, n_high_obs))
-
-        # 1. Collect grouped cross-tier S0 escalation candidates from already-paid S0 items
-        upgrade_actions: list[tuple[float, float, float, int, ActionSpec, str]] = []
-        knapsack_slices: list[tuple[float, float]] = []
-        pair_caps: dict[tuple[str, str], float] = {}
-
-        if self.escalation_valuer is not None:
-            casc_meta = self._cascade_bonus_cache(state, catalog, contract)
-            pi_cal_by_low: dict[str, float] = {
-                low_k: rows_k[0][2] for low_k, rows_k in casc_meta.items() if rows_k
-            }
-            s0_cids = state.memory.get("_vnext_paid_s0")
-            if s0_cids is None or s0_cids[0] != len(catalog.paid):
-                seen_s0: dict[str, str] = {}
-                for k_paid in catalog.paid:
-                    act_p = catalog.actions[k_paid]
-                    if act_p.kind == "S0":
-                        cid_p = act_p.members[0]
-                        d_p = state.decisions[cid_p]
-                        if d_p.source == "S0" and d_p.dependencies:
-                            seen_s0[cid_p] = catalog.actions[d_p.dependencies[0]].tier
-                s0_cids = (len(catalog.paid), seen_s0)
-                state.memory["_vnext_paid_s0"] = s0_cids
-            seen_s0 = s0_cids[1]
-
-            r_tp_w, l_fp_w, l_fn_w = contract.weights
-            a_pos_w = float(r_tp_w + l_fn_w)
-            f_neg_w = float(l_fp_w)
-            grouped_ups: dict[tuple, list[tuple[float, str, ActionSpec]]] = {}
-            grouped_gain: dict[tuple, float] = {}
-
-            for cid, prev_t in seen_s0.items():
-                prev_r = tier_ranks.get(prev_t, -1)
-                if prev_r < 0 or prev_r >= len(self.tiers) - 1:
-                    continue
-                d_cur = state.decisions[cid]
-                if d_cur.probability is None:
-                    continue
-                p_low = float(d_cur.probability)
-                is_inc = cid in incumbents_set
-                mu_val = run_g if is_inc else mu_disc
-                adm_l = (p_low * a_pos_w - (1.0 - p_low) * f_neg_w - mu_val) >= -1e-15
-                b_for_cid = cid_to_bucket.get(cid, "")
-                pi_b_cid = bucket_pi_map.get(b_for_cid, self.default_prevalence)
-                pi_cal = pi_cal_by_low.get(prev_t, pi_b_cid)
-
-                for tgt_t in self.tiers[prev_r + 1 :]:
-                    act_u = catalog.point.get((tgt_t, cid))
-                    if act_u is None or act_u.key in state.requested or act_u.key in catalog.paid:
-                        continue
-                    c_u = catalog.estimate(act_u)
-                    if c_u > avail_tol:
-                        continue
-                    if self.enforce_upgrade_break_even:
-                        cap = pair_caps.get((prev_t, tgt_t))
-                        if cap is None:
-                            cap = self._pair_upgrade_allowance(prev_t, tgt_t, state, catalog)
-                            pair_caps[prev_t, tgt_t] = cap
-                        if c_u >= cap - 1e-12:
-                            continue
-                    b_obj = self.escalation_valuer._lookup_bin(prev_t, tgt_t, p_low)
-                    if b_obj is None:
-                        continue
-                    gk = (prev_t, tgt_t, b_for_cid, id(b_obj), adm_l, is_inc)
-                    sg = grouped_gain.get(gk)
-                    if sg is None:
-                        sg = _prevalence_adjusted_bin_delta(
-                            b_obj, p_low, pi_b_cid, pi_cal, contract, mu_val
-                        )
-                        grouped_gain[gk] = sg
-                    if sg > 1e-15:
-                        grouped_ups.setdefault(gk, []).append((c_u, cid, act_u))
-
-            for gk, items_u in grouped_ups.items():
-                sg = grouped_gain[gk]
-                mean_cu = fsum(x[0] for x in items_u) / len(items_u)
-                knapsack_slices.append((sg / max(mean_cu, 1e-12), fsum(x[0] for x in items_u)))
-                top_u = (
-                    items_u
-                    if len(items_u) <= wave_cap
-                    else heapq.nsmallest(wave_cap, items_u, key=lambda x: (x[0], x[1]))
+            upgrade_actions, knapsack_slices, pair_caps = (
+                self._collect_upgrade_candidates_incremental(
+                    state,
+                    catalog,
+                    contract,
+                    tier_ranks,
+                    cid_to_bucket,
+                    bucket_pi_map,
+                    incumbents_set,
+                    mu_disc,
+                    run_g,
+                    avail_tol,
+                    wave_cap,
                 )
-                for rank_idx, (c_u, _cid, act_u) in enumerate(top_u):
-                    upgrade_actions.append(
-                        (sg / max(c_u, 1e-12), sg, c_u, rank_idx, act_u, f"upgrade/{gk[0]}->{gk[1]}")
+            )
+        else:
+            # Maintain per-bucket scan cursors so finding the next unjudged prefix is O(1) amortized
+            cursor_cache = state.memory.get("_vnext_cursors")
+            if cursor_cache is None or cursor_cache[0] != id(state.partitions):
+                cursor_cache = (id(state.partitions), {b: 0 for b in state.partitions})
+                state.memory["_vnext_cursors"] = cursor_cache
+            cursors: dict[str, int] = cursor_cache[1]
+
+            # Pre-compute bucket posteriors and per-candidate bucket mapping for prevalence-aware upgrades
+            cid_to_bucket = {}
+            bucket_pi_map = {}
+            bucket_states = []
+
+            for b_idx, (b_name, part) in enumerate(state.partitions.items()):
+                for c_id in part:
+                    cid_to_bucket[c_id] = b_name
+                cur = cursors.get(b_name, 0)
+                n_part = len(part)
+                while cur < n_part and state.decisions[part[cur]].source != "prior":
+                    cur += 1
+                cursors[b_name] = cur
+                pi_front, pi_tail, pi_ucb, n_high_obs = self._bucket_posteriors(
+                    b_name, part, cur, state, catalog, tier_w, high_tiers
+                )
+                bucket_pi_map[b_name] = pi_front
+                rem_cids = [cid for cid in part[cur:] if state.decisions[cid].source == "prior"] if cur < n_part else []
+                bucket_states.append((b_idx, b_name, part, cur, rem_cids, pi_front, pi_tail, pi_ucb, n_high_obs))
+
+            # 1. Collect grouped cross-tier S0 escalation candidates from already-paid S0 items
+            upgrade_actions = []
+            knapsack_slices = []
+            pair_caps = {}
+
+            if self.escalation_valuer is not None:
+                casc_meta = self._cascade_bonus_cache(state, catalog, contract)
+                pi_cal_by_low: dict[str, float] = {
+                    low_k: rows_k[0][2] for low_k, rows_k in casc_meta.items() if rows_k
+                }
+                s0_cids = state.memory.get("_vnext_paid_s0")
+                if s0_cids is None or s0_cids[0] != len(catalog.paid):
+                    seen_s0: dict[str, str] = {}
+                    for k_paid in catalog.paid:
+                        act_p = catalog.actions[k_paid]
+                        if act_p.kind == "S0":
+                            cid_p = act_p.members[0]
+                            d_p = state.decisions[cid_p]
+                            if d_p.source == "S0" and d_p.dependencies:
+                                seen_s0[cid_p] = catalog.actions[d_p.dependencies[0]].tier
+                    s0_cids = (len(catalog.paid), seen_s0)
+                    state.memory["_vnext_paid_s0"] = s0_cids
+                seen_s0 = s0_cids[1]
+
+                r_tp_w, l_fp_w, l_fn_w = contract.weights
+                a_pos_w = float(r_tp_w + l_fn_w)
+                f_neg_w = float(l_fp_w)
+                grouped_ups: dict[tuple, list[tuple[float, str, ActionSpec]]] = {}
+                grouped_gain: dict[tuple, float] = {}
+
+                for cid, prev_t in seen_s0.items():
+                    prev_r = tier_ranks.get(prev_t, -1)
+                    if prev_r < 0 or prev_r >= len(self.tiers) - 1:
+                        continue
+                    d_cur = state.decisions[cid]
+                    if d_cur.probability is None:
+                        continue
+                    p_low = float(d_cur.probability)
+                    is_inc = cid in incumbents_set
+                    mu_val = run_g if is_inc else mu_disc
+                    adm_l = (p_low * a_pos_w - (1.0 - p_low) * f_neg_w - mu_val) >= -1e-15
+                    b_for_cid = cid_to_bucket.get(cid, "")
+                    pi_b_cid = bucket_pi_map.get(b_for_cid, self.default_prevalence)
+                    pi_cal = pi_cal_by_low.get(prev_t, pi_b_cid)
+
+                    for tgt_t in self.tiers[prev_r + 1 :]:
+                        act_u = catalog.point.get((tgt_t, cid))
+                        if act_u is None or act_u.key in state.requested or act_u.key in catalog.paid:
+                            continue
+                        c_u = catalog.estimate(act_u)
+                        if c_u > avail_tol:
+                            continue
+                        if self.enforce_upgrade_break_even:
+                            cap = pair_caps.get((prev_t, tgt_t))
+                            if cap is None:
+                                cap = self._pair_upgrade_allowance(prev_t, tgt_t, state, catalog)
+                                pair_caps[prev_t, tgt_t] = cap
+                            if c_u >= cap - 1e-12:
+                                continue
+                        b_obj = self.escalation_valuer._lookup_bin(prev_t, tgt_t, p_low)
+                        if b_obj is None:
+                            continue
+                        gk = (prev_t, tgt_t, b_for_cid, id(b_obj), adm_l, is_inc)
+                        sg = grouped_gain.get(gk)
+                        if sg is None:
+                            sg = _prevalence_adjusted_bin_delta(
+                                b_obj, p_low, pi_b_cid, pi_cal, contract, mu_val
+                            )
+                            grouped_gain[gk] = sg
+                        if sg > 1e-15:
+                            grouped_ups.setdefault(gk, []).append((c_u, cid, act_u))
+
+                for gk, items_u in grouped_ups.items():
+                    sg = grouped_gain[gk]
+                    mean_cu = fsum(x[0] for x in items_u) / len(items_u)
+                    knapsack_slices.append((sg / max(mean_cu, 1e-12), fsum(x[0] for x in items_u)))
+                    top_u = (
+                        items_u
+                        if len(items_u) <= wave_cap
+                        else heapq.nsmallest(wave_cap, items_u, key=lambda x: (x[0], x[1]))
                     )
+                    for rank_idx, (c_u, _cid, act_u) in enumerate(top_u):
+                        upgrade_actions.append(
+                            (sg / max(c_u, 1e-12), sg, c_u, rank_idx, act_u, f"upgrade/{gk[0]}->{gk[1]}")
+                        )
 
         # 2. Build per-bucket Pareto-frontier first-touch S0 plans (including BOTH pure S0 & cascade)
         bucket_hulls: list[
@@ -829,21 +1817,31 @@ class VNextS0Policy:
             if best_ucb_choice is not None:
                 _roi, _nb, b_name, t_exp, acts_exp, g_ucb = best_ucb_choice
                 selected_exp: list[ActionSpec] = []
+                exp_gains: list[float] = []
+                exp_costs: list[float] = []
+                exp_commits: list[float] = []
                 rem_b = avail
                 for act in acts_exp:
                     res = feas.check(act, state, catalog, contract, available=rem_b)
                     if res.feasible:
                         selected_exp.append(act)
+                        exp_gains.append(g_ucb)
+                        exp_costs.append(float(catalog.estimate(act)))
+                        exp_commits.append(float(res.commit_cost))
                         rem_b -= res.immediate_cost + res.commit_cost
+                selected_exp, tot_g, tot_c = self._enforce_tail_guard(
+                    selected_exp, exp_gains, exp_costs, exp_commits, state, catalog, avail_guarded
+                )
                 if selected_exp:
-                    tot_c = fsum(catalog.estimate(a) for a in selected_exp)
                     pl = Plan(
                         f"ucb_explore/{b_name}/{t_exp}",
                         tot_c,
-                        step_gain=g_ucb * len(selected_exp),
+                        step_gain=tot_g,
                         step_cost=tot_c,
                     )
                     return Proposal(tuple(selected_exp), pl.name, pl)
+                if self.tail_guard_mode != "none":
+                    return Proposal(reason="budget guard stop")
 
             return Proposal(
                 reason="no positive gain",
@@ -851,16 +1849,24 @@ class VNextS0Policy:
             )
 
         wave_pool.sort(reverse=True, key=lambda row: row[:5])
+        eff_wave_cap = (
+            self._choose_adaptive_wave_cap(
+                wave_pool, bucket_states, state, catalog, contract, avail_guarded, mu_disc
+            )
+            if self.adaptive_wave_sizes
+            else wave_cap
+        )
         selected: list[ActionSpec] = []
-        selected_gains = 0.0
-        selected_costs = 0.0
+        sel_gains: list[float] = []
+        sel_costs: list[float] = []
+        sel_commits: list[float] = []
         lead_label = ""
         touched_cids: set[str] = set()
         used_pair_spend: dict[tuple[str, str], float] = {}
         rem_avail = avail
 
         for _prio, sg, neg_c, _nb, _na, act, label in wave_pool:
-            if len(selected) >= wave_cap:
+            if len(selected) >= eff_wave_cap:
                 break
             cid = act.members[0]
             if cid in touched_cids:
@@ -885,12 +1891,21 @@ class VNextS0Policy:
                 lead_label = label
             selected.append(act)
             touched_cids.add(cid)
-            selected_gains += sg
-            selected_costs += -neg_c
+            sel_gains.append(sg)
+            sel_costs.append(-neg_c)
+            sel_commits.append(float(res.commit_cost))
             rem_avail -= res.immediate_cost + res.commit_cost
 
+        had_candidates = bool(selected)
+        selected, selected_gains, selected_costs = self._enforce_tail_guard(
+            selected, sel_gains, sel_costs, sel_commits, state, catalog, avail_guarded
+        )
         if not selected:
-            return Proposal(reason="budget exhausted")
+            return Proposal(
+                reason="budget guard stop"
+                if (had_candidates and self.tail_guard_mode != "none")
+                else "budget exhausted"
+            )
 
         reason_name = lead_label if len(selected) == 1 else f"batched/{lead_label}"
         plan = Plan(
@@ -1639,10 +2654,17 @@ class VNextGroupPolicy(VNextS0Policy):
         if contract.limit == 0:
             return Proposal(reason="zero limit")
 
-        wave_cap = min(int(self.max_actions_per_wave), int(contract.wave_size))
+        base_cap = (
+            max(int(self.max_actions_per_wave), max(self.adaptive_wave_sizes))
+            if self.adaptive_wave_sizes
+            else int(self.max_actions_per_wave)
+        )
+        wave_cap = min(base_cap, int(contract.wave_size))
         feas = getattr(state, "feasibility", None) or ActionFeasibility()
         avail = state.available
         avail_tol = avail + 1e-12
+        gamma_global = self._tail_guard_factor(state, catalog)
+        avail_guarded = max(0.0, avail - self._pending_guard_reserve(state, catalog, gamma_global))
         tier_w, high_tiers = self._tier_weights()
         tier_ranks = {t: i for i, t in enumerate(self.tiers)}
 
@@ -1661,135 +2683,168 @@ class VNextGroupPolicy(VNextS0Policy):
             mu_disc, last_lam, feas, wave_cap, state, catalog, contract
         )
         if pilot_s0_prop is not None:
+            if self.tail_guard_mode != "none" and pilot_s0_prop.actions:
+                p_acts = list(pilot_s0_prop.actions)
+                p_costs = [float(catalog.estimate(a)) for a in p_acts]
+                p_acts, _pg, p_tot_c = self._enforce_tail_guard(
+                    p_acts, [0.0] * len(p_acts), p_costs, [0.0] * len(p_acts), state, catalog, avail_guarded
+                )
+                if not p_acts:
+                    return Proposal(reason="budget guard stop")
+                return Proposal(tuple(p_acts), pilot_s0_prop.reason, Plan(pilot_s0_prop.reason, p_tot_c))
             return pilot_s0_prop
 
-        cursor_cache = state.memory.get("_vnext_cursors")
-        if cursor_cache is None or cursor_cache[0] != id(state.partitions):
-            cursor_cache = (id(state.partitions), {b: 0 for b in state.partitions})
-            state.memory["_vnext_cursors"] = cursor_cache
-        cursors: dict[str, int] = cursor_cache[1]
-
-        cid_to_bucket: dict[str, str] = {}
-        bucket_pi_map: dict[str, float] = {}
-        bucket_states: list[
-            tuple[int, str, tuple[str, ...], int, list[str], float, float, float, int]
-        ] = []
         any_unjudged = False
         any_affordable_unjudged = False
-
-        for b_idx, (b_name, part) in enumerate(state.partitions.items()):
-            for c_id in part:
-                cid_to_bucket[c_id] = b_name
-            cur = cursors.get(b_name, 0)
-            n_part = len(part)
-            while cur < n_part and state.decisions[part[cur]].source != "prior":
-                cur += 1
-            cursors[b_name] = cur
-            pi_front, pi_tail, pi_ucb, n_high_obs = self._bucket_posteriors(
-                b_name, part, cur, state, catalog, tier_w, high_tiers
+        if self.incremental_index:
+            cid_to_bucket, bucket_pi_map, bucket_states = self._collect_bucket_states_incremental(
+                state,
+                catalog,
+                tier_w,
+                high_tiers,
+                wave_cap,
+                include_closed_groups=True,
+                unified_s0=bool(self.unified_s0_posteriors),
             )
-            bucket_pi_map[b_name] = pi_front
-            rem_cids = (
-                [cid for cid in part[cur:] if state.decisions[cid].source == "prior"]
-                if cur < n_part
-                else []
-            )
-            bucket_states.append(
-                (b_idx, b_name, part, cur, rem_cids, pi_front, pi_tail, pi_ucb, n_high_obs)
-            )
-
-        # 1. Cross-tier S0 escalation candidates on already-paid S0 items
-        upgrade_actions: list[tuple[float, float, float, int, ActionSpec, str]] = []
-        knapsack_slices: list[tuple[float, float]] = []
-        pair_caps: dict[tuple[str, str], float] = {}
-
-        if self.escalation_valuer is not None:
-            casc_meta = self._cascade_bonus_cache(state, catalog, contract)
-            pi_cal_by_low: dict[str, float] = {
-                low_k: rows_k[0][2] for low_k, rows_k in casc_meta.items() if rows_k
-            }
-            s0_cids = state.memory.get("_vnext_paid_s0")
-            if s0_cids is None or s0_cids[0] != len(catalog.paid):
-                seen_s0: dict[str, str] = {}
-                for k_paid in catalog.paid:
-                    act_p = catalog.actions[k_paid]
-                    if act_p.kind == "S0":
-                        cid_p = act_p.members[0]
-                        d_p = state.decisions[cid_p]
-                        if d_p.source == "S0" and d_p.dependencies:
-                            seen_s0[cid_p] = catalog.actions[d_p.dependencies[0]].tier
-                s0_cids = (len(catalog.paid), seen_s0)
-                state.memory["_vnext_paid_s0"] = s0_cids
-            seen_s0 = s0_cids[1]
-
-            r_tp_w, l_fp_w, l_fn_w = contract.weights
-            a_pos_w = float(r_tp_w + l_fn_w)
-            f_neg_w = float(l_fp_w)
-            grouped_ups: dict[tuple, list[tuple[float, str, ActionSpec]]] = {}
-            grouped_gain: dict[tuple, float] = {}
-
-            for cid, prev_t in seen_s0.items():
-                prev_r = tier_ranks.get(prev_t, -1)
-                if prev_r < 0 or prev_r >= len(self.tiers) - 1:
-                    continue
-                d_cur = state.decisions[cid]
-                if d_cur.probability is None:
-                    continue
-                p_low = float(d_cur.probability)
-                is_inc = cid in incumbents_set
-                mu_val = run_g if is_inc else mu_disc
-                adm_l = (p_low * a_pos_w - (1.0 - p_low) * f_neg_w - mu_val) >= -1e-15
-                b_for_cid = cid_to_bucket.get(cid, "")
-                pi_b_cid = bucket_pi_map.get(b_for_cid, self.default_prevalence)
-                pi_cal = pi_cal_by_low.get(prev_t, pi_b_cid)
-
-                for tgt_t in self.tiers[prev_r + 1 :]:
-                    act_u = catalog.point.get((tgt_t, cid))
-                    if act_u is None or act_u.key in state.requested or act_u.key in catalog.paid:
-                        continue
-                    c_u = catalog.estimate(act_u)
-                    if c_u > avail_tol:
-                        continue
-                    if self.enforce_upgrade_break_even:
-                        cap = pair_caps.get((prev_t, tgt_t))
-                        if cap is None:
-                            cap = self._pair_upgrade_allowance(prev_t, tgt_t, state, catalog)
-                            pair_caps[prev_t, tgt_t] = cap
-                        if c_u >= cap - 1e-12:
-                            continue
-                    b_obj = self.escalation_valuer._lookup_bin(prev_t, tgt_t, p_low)
-                    if b_obj is None:
-                        continue
-                    gk = (prev_t, tgt_t, b_for_cid, id(b_obj), adm_l, is_inc)
-                    sg = grouped_gain.get(gk)
-                    if sg is None:
-                        sg = _prevalence_adjusted_bin_delta(
-                            b_obj, p_low, pi_b_cid, pi_cal, contract, mu_val
-                        )
-                        grouped_gain[gk] = sg
-                    if sg > 1e-15:
-                        grouped_ups.setdefault(gk, []).append((c_u, cid, act_u))
-
-            for gk, items_u in grouped_ups.items():
-                sg = grouped_gain[gk]
-                mean_cu = fsum(x[0] for x in items_u) / len(items_u)
-                knapsack_slices.append((sg / max(mean_cu, 1e-12), fsum(x[0] for x in items_u)))
-                top_u = (
-                    items_u
-                    if len(items_u) <= wave_cap
-                    else heapq.nsmallest(wave_cap, items_u, key=lambda x: (x[0], x[1]))
+            upgrade_actions, knapsack_slices, pair_caps = (
+                self._collect_upgrade_candidates_incremental(
+                    state,
+                    catalog,
+                    contract,
+                    tier_ranks,
+                    cid_to_bucket,
+                    bucket_pi_map,
+                    incumbents_set,
+                    mu_disc,
+                    run_g,
+                    avail_tol,
+                    wave_cap,
                 )
-                for rank_idx, (c_u, _cid, act_u) in enumerate(top_u):
-                    upgrade_actions.append(
-                        (
-                            sg / max(c_u, 1e-12),
-                            sg,
-                            c_u,
-                            rank_idx,
-                            act_u,
-                            f"upgrade/{gk[0]}->{gk[1]}",
-                        )
+            )
+        else:
+            cursor_cache = state.memory.get("_vnext_cursors")
+            if cursor_cache is None or cursor_cache[0] != id(state.partitions):
+                cursor_cache = (id(state.partitions), {b: 0 for b in state.partitions})
+                state.memory["_vnext_cursors"] = cursor_cache
+            cursors: dict[str, int] = cursor_cache[1]
+
+            cid_to_bucket = {}
+            bucket_pi_map = {}
+            bucket_states = []
+
+            for b_idx, (b_name, part) in enumerate(state.partitions.items()):
+                for c_id in part:
+                    cid_to_bucket[c_id] = b_name
+                cur = cursors.get(b_name, 0)
+                n_part = len(part)
+                while cur < n_part and state.decisions[part[cur]].source != "prior":
+                    cur += 1
+                cursors[b_name] = cur
+                pi_front, pi_tail, pi_ucb, n_high_obs = self._bucket_posteriors(
+                    b_name, part, cur, state, catalog, tier_w, high_tiers
+                )
+                bucket_pi_map[b_name] = pi_front
+                rem_cids = (
+                    [cid for cid in part[cur:] if state.decisions[cid].source == "prior"]
+                    if cur < n_part
+                    else []
+                )
+                bucket_states.append(
+                    (b_idx, b_name, part, cur, rem_cids, pi_front, pi_tail, pi_ucb, n_high_obs)
+                )
+
+            # 1. Cross-tier S0 escalation candidates on already-paid S0 items
+            upgrade_actions = []
+            knapsack_slices = []
+            pair_caps = {}
+
+            if self.escalation_valuer is not None:
+                casc_meta = self._cascade_bonus_cache(state, catalog, contract)
+                pi_cal_by_low: dict[str, float] = {
+                    low_k: rows_k[0][2] for low_k, rows_k in casc_meta.items() if rows_k
+                }
+                s0_cids = state.memory.get("_vnext_paid_s0")
+                if s0_cids is None or s0_cids[0] != len(catalog.paid):
+                    seen_s0: dict[str, str] = {}
+                    for k_paid in catalog.paid:
+                        act_p = catalog.actions[k_paid]
+                        if act_p.kind == "S0":
+                            cid_p = act_p.members[0]
+                            d_p = state.decisions[cid_p]
+                            if d_p.source == "S0" and d_p.dependencies:
+                                seen_s0[cid_p] = catalog.actions[d_p.dependencies[0]].tier
+                    s0_cids = (len(catalog.paid), seen_s0)
+                    state.memory["_vnext_paid_s0"] = s0_cids
+                seen_s0 = s0_cids[1]
+
+                r_tp_w, l_fp_w, l_fn_w = contract.weights
+                a_pos_w = float(r_tp_w + l_fn_w)
+                f_neg_w = float(l_fp_w)
+                grouped_ups: dict[tuple, list[tuple[float, str, ActionSpec]]] = {}
+                grouped_gain: dict[tuple, float] = {}
+
+                for cid, prev_t in seen_s0.items():
+                    prev_r = tier_ranks.get(prev_t, -1)
+                    if prev_r < 0 or prev_r >= len(self.tiers) - 1:
+                        continue
+                    d_cur = state.decisions[cid]
+                    if d_cur.probability is None:
+                        continue
+                    p_low = float(d_cur.probability)
+                    is_inc = cid in incumbents_set
+                    mu_val = run_g if is_inc else mu_disc
+                    adm_l = (p_low * a_pos_w - (1.0 - p_low) * f_neg_w - mu_val) >= -1e-15
+                    b_for_cid = cid_to_bucket.get(cid, "")
+                    pi_b_cid = bucket_pi_map.get(b_for_cid, self.default_prevalence)
+                    pi_cal = pi_cal_by_low.get(prev_t, pi_b_cid)
+
+                    for tgt_t in self.tiers[prev_r + 1 :]:
+                        act_u = catalog.point.get((tgt_t, cid))
+                        if act_u is None or act_u.key in state.requested or act_u.key in catalog.paid:
+                            continue
+                        c_u = catalog.estimate(act_u)
+                        if c_u > avail_tol:
+                            continue
+                        if self.enforce_upgrade_break_even:
+                            cap = pair_caps.get((prev_t, tgt_t))
+                            if cap is None:
+                                cap = self._pair_upgrade_allowance(prev_t, tgt_t, state, catalog)
+                                pair_caps[prev_t, tgt_t] = cap
+                            if c_u >= cap - 1e-12:
+                                continue
+                        b_obj = self.escalation_valuer._lookup_bin(prev_t, tgt_t, p_low)
+                        if b_obj is None:
+                            continue
+                        gk = (prev_t, tgt_t, b_for_cid, id(b_obj), adm_l, is_inc)
+                        sg = grouped_gain.get(gk)
+                        if sg is None:
+                            sg = _prevalence_adjusted_bin_delta(
+                                b_obj, p_low, pi_b_cid, pi_cal, contract, mu_val
+                            )
+                            grouped_gain[gk] = sg
+                        if sg > 1e-15:
+                            grouped_ups.setdefault(gk, []).append((c_u, cid, act_u))
+
+                for gk, items_u in grouped_ups.items():
+                    sg = grouped_gain[gk]
+                    mean_cu = fsum(x[0] for x in items_u) / len(items_u)
+                    knapsack_slices.append((sg / max(mean_cu, 1e-12), fsum(x[0] for x in items_u)))
+                    top_u = (
+                        items_u
+                        if len(items_u) <= wave_cap
+                        else heapq.nsmallest(wave_cap, items_u, key=lambda x: (x[0], x[1]))
                     )
+                    for rank_idx, (c_u, _cid, act_u) in enumerate(top_u):
+                        upgrade_actions.append(
+                            (
+                                sg / max(c_u, 1e-12),
+                                sg,
+                                c_u,
+                                rank_idx,
+                                act_u,
+                                f"upgrade/{gk[0]}->{gk[1]}",
+                            )
+                        )
 
         # 2. Per-bucket joint (S0, Cascade-S0, S1, S2) Pareto frontier construction
         grp_index = self._contained_groups_index(state, catalog)
@@ -2378,21 +3433,31 @@ class VNextGroupPolicy(VNextS0Policy):
             if best_ucb_choice is not None:
                 _roi, _nb, b_name, t_exp, acts_exp, g_ucb = best_ucb_choice
                 selected_exp: list[ActionSpec] = []
+                exp_gains: list[float] = []
+                exp_costs: list[float] = []
+                exp_commits: list[float] = []
                 rem_b = avail
                 for act in acts_exp:
                     res = feas.check(act, state, catalog, contract, available=rem_b)
                     if res.feasible:
                         selected_exp.append(act)
+                        exp_gains.append(g_ucb)
+                        exp_costs.append(float(catalog.estimate(act)))
+                        exp_commits.append(float(res.commit_cost))
                         rem_b -= res.immediate_cost + res.commit_cost
+                selected_exp, tot_g, tot_c = self._enforce_tail_guard(
+                    selected_exp, exp_gains, exp_costs, exp_commits, state, catalog, avail_guarded
+                )
                 if selected_exp:
-                    tot_c = fsum(catalog.estimate(a) for a in selected_exp)
                     pl = Plan(
                         f"ucb_explore/{b_name}/{t_exp}",
                         tot_c,
-                        step_gain=g_ucb * len(selected_exp),
+                        step_gain=tot_g,
                         step_cost=tot_c,
                     )
                     return Proposal(tuple(selected_exp), pl.name, pl)
+                if self.tail_guard_mode != "none":
+                    return Proposal(reason="budget guard stop")
 
             return Proposal(
                 reason="no positive gain",
@@ -2400,9 +3465,17 @@ class VNextGroupPolicy(VNextS0Policy):
             )
 
         wave_pool.sort(reverse=True, key=lambda row: row[:5])
+        eff_wave_cap = (
+            self._choose_adaptive_wave_cap(
+                wave_pool, bucket_states, state, catalog, contract, avail_guarded, mu_disc
+            )
+            if self.adaptive_wave_sizes
+            else wave_cap
+        )
         selected: list[ActionSpec] = []
-        selected_gains = 0.0
-        selected_costs = 0.0
+        sel_gains: list[float] = []
+        sel_costs: list[float] = []
+        sel_commits: list[float] = []
         lead_label = ""
         touched_cids: set[str] = set()
         used_pair_spend: dict[tuple[str, str], float] = {}
@@ -2411,7 +3484,7 @@ class VNextGroupPolicy(VNextS0Policy):
         n_groups_in_wave = 0
 
         for _prio, sg, neg_c, _nb, _na, act, label, plan_c_bud, min_req in wave_pool:
-            if len(selected) >= wave_cap:
+            if len(selected) >= eff_wave_cap:
                 break
             if act.kind in ("S1", "S2") and n_groups_in_wave >= self.max_groups_per_wave:
                 continue
@@ -2450,15 +3523,28 @@ class VNextGroupPolicy(VNextS0Policy):
                 lead_label = label
             selected.append(act)
             touched_cids.update(act.members)
-            selected_gains += sg
-            selected_costs += -neg_c
+            sel_gains.append(sg)
+            sel_costs.append(-neg_c)
+            sel_commits.append(
+                max(float(res.commit_cost), max(0.0, plan_c_bud - float(res.immediate_cost)))
+                if (act.kind in ("S1", "S2") and self.tail_guard_mode != "none")
+                else float(res.commit_cost)
+            )
             rem_avail -= res.immediate_cost + res.commit_cost
             rem_plan_budget -= max(res.immediate_cost + res.commit_cost, plan_c_bud)
             if act.kind in ("S1", "S2"):
                 n_groups_in_wave += 1
 
+        had_candidates = bool(selected)
+        selected, selected_gains, selected_costs = self._enforce_tail_guard(
+            selected, sel_gains, sel_costs, sel_commits, state, catalog, avail_guarded
+        )
         if not selected:
-            return Proposal(reason="budget exhausted")
+            return Proposal(
+                reason="budget guard stop"
+                if (had_candidates and self.tail_guard_mode != "none")
+                else "budget exhausted"
+            )
 
         reason_name = lead_label if len(selected) == 1 else f"batched/{lead_label}"
         plan = Plan(
@@ -3648,7 +4734,17 @@ class VNextExplorationGroupPolicy(VNextGroupPolicy):
 
         # Snapshot pre-determined independent S0 scan actions without mutating controller memory
         if self.explore_alpha > 0.0 and explore_cap > 1e-12:
-            saved_mem_keys = ("_vnext_cursors", "_vnext_last_lam", "_vnext_paid_s0")
+            saved_mem_keys = (
+                "_vnext_cursors",
+                "_vnext_last_lam",
+                "_vnext_paid_s0",
+                "_vnext_inc_bstate",
+                "_vnext_inc_up",
+                "_vnext_inc_pair_spent",
+                "_vnext_drift_tracker",
+                "_a4_wave_log",
+                "_a4_prev_mu",
+            )
             saved_mem = {mk: state.memory[mk] for mk in saved_mem_keys if mk in state.memory}
             if "_vnext_cursors" in saved_mem:
                 saved_mem["_vnext_cursors"] = (
@@ -4794,133 +5890,165 @@ class VNextExplorationGroupPolicy(VNextGroupPolicy):
         run_g = topk_info["runner_up"] if topk_info is not None else 0.0
         incumbents_set = topk_info["incumbents"] if topk_info is not None else frozenset()
 
-        cursor_cache = state.memory.get("_vnext_cursors")
-        if cursor_cache is None or cursor_cache[0] != id(state.partitions):
-            cursor_cache = (id(state.partitions), {b: 0 for b in state.partitions})
-            state.memory["_vnext_cursors"] = cursor_cache
-        cursors: dict[str, int] = cursor_cache[1]
-
-        cid_to_bucket: dict[str, str] = {}
-        bucket_pi_map: dict[str, float] = {}
-        bucket_states: list[
-            tuple[int, str, tuple[str, ...], int, list[str], float, float, float, int]
-        ] = []
         any_unjudged = False
         any_affordable_unjudged = False
-
-        for b_idx, (b_name, part) in enumerate(state.partitions.items()):
-            for c_id in part:
-                cid_to_bucket[c_id] = b_name
-            cur = cursors.get(b_name, 0)
-            n_part = len(part)
-            while cur < n_part and state.decisions[part[cur]].source != "prior":
-                cur += 1
-            cursors[b_name] = cur
-            pi_front, pi_tail, pi_ucb, n_high_obs = self._bucket_posteriors(
-                b_name, part, cur, state, catalog, tier_w, high_tiers
+        if self.incremental_index:
+            old_probes = state.memory.get("probe_sample_ids") or frozenset()
+            base_probes = (
+                old_probes
+                if isinstance(old_probes, (set, frozenset))
+                else frozenset(old_probes)
             )
-            bucket_pi_map[b_name] = pi_front
-            rem_cids = (
-                [cid for cid in part[cur:] if state.decisions[cid].source == "prior"]
-                if cur < n_part
-                else []
+            eff_probes = base_probes | frozenset(rt["explore_random_cids"])
+            cid_to_bucket, bucket_pi_map, bucket_states = self._collect_bucket_states_incremental(
+                state,
+                catalog,
+                tier_w,
+                high_tiers,
+                wave_cap,
+                include_closed_groups=True,
+                unified_s0=bool(self.unified_s0_posteriors),
+                probe_override=eff_probes,
             )
-            bucket_states.append(
-                (b_idx, b_name, part, cur, rem_cids, pi_front, pi_tail, pi_ucb, n_high_obs)
-            )
-
-        # 1. Cross-tier S0 escalation candidates on already-paid S0 items
-        upgrade_actions: list[tuple[float, float, float, int, ActionSpec, str]] = []
-        knapsack_slices: list[tuple[float, float]] = []
-        pair_caps: dict[tuple[str, str], float] = {}
-
-        if self.escalation_valuer is not None:
-            casc_meta = self._cascade_bonus_cache(state, catalog, contract)
-            pi_cal_by_low: dict[str, float] = {
-                low_k: rows_k[0][2] for low_k, rows_k in casc_meta.items() if rows_k
-            }
-            s0_cids = state.memory.get("_vnext_paid_s0")
-            if s0_cids is None or s0_cids[0] != len(catalog.paid):
-                seen_s0: dict[str, str] = {}
-                for k_paid in catalog.paid:
-                    act_p = catalog.actions[k_paid]
-                    if act_p.kind == "S0":
-                        cid_p = act_p.members[0]
-                        d_p = state.decisions[cid_p]
-                        if d_p.source == "S0" and d_p.dependencies:
-                            seen_s0[cid_p] = catalog.actions[d_p.dependencies[0]].tier
-                s0_cids = (len(catalog.paid), seen_s0)
-                state.memory["_vnext_paid_s0"] = s0_cids
-            seen_s0 = s0_cids[1]
-
-            r_tp_w, l_fp_w, l_fn_w = contract.weights
-            a_pos_w = float(r_tp_w + l_fn_w)
-            f_neg_w = float(l_fp_w)
-            grouped_ups: dict[tuple, list[tuple[float, str, ActionSpec]]] = {}
-            grouped_gain: dict[tuple, float] = {}
-
-            for cid, prev_t in seen_s0.items():
-                prev_r = tier_ranks.get(prev_t, -1)
-                if prev_r < 0 or prev_r >= len(self.tiers) - 1:
-                    continue
-                d_cur = state.decisions[cid]
-                if d_cur.probability is None:
-                    continue
-                p_low = float(d_cur.probability)
-                is_inc = cid in incumbents_set
-                mu_val = run_g if is_inc else mu_disc
-                adm_l = (p_low * a_pos_w - (1.0 - p_low) * f_neg_w - mu_val) >= -1e-15
-                b_for_cid = cid_to_bucket.get(cid, "")
-                pi_b_cid = bucket_pi_map.get(b_for_cid, self.default_prevalence)
-                pi_cal = pi_cal_by_low.get(prev_t, pi_b_cid)
-
-                for tgt_t in self.tiers[prev_r + 1 :]:
-                    act_u = catalog.point.get((tgt_t, cid))
-                    if act_u is None or act_u.key in state.requested or act_u.key in catalog.paid:
-                        continue
-                    c_u = catalog.estimate(act_u)
-                    if c_u > avail_tol:
-                        continue
-                    if self.enforce_upgrade_break_even:
-                        cap = pair_caps.get((prev_t, tgt_t))
-                        if cap is None:
-                            cap = self._pair_upgrade_allowance(prev_t, tgt_t, state, catalog)
-                            pair_caps[prev_t, tgt_t] = cap
-                        if c_u >= cap - 1e-12:
-                            continue
-                    b_obj = self.escalation_valuer._lookup_bin(prev_t, tgt_t, p_low)
-                    if b_obj is None:
-                        continue
-                    gk = (prev_t, tgt_t, b_for_cid, id(b_obj), adm_l, is_inc)
-                    sg = grouped_gain.get(gk)
-                    if sg is None:
-                        sg = _prevalence_adjusted_bin_delta(
-                            b_obj, p_low, pi_b_cid, pi_cal, contract, mu_val
-                        )
-                        grouped_gain[gk] = sg
-                    if sg > 1e-15:
-                        grouped_ups.setdefault(gk, []).append((c_u, cid, act_u))
-
-            for gk, items_u in grouped_ups.items():
-                sg = grouped_gain[gk]
-                mean_cu = fsum(x[0] for x in items_u) / len(items_u)
-                knapsack_slices.append((sg / max(mean_cu, 1e-12), fsum(x[0] for x in items_u)))
-                top_u = (
-                    items_u
-                    if len(items_u) <= wave_cap
-                    else heapq.nsmallest(wave_cap, items_u, key=lambda x: (x[0], x[1]))
+            upgrade_actions, knapsack_slices, pair_caps = (
+                self._collect_upgrade_candidates_incremental(
+                    state,
+                    catalog,
+                    contract,
+                    tier_ranks,
+                    cid_to_bucket,
+                    bucket_pi_map,
+                    incumbents_set,
+                    mu_disc,
+                    run_g,
+                    avail_tol,
+                    wave_cap,
                 )
-                for rank_idx, (c_u, _cid, act_u) in enumerate(top_u):
-                    upgrade_actions.append(
-                        (
-                            sg / max(c_u, 1e-12),
-                            sg,
-                            c_u,
-                            rank_idx,
-                            act_u,
-                            f"upgrade/{gk[0]}->{gk[1]}",
-                        )
+            )
+        else:
+            cursor_cache = state.memory.get("_vnext_cursors")
+            if cursor_cache is None or cursor_cache[0] != id(state.partitions):
+                cursor_cache = (id(state.partitions), {b: 0 for b in state.partitions})
+                state.memory["_vnext_cursors"] = cursor_cache
+            cursors: dict[str, int] = cursor_cache[1]
+
+            cid_to_bucket = {}
+            bucket_pi_map = {}
+            bucket_states = []
+
+            for b_idx, (b_name, part) in enumerate(state.partitions.items()):
+                for c_id in part:
+                    cid_to_bucket[c_id] = b_name
+                cur = cursors.get(b_name, 0)
+                n_part = len(part)
+                while cur < n_part and state.decisions[part[cur]].source != "prior":
+                    cur += 1
+                cursors[b_name] = cur
+                pi_front, pi_tail, pi_ucb, n_high_obs = self._bucket_posteriors(
+                    b_name, part, cur, state, catalog, tier_w, high_tiers
+                )
+                bucket_pi_map[b_name] = pi_front
+                rem_cids = (
+                    [cid for cid in part[cur:] if state.decisions[cid].source == "prior"]
+                    if cur < n_part
+                    else []
+                )
+                bucket_states.append(
+                    (b_idx, b_name, part, cur, rem_cids, pi_front, pi_tail, pi_ucb, n_high_obs)
+                )
+
+            # 1. Cross-tier S0 escalation candidates on already-paid S0 items
+            upgrade_actions = []
+            knapsack_slices = []
+            pair_caps = {}
+
+            if self.escalation_valuer is not None:
+                casc_meta = self._cascade_bonus_cache(state, catalog, contract)
+                pi_cal_by_low: dict[str, float] = {
+                    low_k: rows_k[0][2] for low_k, rows_k in casc_meta.items() if rows_k
+                }
+                s0_cids = state.memory.get("_vnext_paid_s0")
+                if s0_cids is None or s0_cids[0] != len(catalog.paid):
+                    seen_s0: dict[str, str] = {}
+                    for k_paid in catalog.paid:
+                        act_p = catalog.actions[k_paid]
+                        if act_p.kind == "S0":
+                            cid_p = act_p.members[0]
+                            d_p = state.decisions[cid_p]
+                            if d_p.source == "S0" and d_p.dependencies:
+                                seen_s0[cid_p] = catalog.actions[d_p.dependencies[0]].tier
+                    s0_cids = (len(catalog.paid), seen_s0)
+                    state.memory["_vnext_paid_s0"] = s0_cids
+                seen_s0 = s0_cids[1]
+
+                r_tp_w, l_fp_w, l_fn_w = contract.weights
+                a_pos_w = float(r_tp_w + l_fn_w)
+                f_neg_w = float(l_fp_w)
+                grouped_ups: dict[tuple, list[tuple[float, str, ActionSpec]]] = {}
+                grouped_gain: dict[tuple, float] = {}
+
+                for cid, prev_t in seen_s0.items():
+                    prev_r = tier_ranks.get(prev_t, -1)
+                    if prev_r < 0 or prev_r >= len(self.tiers) - 1:
+                        continue
+                    d_cur = state.decisions[cid]
+                    if d_cur.probability is None:
+                        continue
+                    p_low = float(d_cur.probability)
+                    is_inc = cid in incumbents_set
+                    mu_val = run_g if is_inc else mu_disc
+                    adm_l = (p_low * a_pos_w - (1.0 - p_low) * f_neg_w - mu_val) >= -1e-15
+                    b_for_cid = cid_to_bucket.get(cid, "")
+                    pi_b_cid = bucket_pi_map.get(b_for_cid, self.default_prevalence)
+                    pi_cal = pi_cal_by_low.get(prev_t, pi_b_cid)
+
+                    for tgt_t in self.tiers[prev_r + 1 :]:
+                        act_u = catalog.point.get((tgt_t, cid))
+                        if act_u is None or act_u.key in state.requested or act_u.key in catalog.paid:
+                            continue
+                        c_u = catalog.estimate(act_u)
+                        if c_u > avail_tol:
+                            continue
+                        if self.enforce_upgrade_break_even:
+                            cap = pair_caps.get((prev_t, tgt_t))
+                            if cap is None:
+                                cap = self._pair_upgrade_allowance(prev_t, tgt_t, state, catalog)
+                                pair_caps[prev_t, tgt_t] = cap
+                            if c_u >= cap - 1e-12:
+                                continue
+                        b_obj = self.escalation_valuer._lookup_bin(prev_t, tgt_t, p_low)
+                        if b_obj is None:
+                            continue
+                        gk = (prev_t, tgt_t, b_for_cid, id(b_obj), adm_l, is_inc)
+                        sg = grouped_gain.get(gk)
+                        if sg is None:
+                            sg = _prevalence_adjusted_bin_delta(
+                                b_obj, p_low, pi_b_cid, pi_cal, contract, mu_val
+                            )
+                            grouped_gain[gk] = sg
+                        if sg > 1e-15:
+                            grouped_ups.setdefault(gk, []).append((c_u, cid, act_u))
+
+                for gk, items_u in grouped_ups.items():
+                    sg = grouped_gain[gk]
+                    mean_cu = fsum(x[0] for x in items_u) / len(items_u)
+                    knapsack_slices.append((sg / max(mean_cu, 1e-12), fsum(x[0] for x in items_u)))
+                    top_u = (
+                        items_u
+                        if len(items_u) <= wave_cap
+                        else heapq.nsmallest(wave_cap, items_u, key=lambda x: (x[0], x[1]))
                     )
+                    for rank_idx, (c_u, _cid, act_u) in enumerate(top_u):
+                        upgrade_actions.append(
+                            (
+                                sg / max(c_u, 1e-12),
+                                sg,
+                                c_u,
+                                rank_idx,
+                                act_u,
+                                f"upgrade/{gk[0]}->{gk[1]}",
+                            )
+                        )
 
         # 2a. Precompute per-bucket S0 plans & current-wave S0 shadow price `lam_s0_t`
         # so gate calibration prices cost savings accurately from the first Phase-2 wave onward.
