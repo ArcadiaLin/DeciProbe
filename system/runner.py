@@ -80,6 +80,7 @@ from .layer3.vnext import (
     BinnedBetaTierTable,
     LengthRiskSliceModel,
     OnlineBinnedBetaPolicy,
+    VNextExplorationGroupPolicy,
     VNextGroupPolicy,
     VNextS0Policy,
 )
@@ -118,6 +119,7 @@ for component in (
     BinnedBetaTierTable,
     LengthRiskSliceModel,
     OnlineBinnedBetaPolicy,
+    VNextExplorationGroupPolicy,
     VNextGroupPolicy,
     VNextS0Policy,
     ActionBucketPartition,
@@ -164,7 +166,12 @@ def _commit_followups(actions, catalog, ledger, reservation_mode: ReservationMod
 
 
 def _apply_group(a, obs, state, catalog, ledger, codec, estimator, s1, s2, reservation_mode):
-    thresholds = state.memory.get("thresholds")
+    act_thr_map = state.memory.get("action_thresholds")
+    thresholds = (
+        act_thr_map[a.key]
+        if isinstance(act_thr_map, dict) and a.key in act_thr_map
+        else state.memory.get("thresholds")
+    )
     member_hints: dict[int, float] = {}
     if obs.invalid:
         indices = range(len(a.members))
@@ -357,8 +364,17 @@ def _reserve(
             rejected.append((a.key, "overlap in wave"))
             continue
         prior_commit = ledger.committed.get(a.key, 0.0)
+        allow_paired_cal = str(proposal.reason).startswith(
+            ("structure_cal_group/", "batched/structure_cal_group/")
+        )
         res = feasibility.check(
-            a, state, catalog, contract, available=ledger.available, prior_commitment=prior_commit
+            a,
+            state,
+            catalog,
+            contract,
+            available=ledger.available,
+            prior_commitment=prior_commit,
+            allow_paired_calibration=allow_paired_cal,
         )
         if res.reason == "S4 not admitted":
             raise PermissionError("S4 not admitted")
@@ -906,6 +922,10 @@ def run(
                 ),
             ),
         )
+    if "structure_exploration" in state.memory:
+        se_val = state.memory["structure_exploration"]
+        se_payload = asdict(se_val) if is_dataclass(se_val) else se_val
+        components += (("structure_exploration", json.dumps(se_payload, sort_keys=True)),)
     if "partition_selection" in state.memory:
         components += (
             (

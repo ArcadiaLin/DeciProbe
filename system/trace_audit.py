@@ -492,6 +492,10 @@ def audit_trace(
                 imm = estimate_cost(spec)
                 c_commit = 0.0
                 c_min = imm
+                is_struct_cal_wave = str(w.get("reason", "")).startswith(
+                    ("structure_cal_group/", "batched/structure_cal_group/")
+                )
+                paired_cal_group = False
                 if spec.kind in ("S1", "S2"):
                     fresh = [
                         point_by_tier_cid[spec.tier, m]
@@ -500,27 +504,38 @@ def audit_trace(
                         and point_by_tier_cid[spec.tier, m].key not in pending_order
                         and decisions[m]["source"] not in ("rule", "S0")
                     ]
-                    known_open = any(
-                        point_by_tier_cid[spec.tier, m].key in paid_keys
-                        and (decisions[m]["probability"] or 0.0) >= positive
-                        and contract.gain(float(decisions[m]["probability"] or 0.0)) >= 0.0
+                    all_same_tier_s0 = len(spec.members) >= 2 and all(
+                        decisions[m]["source"] == "rule"
+                        or (
+                            point_by_tier_cid[spec.tier, m].key in paid_keys
+                            and decisions[m]["source"] in ("S0", "invalid")
+                        )
                         for m in spec.members
                     )
-                    if not fresh or len(spec.members) == 1 or (spec.kind == "S1" and known_open):
-                        raise ValueError(
-                            f"wave[{idx}] dispatched degenerate/already-open group {p_key}"
+                    if is_struct_cal_wave and not fresh and all_same_tier_s0:
+                        paired_cal_group = True
+                    else:
+                        known_open = any(
+                            point_by_tier_cid[spec.tier, m].key in paid_keys
+                            and (decisions[m]["probability"] or 0.0) >= positive
+                            and contract.gain(float(decisions[m]["probability"] or 0.0)) >= 0.0
+                            for m in spec.members
                         )
-                    min_f = min(estimate_cost(fp) for fp in fresh)
-                    max_f = fsum(estimate_cost(fp) for fp in fresh)
-                    if spec.kind == "S2" and not contract.allow_prior:
-                        c_min = imm + (max_f if eff_mode == "cover_max_branch" else min_f)
-                        if eff_mode == "lock_min_followup":
-                            c_commit = min_f
+                        if not fresh or len(spec.members) == 1 or (spec.kind == "S1" and known_open):
+                            raise ValueError(
+                                f"wave[{idx}] dispatched degenerate/already-open group {p_key}"
+                            )
+                        min_f = min(estimate_cost(fp) for fp in fresh)
+                        max_f = fsum(estimate_cost(fp) for fp in fresh)
+                        if spec.kind == "S2" and not contract.allow_prior:
+                            c_min = imm + (max_f if eff_mode == "cover_max_branch" else min_f)
+                            if eff_mode == "lock_min_followup":
+                                c_commit = min_f
+                            elif eff_mode == "cover_max_branch":
+                                c_commit = max_f
                         elif eff_mode == "cover_max_branch":
                             c_commit = max_f
-                    elif eff_mode == "cover_max_branch":
-                        c_commit = max_f
-                        c_min = imm + c_commit
+                            c_min = imm + c_commit
 
                 prior_c = committed_map.get(p_key, 0.0)
                 if available_budget(new_map) + prior_c + 1e-12 < c_min:
@@ -647,6 +662,13 @@ def audit_trace(
                 if key in pending_order:
                     pending_order.remove(key)
             elif spec.kind in ("S1", "S2"):
+                if is_struct_cal_wave:
+                    for m in spec.members:
+                        u = updates_by_cid.get(m)
+                        if u is not None and key in tuple(u.get("dependencies", ())):
+                            raise ValueError(
+                                f"wave[{idx}] structure calibration group {key} modified decision on {m}"
+                            )
                 queued_specs = []
                 for m in spec.members:
                     u = updates_by_cid.get(m)

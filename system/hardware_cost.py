@@ -132,7 +132,14 @@ class HardwareCostSurface:
         curves: dict[tuple[str, str], Callable[[int], float]] = {}
         for tier, table in self.tables.items():
             for kind in ("S0", "S1", "S2", "S4"):
-                curves[tier, kind] = (
-                    lambda tok, _tb=table, _k=kind, _w=w: _tb.estimate_call(_k, tok, _w)
-                )
+                cache: dict[int, float] = {}
+
+                def _fn(tok: int, _tb=table, _k=kind, _w=w, _c=cache) -> float:
+                    val = _c.get(tok)
+                    if val is None:
+                        val = _tb.estimate_call(_k, tok, _w)
+                        _c[tok] = val
+                    return val
+
+                curves[tier, kind] = _fn
         return curves

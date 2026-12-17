@@ -48,6 +48,7 @@ class ActionFeasibility:
         available: float | None = None,
         prior_commitment: float = 0.0,
         predictor: CostPredictor | None = None,
+        allow_paired_calibration: bool = False,
     ) -> FeasibilityResult:
         avail = state.available if available is None else available
         eff_avail = avail + prior_commitment
@@ -70,6 +71,17 @@ class ActionFeasibility:
             and p.key not in state.pending
             and state.decisions[p.members[0]].source not in ("rule", "S0")
         )
+        if allow_paired_calibration and len(action.members) >= 2 and not fresh:
+            all_same_tier_s0 = all(
+                state.decisions[p.members[0]].source == "rule"
+                or (p.key in catalog.paid and state.decisions[p.members[0]].source in ("S0", "invalid"))
+                for p in points
+            )
+            if all_same_tier_s0:
+                ok = eff_avail + 1e-12 >= imm
+                return FeasibilityResult(
+                    ok, "" if ok else "insufficient balance", imm, imm, 0.0, imm, ()
+                )
         known = any(
             p.key in catalog.paid
             and (state.decisions[p.members[0]].probability or 0) >= self.positive
