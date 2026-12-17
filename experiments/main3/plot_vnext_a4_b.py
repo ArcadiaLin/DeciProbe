@@ -306,6 +306,8 @@ def plot_s36_stage_b_curves(dest: Path) -> None:
             )
         guide(ax, y=0.0)
         ax.set_xscale("log")
+        ax.xaxis.set_minor_locator(plt.NullLocator())
+        ax.xaxis.set_minor_formatter(plt.NullFormatter())
         ax.set_xticks(budgets)
         ax.set_xticklabels([f"{b:.2f}×" for b in budgets])
         ax.set_title(title, loc="left", fontsize=10.5, fontweight="bold")
@@ -324,8 +326,8 @@ def plot_s36_weights_limits_heatmap(dest: Path) -> None:
     bl = pd.read_csv(B_DIR / "summary" / "b1_contrasts_by_limit.csv")
     plt.rcParams.update(STYLE)
     fig, a, b = panels(
-        "A   vNext 统一 S0 相对静态 BM25 降序的净增益（4 权重 × 6 限额，* 为 BH 显著）",
-        "B   vNext 统一 S0 相对旧版 joint_s0_only 的净增益（4 权重 × 6 限额，* 为 BH 显著）",
+        "A  vNext 统一 S0 − 静态 BM25（4×6，* 为 BH 显著）",
+        "B  vNext 统一 S0 − 旧版 joint_s0_only（* 为 BH 显著）",
     )
     objs = ["U_bal", "U_hp", "U_hr", "U_htp"]
     lims = ["exhaustive", "0.10", "0.25", "0.50", "1.00", "1.50"]
@@ -363,8 +365,8 @@ def plot_s36_three_lens_attribution(dest: Path) -> None:
     oa = pd.read_csv(B_DIR / "summary" / "b1_orthogonal_attribution.csv")
     plt.rcParams.update(STYLE)
     fig, a, b = panels(
-        "A   Lens 3 逐组净节省率（V2 A2.2 vs V3 A2.5_pi15，活跃任务 S1+S2）",
-        "B   Stage B.2 波次账本：固定 W=32 vs 自适应 W（无/有尾波护栏，4 权重均超支率）",
+        "A  Lens 3 逐组净省算率（活跃任务 S1+S2，括号为活跃格数）",
+        "B  Stage B.2 波次账本实测超支率（全额，4 权重）",
     )
 
     sub_l3 = l3[(l3["structure_slice"] == "S1+S2") & (l3["active_cells"] > 0)].copy()
@@ -381,19 +383,28 @@ def plot_s36_three_lens_attribution(dest: Path) -> None:
                 vals.append(v)
             bars = a.bar(x + (idx - 0.5) * 0.36, vals, width=0.34, color=col_k, label=lab_k)
             for bar, v in zip(bars, vals):
+                y_off = 5.0 if v >= 0 else -14.0
                 a.text(
                     bar.get_x() + bar.get_width() / 2.0,
-                    v + (1.5 if v >= 0 else -4.5),
+                    v + y_off,
                     f"{v:+.1f}%",
                     ha="center",
-                    fontsize=7.8,
+                    fontsize=7.4,
                     color=INK,
                 )
         guide(a, y=0.0)
+        a.set_ylim(-325, 85)
+        x_labels = []
+        for t in tasks_act:
+            ac_v2 = sub_l3[(sub_l3["task_id"] == t) & (sub_l3["arm"] == "V2_a22_unified_groups")]["active_cells"]
+            ac_v3 = sub_l3[(sub_l3["task_id"] == t) & (sub_l3["arm"] == "V3_a25_pi15_explore")]["active_cells"]
+            n2 = int(ac_v2.iloc[0]) if not ac_v2.empty else 0
+            n3 = int(ac_v3.iloc[0]) if not ac_v3.empty else 0
+            x_labels.append(f"{t.replace('_', chr(10))}\n({n2}/{n3})")
         a.set_xticks(x)
-        a.set_xticklabels([t.replace("_", "\n") for t in tasks_act], fontsize=8.2)
+        a.set_xticklabels(x_labels, fontsize=7.8)
         a.set_ylabel("聚合净省算率 NetSavingRatio（%）")
-        a.legend(loc="best", fontsize=8.5)
+        a.legend(loc="lower left", fontsize=8.2)
 
     # Panel B: B.2 wave ledger overspend rate & utility across 4 objectives (exhaustive)
     b2_ex = b2[b2["query_mode"] == "exhaustive"]
