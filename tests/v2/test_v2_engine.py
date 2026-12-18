@@ -346,3 +346,41 @@ def test_optimizer_full_run_audits_with_groups_and_limit():
             assert r.ledger["exec"]["settled"] <= budget * 1.0 + 1e-6
             if limit:
                 assert len(r.returned) <= limit
+
+
+# ---------------------------------------------------------------- post-freeze certification
+def test_certification_uses_audit_budget_only():
+    from system.v2.certify import CertSpec, certify, regret_bound
+
+    b, _ = make_bundle(60, seed=31, pos_rate=0.4)
+    cat = make_catalog()
+    q = contract(limit=5, budgets=Budgets(exec=inf, audit=100.0))
+    m, p = static_pointwise(LO)
+    eng, r = run(b, cat, q, mech=m, params=p, policy=FixedTierPolicy(LO, w=64, stop_when_full=False))
+    exec_before = r.ledger["exec"]["settled"]
+    cert = certify(eng, r, CertSpec(epsilon=20.0, delta=0.1, seed=1))
+    assert eng.ledger.settled("exec") == exec_before
+    assert eng.ledger.settled("audit") == pytest.approx(cert.cost)
+    assert cert.status in ("certified", "uncertified")
+    assert cert.bound >= regret_bound(q.A, q.F, 5, len(r.returned), cert.known_fp)
+    # exhaustive queries are not certified from the return set alone
+    eng2, r2 = run(b, cat, contract(budgets=Budgets(audit=10.0)), mech=m, params=p, policy=FixedTierPolicy(LO, w=64))
+    assert certify(eng2, r2, CertSpec(epsilon=1.0)).status == "not_applicable"
+
+
+def test_catalog_reference_must_match_query_protocol():
+    b, _ = make_bundle(10)
+    from system.v2.contract import ReferenceProtocol, QueryContract
+
+    q = QueryContract(reference=ReferenceProtocol(tier=REF, threshold=0.7, protocol="synth"))
+    with pytest.raises(ValueError):
+        Engine(q, make_catalog(), b, ReplayBackend(b), policy=OptimizerPolicy(), cost_model=CostModel(mode="static"))
+
+
+def test_system_never_imports_eval():
+    import pathlib
+    import re
+
+    root = pathlib.Path(__file__).resolve().parents[2] / "system"
+    bad = [p for p in root.rglob("*.py") if re.search(r"^\s*(from|import)\s+eval\b", p.read_text(), re.M)]
+    assert not bad, bad

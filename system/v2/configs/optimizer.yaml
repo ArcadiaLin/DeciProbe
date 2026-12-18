@@ -1,0 +1,54 @@
+# System V2 example: full optimizer on one external development task.
+# Run from the repository root:
+#   uv run --locked python -m system.v2 run system/v2/configs/optimizer.yaml --out runs/v2/example
+# All numbers below are documented defaults or development values, not frozen experiment settings.
+
+task: biodex_reaction
+split: test                       # external-natural-v1 development slice (never the sealed set)
+data:
+  snapshot: runs/acquisition/external-natural-v1
+  paid_feature_fees: {}           # defaults to the Main3 BGE-M3 accounting basis per task
+catalog:
+  snapshot: runs/acquisition/development-v1
+  split: cal                      # in-task calibration split, reference-model judgments only
+  leave_task_out: false           # true: build the catalog from the other seven tasks
+query:
+  op: join                        # filter | join (biodex_reaction pairs abstracts with reactions)
+  limit: null                     # null = exhaustive; integer = LIMIT K
+  weights: {r_tp: 1.0, l_fp: 1.0, l_fn: 1.0}
+  reference: {tier: tdec_9b, threshold: 0.5, protocol: D2_famB_g5}
+  budgets:
+    exec: {mult: 0.6, tier: tdec_0p8b}   # 0.6 x cost of a full 0.8B pointwise scan; or a number
+    part: 0.0                     # B_part (paid views); > 0 enables BGE-M3 sample-then-full
+    tune: 0.0                     # B_tune (reference anchors for MAP recalibration)
+    audit: 0.0                    # B_audit (post-freeze certification)
+  utility_floor: null             # absolute U_min, or
+  epsilon_ref: null               # tolerance against the reference protocol plan
+strategy: {name: optimizer}
+mechanisms:                       # every optional mechanism can be switched off independently
+  partition: true
+  schemes: [single, bm25__zero_bucket_then_quantile__k4, keyword_overlap__zero_bucket_then_quantile__k4]
+  paid_view: null                 # e.g. bge_m3_cos__quantile__k4 (needs budgets.part)
+  adaptive_init_tier: true
+  init_tier: null
+  groups: [[S1, 4], [S1, 8], [S2, 4], [S2, 8]]
+  upgrades: true
+  cascade_plans: true
+  mu: true
+  rewave: true
+  direction: true
+  calibration: true
+  probe_alpha: 0.05
+  struct_exit: true
+  exploration: true
+params:
+  seed: 20261211
+  reference_w: 32
+  reservation: lock_min           # lock_min | cover_max | cover_all
+  batch: {adaptive: true, fixed: 32}
+  tail_guard: true
+backend:
+  kind: wave_surface              # wave_surface (per-tier batch pricing) | replay (static costs)
+  surface: runs/calibration/hardware-cost-surface-v1
+  drift: 1.0
+  noise_seed: 0

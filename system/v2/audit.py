@@ -92,6 +92,10 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
                 s0_seen[k] = (w["wave"], r["q"] if r["valid"] else None)
             if rq["account"] == "tune" and (a.kind != "S0" or a.tier != ref["tier"]):
                 fails.append(f"tuning charge on non-reference action {k}")
+    cert = doc.get("certificate") or {}
+    for d in cert.get("draws", []):  # post-freeze audit draws are charged to B_audit only
+        per_account["audit"] += d["charge"]
+        per_purpose["audit"] += d["charge"]
     checks["dispatched"] = len(seen)
 
     # 2. ledgers -------------------------------------------------------------------------------
@@ -156,9 +160,9 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
         if best == ref["tier"]:
             p = float(q >= ref["threshold"]) if ref.get("tie_rule", "ge") == "ge" else float(q > ref["threshold"])
         else:
-            _, a, b, da, db, _ver = cal
-            z0 = _logit(_sig(a * _logit(q) + b))
-            p = _sig((1 + da) * z0 + db)
+            _, a, b, da, db, ver = cal
+            p0 = _sig(a * _logit(q) + b)
+            p = p0 if ver == 0 else _sig((1 + da) * _logit(p0) + db)
         if not isclose(p, d["p"], abs_tol=1e-9):
             n_bad_p += 1
     if n_bad_p:

@@ -13,8 +13,14 @@ from hashlib import sha256
 from math import inf, isfinite
 from pathlib import Path
 
+import numpy as np
+
 
 def _clean(x):
+    if isinstance(x, np.ndarray):
+        x = x.tolist()
+    elif isinstance(x, np.generic):
+        x = x.item()
     if isinstance(x, float):
         if x == inf:
             return "inf"

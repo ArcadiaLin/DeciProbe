@@ -179,7 +179,11 @@ def run_query(
     params: Params | None = None,
     backend: dict | None = None,
     provenance: dict | None = None,
+    certification: dict | None = None,
 ) -> RunResult:
+    proto = dict(data.provenance).get("protocol")
+    if proto and proto != contract.reference.protocol:
+        raise ValueError(f"reference protocol {contract.reference.protocol!r} != snapshot protocol {proto!r}")
     be, cm = make_backend(backend or {"kind": "wave_surface"}, data)
     mech = mechanisms or Mechanisms()
     par = params or Params()
@@ -200,6 +204,16 @@ def run_query(
     )
     res = eng.run()
     res.config["strategy_args"] = strategy_args or {}
+    if certification:
+        from dataclasses import asdict
+
+        from .certify import CertSpec, certify
+
+        spec = CertSpec(**certification)
+        cert = certify(eng, res, spec)
+        res.certificate = asdict(cert) | {"spec": asdict(spec)}
+        res.ledger = eng.ledger.snapshot()
+        res.by_purpose = eng.ledger.by_purpose()
     if hasattr(be, "provenance"):
         res.provenance["backend_provenance"] = dict(be.provenance())
     return res
@@ -263,6 +277,7 @@ def run_config(cfg, *, out_dir=None, data: TaskData | None = None, catalog: Cata
         mechanisms=mechanisms_from(cfg.get("mechanisms")),
         params=params_from(cfg.get("params")),
         backend=backend,
+        certification=cfg.get("certification"),
         provenance=git_state() | {"config_sha256": hashlib.sha256(json.dumps(cfg, sort_keys=True, default=str).encode()).hexdigest()},
     )
     res.config["source_config"] = cfg

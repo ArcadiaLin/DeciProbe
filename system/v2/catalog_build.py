@@ -38,7 +38,7 @@ def fit_logistic(x: np.ndarray, y: np.ndarray, ridge: float = 1e-3, iters: int =
     X = np.stack([x, np.ones_like(x)], axis=1)
     for _ in range(iters):
         eta = X @ w
-        p = 1.0 / (1.0 + np.exp(-eta))
+        p = 1.0 / (1.0 + np.exp(-np.clip(eta, -500, 500)))
         grad = X.T @ (p - y) + ridge * w
         H = (X * (p * (1 - p))[:, None]).T @ X + ridge * np.eye(2)
         step = np.linalg.solve(H, grad)
@@ -54,7 +54,7 @@ def _logit(q: np.ndarray) -> np.ndarray:
 
 
 def _sig(x: np.ndarray) -> np.ndarray:
-    return 1.0 / (1.0 + np.exp(-x))
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -500, 500)))
 
 
 def build_catalog(

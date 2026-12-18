@@ -84,6 +84,11 @@ class Engine:
         if not self.tiers:
             raise ValueError("no executable tier")
         self.ref = contract.reference
+        cref = catalog.reference
+        if (cref.get("tier"), float(cref.get("threshold", 0.5))) != (self.ref.tier, float(self.ref.threshold)) or (
+            cref.get("protocol") not in (None, "", self.ref.protocol)
+        ):
+            raise ValueError(f"catalog reference {cref} does not match the query reference protocol {self.ref.key}")
         fees = getattr(vault, "fees", {}) if vault is not None else {}
         self.paid_feats = {f for f, v in fees.items() if v > 0}
         self.groups_all = [

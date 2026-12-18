@@ -1,0 +1,17 @@
+# Multi-budget example: same-unit total cap with a reserved tuning share, utility floor and
+# optional post-freeze certification budget (certification is run via system.v2.certify).
+task: enron_entity
+split: test
+query:
+  limit: 20
+  weights: {r_tp: 1.0, l_fp: 2.0, l_fn: 1.0}
+  budgets:
+    exec: {mult: 1.0}
+    tune: 0.5
+    audit: 0.0
+    total: {mult: 1.2}             # same-unit pool over all four accounts
+  utility_floor: null
+  epsilon_ref: 2.0                # E[U(R) - U(R_ref)] >= -2 against the 9B pointwise plan
+strategy: {name: optimizer}
+mechanisms: {calibration: true}
+backend: {kind: wave_surface}

@@ -166,6 +166,7 @@ def load_task(
         ("snapshot_dir", str(snap_dir)),
         ("features", str(Path(e16_dir) / "features" / f"{task}.parquet")),
         ("pricing", f"surface_w{pricing_w}" if surface is not None else "snapshot_rates"),
+        ("protocol", str(snap.meta.get("protocol", ""))),
     )
     return TaskData(
         task,
