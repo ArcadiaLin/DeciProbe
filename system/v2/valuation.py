@@ -202,7 +202,9 @@ def reduced_point(
     _, gfirst, (h1, f1, _) = signal_branches(pi, tier, mu, cat, A, F)
     n = n_mem + rest_n
     r1, r0 = min(est.r1, h1), min(est.r0, f1)
-    delta_u = n_mem * ((F + mu) * (1 - pi) * r0 - (A - mu) * pi * r1)
+    # skipping only matters where the direct plan would admit (same branch rule as Ĝ_first)
+    admit_branch = pi * h1 * (A - mu) - (1 - pi) * f1 * (F + mu) > 0
+    delta_u = n_mem * ((F + mu) * (1 - pi) * r0 - (A - mu) * pi * r1) if admit_branch else 0.0
     loss_extra = -lost_bonus * est.skip * n_mem
     # admits: first-touch composition minus members skipped although direct would admit
     keep1 = pi * h1 * n - pi * r1 * n_mem

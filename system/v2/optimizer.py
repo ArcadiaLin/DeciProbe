@@ -381,6 +381,11 @@ class OptimizerPolicy:
             "alloc": {"value": used_alloc.value, "spent": used_alloc.spent, "feasible": used_alloc.feasible, "increments": used_alloc.increments},
             "buckets": bucket_diag,
             "reduced": red_diag,
+            "frontier": {
+                u: [(p.name, round(float(p.G), 6), round(float(p.C), 6)) for p in h]
+                for u, h in hulls.items()
+                if not u.startswith("up:")
+            },
             "n_upgrade_units": len(up_units),
             "batch": wdiag,
             "probes": probe_diag,
@@ -478,6 +483,8 @@ class OptimizerPolicy:
             "window_groups": len(rho_ok),
             "n_members_est": n_mem,
             "rho_phys_mean": sum(x[2] / sum(x[3]) for x in rho_ok) / len(rho_ok),
+            # implied shared-cost fraction under the affine model: ρ = 1 - σ (1 - 1/k)
+            "sigma_implied": (1 - sum(x[2] / sum(x[3]) for x in rho_ok) / len(rho_ok)) / max(1e-9, 1 - 1 / k),
             "admitted": admitted,
             "reason": "delta>0" if admitted else "delta<=0",
         }
@@ -485,7 +492,8 @@ class OptimizerPolicy:
         _, gfirst, _ = signal_branches(pi, t, mu, cat, A, F)
         for g, fr, cg, cd in rho_ok:
             m = len(fr)
-            gain = m * gfirst + m * ((F + mu) * (1 - pi) * est.r0 - (A - mu) * pi * est.r1) - lost * est.skip * m
+            du = pt.detail["delta_u_members"] / max(1e-12, pt.detail["n_members"])
+            gain = m * gfirst + m * du - lost * est.skip * m
             cost = cg + est.q_verify * sum(cd)
             per_group.append((g, fr, gain, cost))
         return {"admitted": admitted, "point": pt, "diag": diag, "groups": per_group}
@@ -666,7 +674,9 @@ class OptimizerPolicy:
                     continue
                 c_extra, g, missing, cg, cd = best
                 m = len(g.members)
-                d_gain = m * ((F + mu) * (1 - pi) * est.r0 - (A - mu) * pi * est.r1)
+                h1, f1 = cat.h1f1(t, tau_K(mu, A, F))
+                admit_branch = pi * h1 * (A - mu) - (1 - pi) * f1 * (F + mu) > 0
+                d_gain = m * ((F + mu) * (1 - pi) * min(est.r0, f1) - (A - mu) * pi * min(est.r1, h1)) if admit_branch else 0.0
                 d_cost = sum(cd) - (cg + est.q_verify * sum(cd))
                 delta_opt = d_gain + lam * d_cost
                 per_group_cost = cg + est.q_verify * sum(cd)

@@ -393,7 +393,10 @@ class Engine:
 
     # ------------------------------------------------------------------ tuning anchors
     def _tuning_enabled(self) -> bool:
-        return self.m.calibration and self.contract.budgets.tune > 0 and self.has_reference
+        # local reference anchors are priced in the execution unit; a differently priced (e.g.
+        # money) calibration service needs the external adapter (extensions.PricedExternalOracle)
+        b = self.contract.budgets
+        return self.m.calibration and b.tune > 0 and self.has_reference and b.unit("tune") == b.unit("exec")
 
     def _anchor_requests(self, rec) -> list[Request]:
         pools: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
