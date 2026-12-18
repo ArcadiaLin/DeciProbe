@@ -62,6 +62,7 @@ class Params:
     anchor_batch: int = 4
     max_waves: int = 100000
     scan_lookahead: int = 64
+    group_window: int = 32  # frozen groups inspected per (bucket, structure) and wave
     coverage_levels: tuple[float, ...] = (0.25, 0.5, 0.75, 1.0)
     pbar_prior_weight: float = 0.0  # 0 = spec (p̄ is the uniform-sample mean); >0 shrinks p̄ to the catalog prior
     valuation: ValuationParams = field(default_factory=ValuationParams)

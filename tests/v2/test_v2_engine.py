@@ -384,3 +384,32 @@ def test_system_never_imports_eval():
     root = pathlib.Path(__file__).resolve().parents[2] / "system"
     bad = [p for p in root.rglob("*.py") if re.search(r"^\s*(from|import)\s+eval\b", p.read_text(), re.M)]
     assert not bad, bad
+
+
+# ---------------------------------------------------------------- CPU scheduling
+def test_cpu_scheduling_scales_without_full_table_work():
+    import time
+
+    b, _ = make_bundle(4000, seed=41, pos_rate=0.1)
+    cat = make_catalog(pi=0.1)
+    t0 = time.process_time()
+    eng, r = run(b, cat, contract(exec=1500.0), mech=Mechanisms(groups=()))
+    dt = time.process_time() - t0
+    waves = r.stats["waves"]
+    assert waves > 10
+    assert dt / waves < 0.25, (dt, waves)  # generous bound; typical ~10-30 ms per wave
+
+
+def test_cost_capped_plan_does_not_starve_scan_order():
+    """Regression: a cheapest-first coverage plan must look past expensive items at the scan front."""
+    b, _ = make_bundle(900, seed=51, pos_rate=0.2)
+    exp = {f"c{i:03d}" for i in range(400)}
+    cands = tuple(
+        replace(c, features=(("bm25", 100.0 + int(c.candidate_id[1:])),)) if c.candidate_id in exp else c for c in b.candidates
+    )
+    acts = tuple(replace(a, tokens=20000, cost=a.cost * 20) if a.members[0] in exp and a.kind == "S0" else a for a in b.actions)
+    b = replace(b, candidates=cands, actions=acts)
+    q = contract(exec=600.0)
+    m = Mechanisms(groups=(), partition=False, upgrades=False, adaptive_init_tier=False, init_tier=LO, tiers=(LO,))
+    _, r = run(b, make_catalog(), q, mech=m)
+    assert r.ledger["exec"]["settled"] > 0.9 * 600.0 or r.stop_reason == "domain_exhausted", (r.stop_reason, r.ledger["exec"])

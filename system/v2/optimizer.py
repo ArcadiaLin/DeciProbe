@@ -48,6 +48,7 @@ class OptimizerPolicy:
         self.freeze_after_waves = freeze_after_waves
         self._up_cache: dict[str, tuple] = {}
         self._gptr: dict = {}
+        self._wcache: dict = {}
 
     # ================================================================== entry
     def propose(self, E: Engine, rec) -> Proposal:
@@ -393,7 +394,13 @@ class OptimizerPolicy:
             "floor_gap": gap,
         }
         if not E.m.rewave and self.exec_waves >= self.freeze_after_waves and self.frozen is None:
-            self.frozen = {"lam": lam, "choices": {u: (p.name, p.tier, p.structure, p.G / max(1, p.detail.get("n", 1)), p.C) for u, p in choices.items()}}
+            self.frozen = {
+                "lam": lam,
+                "choices": {
+                    u: (p.name, p.tier, p.structure, p.G / max(1, p.detail.get("n", 1)), p.detail.get("c_max", inf))
+                    for u, p in choices.items()
+                },
+            }
             diag["frozen"] = True
         return Proposal(probes + reqs, w, stop, diag)
 
@@ -408,12 +415,35 @@ class OptimizerPolicy:
         return out
 
     # ------------------------------------------------------------------ reduced plans
-    def _group_window(self, E: Engine, b, kind, t, k, limit=128):
+    def _group_window(self, E: Engine, b, kind, t, k, limit=None):
+        """Next eligible frozen groups in scan order (cached until a window member changes)."""
+        key = (b, kind, t, k)
+        cached = self._wcache.get(key)
+        if cached is not None and not (cached[3] & E.touched_wave) and E.map_version == cached[4]:
+            return cached[0], cached[1], cached[2]
+        res = self._group_window_scan(E, b, kind, t, k, limit)
+        members = {c for g, _, _, _ in res[0] for c in g.members}
+        self._wcache[key] = (*res, members | res[3], E.map_version)
+        return res[0], res[1], res[2]
+
+    def _group_window_scan(self, E: Engine, b, kind, t, k, limit=None):
+        limit = limit or E.P.group_window
+        seen_members: set[str] = set()
         lst = E.group_index.get((b, kind, t, k), [])
         key = (b, kind, t, k)
         i = self._gptr.get(key, 0)
         out, scanned = [], 0
-        while i < len(lst) and lst[i].key in E.used_groups:
+        def dead(g):  # used, or fewer than two members can ever need a same-tier judgment
+            if g.key in E.used_groups:
+                return True
+            live = 0
+            for c in g.members:
+                it = E.store.items[c]
+                if t not in it.ev and it.status != "closed":
+                    live += 1
+            return live < 2
+
+        while i < len(lst) and dead(lst[i]):
             i += 1
         self._gptr[key] = i
         j = i
@@ -423,6 +453,7 @@ class OptimizerPolicy:
             if g.key in E.used_groups:
                 continue
             scanned += 1
+            seen_members.update(g.members)
             if kind == "S1" and E.group_known_positive(g, t):
                 continue  # an existing same-tier positive already opens the group: price members directly
             fr = E.fresh_positions(g, t)
@@ -433,8 +464,9 @@ class OptimizerPolicy:
                 continue
             cg = E.costs.call(g, E.P.reference_w)
             out.append((g, fr, cg, cd))
-        remaining = sum(1 for g in lst[i:] if g.key not in E.used_groups) if scanned >= limit else scanned
-        return out, scanned, remaining
+        # unused groups left in scan order, extrapolated from the window (no full-list pass)
+        remaining = scanned if j >= len(lst) else int(round((len(lst) - i) * scanned / max(1, j - i)))
+        return out, scanned, remaining, seen_members
 
     def _eval_reduced(self, E: Engine, b, B, kind, t, k, pi, mu, existing, lam, d_point, vp):
         stats = E.catalog.structure(kind, t, k)
@@ -576,8 +608,14 @@ class OptimizerPolicy:
             n_plan = p.detail.get("n", 1)
             up_cost = p.detail.get("upgrade_cost", 0.0) / max(1, n_plan)
             g_item = p.G / max(1, n_plan)
-            for c in E.next_scan(b, look * 4):
+            # walk the scan order until `look` items pass the plan's cost cap (c_max coverage)
+            got = 0
+            for c in E.iter_scan(b):
+                n0 = len(reqs)
                 self._scan_req(E, reqs, c, p.tier, g_item, up_cost, lam, p.name, c_max)
+                got += len(reqs) - n0
+                if got >= look:
+                    break
         return reqs, diag
 
     def _scan_req(self, E, reqs, c, tier, g_item, extra_cost, lam, reason, c_max=inf):
@@ -704,11 +742,16 @@ class OptimizerPolicy:
         lam = self.frozen["lam"]
         mu = self._mu(E)
         reqs = []
-        for u, (name, tier, structure, g_item, _) in sorted(self.frozen["choices"].items()):
+        for u, (name, tier, structure, g_item, c_max) in sorted(self.frozen["choices"].items()):
             if u.startswith("up:") or "|" in u or name == DEFER:
                 continue
-            for c in E.next_scan(u, E.P.scan_lookahead):
-                self._scan_req(E, reqs, c, tier, g_item, 0.0, lam, f"frozen:{name}")
+            got = 0
+            for c in E.iter_scan(u):
+                n0 = len(reqs)
+                self._scan_req(E, reqs, c, tier, g_item, 0.0, lam, f"frozen:{name}", c_max)
+                got += len(reqs) - n0
+                if got >= E.P.scan_lookahead:
+                    break
         if E.m.upgrades:
             for u, hull in self._upgrade_units(E, mu).items():
                 best = max(hull[1:], key=lambda p: (p.G - lam * p.C, -p.C))

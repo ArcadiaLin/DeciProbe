@@ -122,6 +122,7 @@ class Engine:
         self.dispatched: set[str] = set()
         self.predicted_last: dict = {}
         self.stats = defaultdict(float)
+        self.touched_wave: set[str] = set()  # candidates whose state changed in the last wave
         self.dirty: set[str] = set()  # candidates whose re-check valuation may have changed
         self.entity_scores: dict[tuple[str, str], tuple | None] = {}
         self.has_reference = any(t == self.ref.tier for t, _ in self.point)
@@ -268,6 +269,18 @@ class Engine:
                 B.ptr += 1
             i += 1
         return out
+
+    def iter_scan(self, bucket: str):
+        """Available candidates of a bucket in scan order, starting at the pointer (lazy)."""
+        B = self.buckets[bucket]
+        i = B.ptr
+        while i < len(B.order):
+            c = B.order[i]
+            if self.scan_available(c):
+                yield c
+            elif i == B.ptr and not self._may_return(c):
+                B.ptr += 1
+            i += 1
 
     def _may_return(self, cid: str) -> bool:
         """An item skipped at the pointer may become scannable again (in flight / pending)."""
@@ -641,6 +654,9 @@ class Engine:
         ]
         rec["updates"] = updates
         rec["closed"] = closed
+        touched = {m for r in reqs for m in r.action.members} | set(closed)
+        touched |= {u["cid"] for u in updates}
+        self.touched_wave = touched
         rec["obligations_new"] = new_obl
         rec["predicted_cost"] = pred_total
         rec["actual_cost"] = act_total
