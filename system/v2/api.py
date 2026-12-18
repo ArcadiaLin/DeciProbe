@@ -1,0 +1,274 @@
+"""Unified Python API and YAML entry point of System V2.
+
+    from system.v2 import api
+    result = api.run_config("system/v2/configs/example_optimizer.yaml")
+
+Everything a paper experiment needs is configured here: task data, catalog source, query
+contract (op, K, weights, four budgets, floors, reference protocol), strategy, mechanism
+switches, estimator parameters and backend. Evaluation against labels lives outside system/.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+from dataclasses import replace
+from math import inf
+from pathlib import Path
+
+import yaml
+
+from ..hardware_cost import HardwareCostSurface
+from ..layer2.backends.replay import ReplayBackend
+from ..layer2.backends.wave_replay import WaveSurfaceReplayBackend
+from .batching import BatchParams
+from .catalog import Catalog
+from .catalog_build import build_catalog
+from .config import Mechanisms, Params, mechanisms_from, params_from, static_pointwise, to_dict
+from .contract import Budgets, Pool, QueryContract, ReferenceProtocol
+from .controller import Engine
+from .costs import CostModel
+from .data import EXT8, TaskData, guard_sealed, load_bucket_specs, load_features, load_task
+from .optimizer import OptimizerPolicy
+from .policies import BandCascadePolicy, FixedTierPolicy, fit_band
+from .trace import RunResult, export
+
+DEFAULT_SURFACE = Path("runs/calibration/hardware-cost-surface-v1")
+CATALOG_CACHE = Path("runs/v2/catalogs")
+
+
+# ----------------------------------------------------------------------------- catalog
+def catalog_for(
+    task: str,
+    *,
+    reference: ReferenceProtocol,
+    snapshot="runs/acquisition/development-v1",
+    split: str = "cal",
+    sources: list[str] | None = None,
+    leave_task_out: bool = False,
+    cache_dir=CATALOG_CACHE,
+    gates: dict | None = None,
+) -> Catalog:
+    """Build (or load from cache) the frozen Catalog for a task from the calibration split."""
+    guard_sealed(snapshot)
+    if leave_task_out:
+        srcs = [t for t in EXT8 if t != task]
+    else:
+        srcs = sources or [task]
+    key = hashlib.sha256(
+        json.dumps([task, sorted(srcs), split, str(snapshot), reference.key, gates or {}], sort_keys=True).encode()
+    ).hexdigest()[:16]
+    path = Path(cache_dir) / f"{task}-{key}.json"
+    if path.exists():
+        return Catalog.load(path)
+    feats = {}
+    for t in srcs:
+        f, _ = load_features(t, split)
+        feats.update(f)
+    cat = build_catalog(
+        snapshot,
+        srcs,
+        split=split,
+        reference=reference,
+        target_task=task,
+        bucket_specs=load_bucket_specs(task),
+        features=feats,
+        gates=gates,
+    )
+    cat.save(path)
+    return cat
+
+
+# ----------------------------------------------------------------------------- contract
+def full_scan_cost(data: TaskData, tier: str, cost_model: CostModel) -> float:
+    return sum(cost_model.call(a) for a in data.bundle.actions if a.kind == "S0" and a.tier == tier)
+
+
+def contract_from(q: dict, data: TaskData, cost_model: CostModel) -> QueryContract:
+    w = q.get("weights", {})
+    ref = ReferenceProtocol(**q.get("reference", {}))
+    b = dict(q.get("budgets", {}))
+    base = None
+
+    def resolve(v):
+        nonlocal base
+        if v is None:
+            return inf
+        if isinstance(v, dict):
+            if base is None:
+                base = full_scan_cost(data, v.get("tier", "tdec_0p8b"), cost_model)
+            return float(v["mult"]) * base
+        return float(v)
+
+    total = b.pop("total", None)
+    pools = []
+    if total is not None:
+        pools.append(Pool("total", tuple(b.pop("total_accounts", ("part", "exec", "tune", "audit"))), resolve(total)))
+    budgets = Budgets(
+        part=resolve(b.get("part", 0.0)),
+        exec=resolve(b.get("exec")),
+        tune=resolve(b.get("tune", 0.0)),
+        audit=resolve(b.get("audit", 0.0)),
+        units=tuple((k, v) for k, v in {**{a: "gpu_s" for a in ("part", "exec", "tune", "audit")}, **b.get("units", {})}.items()),
+        pools=tuple(pools),
+    )
+    return QueryContract(
+        op=q.get("op", data.op),
+        limit=q.get("limit"),
+        r_tp=float(w.get("r_tp", 1.0)),
+        l_fp=float(w.get("l_fp", 1.0)),
+        l_fn=float(w.get("l_fn", 1.0)),
+        budgets=budgets,
+        utility_floor=q.get("utility_floor"),
+        epsilon_ref=q.get("epsilon_ref"),
+        reference=ref,
+    )
+
+
+# ----------------------------------------------------------------------------- backend
+def make_backend(spec: dict, data: TaskData):
+    kind = spec.get("kind", "wave_surface")
+    if kind == "replay":
+        return ReplayBackend(data.bundle), CostModel(mode="static")
+    surface = HardwareCostSurface.load(spec.get("surface", DEFAULT_SURFACE))
+    if kind == "wave_surface":
+        be = WaveSurfaceReplayBackend(
+            data.bundle,
+            surface,
+            drift_factor=float(spec.get("drift", 1.0)),
+            seed=int(spec.get("noise_seed", 0)),
+            noise_label=spec.get("noise_label", "det_surface"),
+        )
+        return be, CostModel(surface=surface, mode="surface", reference_w=int(spec.get("reference_w", 32)))
+    raise ValueError(f"unsupported backend kind {kind!r} (live LocalDM requires encoded requests)")
+
+
+# ----------------------------------------------------------------------------- strategies
+def make_policy(name: str, args: dict, catalog: Catalog, contract: QueryContract, mech: Mechanisms, params: Params):
+    args = dict(args or {})
+    if name == "optimizer":
+        return OptimizerPolicy(), mech, params
+    if name == "probe_then_freeze":
+        n = int(args.pop("freeze_after_waves", 3))
+        return OptimizerPolicy(freeze_after_waves=n), replace(mech, rewave=False), params
+    if name in ("fixed_tier", "fixed_lexical"):
+        order = "lexical" if name == "fixed_lexical" else args.get("order", "random")
+        tier = args["tier"]
+        m, p = static_pointwise(tier, w=int(args.get("w", 32)))
+        m = replace(m, calibration=mech.calibration and args.get("calibration", False))
+        return FixedTierPolicy(tier, order=order, feature=args.get("feature", "bm25"), w=int(args.get("w", 32)), stop_when_full=args.get("stop_when_full", True)), m, replace(p, seed=params.seed)
+    if name in ("band_cascade", "interleaved_cascade"):
+        low, high = args.get("low", "tdec_0p8b"), args.get("high", contract.reference.tier)
+        band = args.get("band") or fit_band(catalog, low, target=float(args.get("target", 0.95)), A=contract.A, F=contract.F)
+        m = replace(Mechanisms(), partition=False, schemes=("single",), groups=(), direction=False, probe_alpha=0.0, calibration=False, tiers=(low, high))
+        p = replace(params, batch=BatchParams(adaptive=False, fixed=int(args.get("w", 32))), tail_guard=False)
+        return BandCascadePolicy(low, high, tuple(band), order=args.get("order", "random"), w=int(args.get("w", 32)), interleave=name == "interleaved_cascade"), m, p
+    raise ValueError(f"unknown strategy {name!r}")
+
+
+# ----------------------------------------------------------------------------- run
+def run_query(
+    contract: QueryContract,
+    catalog: Catalog,
+    data: TaskData,
+    *,
+    strategy: str = "optimizer",
+    strategy_args: dict | None = None,
+    mechanisms: Mechanisms | None = None,
+    params: Params | None = None,
+    backend: dict | None = None,
+    provenance: dict | None = None,
+) -> RunResult:
+    be, cm = make_backend(backend or {"kind": "wave_surface"}, data)
+    mech = mechanisms or Mechanisms()
+    par = params or Params()
+    policy, mech, par = make_policy(strategy, strategy_args or {}, catalog, contract, mech, par)
+    prov = dict(data.provenance) | (provenance or {}) | {"backend": (backend or {}).get("kind", "wave_surface"), "strategy": strategy}
+    eng = Engine(
+        contract,
+        catalog,
+        data.bundle,
+        be,
+        policy=policy,
+        mechanisms=mech,
+        params=par,
+        cost_model=cm,
+        vault=data.vault,
+        bucket_specs=data.bucket_specs,
+        provenance=prov,
+    )
+    res = eng.run()
+    res.config["strategy_args"] = strategy_args or {}
+    if hasattr(be, "provenance"):
+        res.provenance["backend_provenance"] = dict(be.provenance())
+    return res
+
+
+def git_state() -> dict:
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], text=True).strip())
+        return {"git_commit": commit, "git_dirty": dirty}
+    except Exception:  # noqa: BLE001
+        return {"git_commit": "unknown", "git_dirty": None}
+
+
+def load_yaml(path) -> dict:
+    return yaml.safe_load(Path(path).read_text())
+
+
+def run_config(cfg, *, out_dir=None, data: TaskData | None = None, catalog: Catalog | None = None) -> RunResult:
+    """Run one configured query. ``cfg`` is a dict or a YAML path."""
+    if not isinstance(cfg, dict):
+        cfg = load_yaml(cfg)
+    task = cfg["task"]
+    split = cfg.get("split", "test")
+    ref = ReferenceProtocol(**cfg.get("query", {}).get("reference", {}))
+    dcfg = cfg.get("data", {})
+    backend = cfg.get("backend", {"kind": "wave_surface"})
+    surface = HardwareCostSurface.load(backend.get("surface", DEFAULT_SURFACE)) if backend.get("kind", "wave_surface") != "replay" else None
+    if data is None:
+        data = load_task(
+            task,
+            split,
+            snapshot_dir=dcfg.get("snapshot"),
+            surface=surface,
+            pricing_w=int(backend.get("reference_w", 32)),
+            paid_feature_fees=dcfg.get("paid_feature_fees"),
+            include_groups=dcfg.get("include_groups", True),
+        )
+    if catalog is None:
+        ccfg = cfg.get("catalog", {})
+        catalog = Catalog.load(ccfg["path"]) if ccfg.get("path") else catalog_for(
+            task,
+            reference=ref,
+            snapshot=ccfg.get("snapshot", "runs/acquisition/development-v1"),
+            split=ccfg.get("split", "cal"),
+            sources=ccfg.get("sources"),
+            leave_task_out=ccfg.get("leave_task_out", False),
+            gates=ccfg.get("gates"),
+        )
+    _, cm = make_backend(backend, data)
+    contract = contract_from(cfg.get("query", {}), data, cm)
+    strat = cfg.get("strategy", {"name": "optimizer"})
+    if isinstance(strat, str):
+        strat = {"name": strat}
+    res = run_query(
+        contract,
+        catalog,
+        data,
+        strategy=strat["name"],
+        strategy_args=strat.get("args"),
+        mechanisms=mechanisms_from(cfg.get("mechanisms")),
+        params=params_from(cfg.get("params")),
+        backend=backend,
+        provenance=git_state() | {"config_sha256": hashlib.sha256(json.dumps(cfg, sort_keys=True, default=str).encode()).hexdigest()},
+    )
+    res.config["source_config"] = cfg
+    if out_dir:
+        export(res, Path(out_dir) / "result.json.gz")
+    return res
+
+
+__all__ = ["catalog_for", "contract_from", "make_backend", "run_config", "run_query", "to_dict"]
