@@ -124,7 +124,7 @@ def allocate(
     partial = None
     n_inc = 0
     while heap:
-        neg_s, u, j = heapq.heappop(heap)
+        _neg_s, u, j = heapq.heappop(heap)
         h = hulls[u]
         dC = h[j].C - h[j - 1].C
         dG = inc_gain(u, j)

@@ -90,7 +90,7 @@ class OptimizerPolicy:
                 continue
             a = arrs[t]
             for f in levels:
-                n_f = max(1, int(ceil(f * len(a) - 1e-9)))
+                n_f = max(1, ceil(f * len(a) - 1e-9))
                 pts.append(
                     scan_point(
                         unit, t, n_f, float(cums[t][n_f - 1]), pi, mu, cat, A, F, K, existing,
@@ -109,7 +109,7 @@ class OptimizerPolicy:
                     continue
                 a = arrs[lo]
                 for f in levels:
-                    n_f = max(1, int(ceil(f * len(a) - 1e-9)))
+                    n_f = max(1, ceil(f * len(a) - 1e-9))
                     pts += cascade_points(
                         unit, lo, n_f, float(cums[lo][n_f - 1]), pi, mu, cat, A, F, K, existing, his,
                         max_points=2, bins=bins, tag=f":{f:g}", detail={"c_max": float(a[n_f - 1]), "coverage": f},
@@ -220,10 +220,9 @@ class OptimizerPolicy:
         unjudged = [c for c in E.cands if E.store.items[c].status == "unjudged"]
         evals = []
         for sc in schemes:
-            if sc.paid:
-                if not E.pay_feature_sample(sc.feature, self.sample):
-                    evals.append({"scheme": sc.name, "skipped": "part_budget"})
-                    continue
+            if sc.paid and not E.pay_feature_sample(sc.feature, self.sample):
+                evals.append({"scheme": sc.name, "skipped": "part_budget"})
+                continue
             vals = E.proxy_values(sc.feature)
             if sc.paid:
                 # only sample values are known: bucket sizes are estimated from the sample
@@ -232,7 +231,7 @@ class OptimizerPolicy:
                 sizes = {b: len(v) / n_s * len(unjudged) for b, v in s_assign.items()}
                 all_c = {t: np.sort(np.array([E.c_dir(t, c) for c in unjudged], float)) for t in E.tiers}
                 bucket_cost = {
-                    b: {t: np.quantile(all_c[t][np.isfinite(all_c[t])], (np.arange(max(1, int(round(sz)))) + 0.5) / max(1, int(round(sz)))) for t in E.tiers}
+                    b: {t: np.quantile(all_c[t][np.isfinite(all_c[t])], (np.arange(max(1, round(sz))) + 0.5) / max(1, round(sz))) for t in E.tiers}
                     for b, sz in sizes.items()
                 }
                 bucket_sample = {b: [c for c in v if c in set(sample)] for b, v in s_assign.items()}
@@ -465,7 +464,7 @@ class OptimizerPolicy:
             cg = E.costs.call(g, E.P.reference_w)
             out.append((g, fr, cg, cd))
         # unused groups left in scan order, extrapolated from the window (no full-list pass)
-        remaining = scanned if j >= len(lst) else int(round((len(lst) - i) * scanned / max(1, j - i)))
+        remaining = scanned if j >= len(lst) else round((len(lst) - i) * scanned / max(1, j - i))
         return out, scanned, remaining, seen_members
 
     def _eval_reduced(self, E: Engine, b, B, kind, t, k, pi, mu, existing, lam, d_point, vp):
@@ -490,7 +489,7 @@ class OptimizerPolicy:
         f = n_mem / max(1, n_mem_w)
         c_groups = f * sum(cg + est.q_verify * sum(cd) for _, _, cg, cd in rho_ok)
         cost_members = f * sum(sum(cd) for _, _, _, cd in rho_ok)
-        rest_n = max(0, int(round(B.n_rem - n_mem)))
+        rest_n = max(0, round(B.n_rem - n_mem))
         rest_cost = max(0.0, B.cost_sum[t] - cost_members)
         lost = 0.0
         if vp.lost_upgrade and E.m.upgrades and t != E.ref.tier:

@@ -24,7 +24,7 @@ from eval.v2_eval import evaluate_result, gold_labels, reference_labels
 from system.hardware_cost import HardwareCostSurface
 from system.v2 import api
 from system.v2.audit import audit_result
-from system.v2.data import EXT8, DEFAULT_PAID_FEES, guard_sealed, load_task
+from system.v2.data import DEFAULT_PAID_FEES, EXT8, guard_sealed, load_task
 from system.v2.trace import export
 
 SEED = 20261211
@@ -139,7 +139,7 @@ def run_task(task: str, out_dir: str) -> list[dict]:
                 certificate=(r.certificate or {}).get("status"),
                 unfulfilled=len(r.unfulfilled),
             )
-        except Exception as exc:  # failures are kept, never dropped
+        except Exception as exc:  # noqa: BLE001  # failures are kept, never dropped
             row.update(status="error", error=f"{type(exc).__name__}: {exc}", tb=traceback.format_exc()[-1500:])
         rows.append(row)
         print(json.dumps({k: row.get(k) for k in ("cell", "status", "audit_ok", "stop_reason", "u_ref", "cpu_s", "waves", "error")}), flush=True)

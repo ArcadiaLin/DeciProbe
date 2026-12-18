@@ -9,7 +9,13 @@ from system.v2.catalog_build import fit_logistic
 from system.v2.extensions import REGISTRY, PricedExternalOracle
 from system.v2.layer1 import StructOnline, m0_size, shrunk_selectivity
 from system.v2.maintenance import maintain
-from system.v2.valuation import ValuationParams, reduced_point, scan_point, signal_branches, structure_estimate
+from system.v2.valuation import (
+    ValuationParams,
+    reduced_point,
+    scan_point,
+    signal_branches,
+    structure_estimate,
+)
 
 from .v2_synth import LO, make_catalog, struct_stats
 
@@ -24,7 +30,7 @@ def test_reduced_plan_net_value_matches_formula():
     c_groups = 10 * 0.6 + est.q_verify * n_mem * c_dir
     red = reduced_point("b", est, n_mem, c_groups, rest, 0.0, pi, mu, cat, A, F, inf, None, 0.0)
     d = scan_point("b", LO, n_mem, n_mem * c_dir, pi, mu, cat, A, F, inf, None)
-    _, gfirst, (h1, f1, _) = signal_branches(pi, LO, mu, cat, A, F)
+    _, _gfirst, (h1, f1, _) = signal_branches(pi, LO, mu, cat, A, F)
     r1, r0 = min(est.r1, h1), min(est.r0, f1)
     expect_dG = n_mem * ((F + mu) * (1 - pi) * r0 - (A - mu) * pi * r1)
     assert red.G - d.G == pytest.approx(expect_dG)

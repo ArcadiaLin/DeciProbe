@@ -140,6 +140,24 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 | §6.3 | 小包联合状态 | — | 未实现（系统描述只说明接口） |
 | 正式版排除 | 常开精确率守卫、短文本截断、关系闭包、复杂 EVSI 校准 | — | 未实现（按任务要求） |
 
+### 5.1 验收项与测试
+
+| 验收项 | 测试（`tests/v2/`） |
+|---|---|
+| μ、τ、V_K、联合 top-K | `test_v2_formulas.py::test_admission_index_topk_and_mu`、`test_topk_with_pseudo_matches_bruteforce`、`test_joint_quota_counts_shared_slots_once` |
+| λ、上凸包、下限模式 | `test_upper_hull_and_slopes`、`test_lambda_*`、`test_floor_mode_lambda` |
+| Ĝ_first、r_K、条件复核收益 | `test_G_first_cases`、`test_r_K_and_reference_upgrade_identity`、`test_noisy_upgrade_can_be_negative_and_shares_denominator`、`test_quota_substitute_value_reduces_recheck_value` |
+| 结构净价值与回退估计 | `test_shared_cost_identity_and_conditions`、`test_skip_delta`、`test_v2_extensions.py::test_reduced_plan_net_value_matches_formula`、`test_online_counts_shift_fallback_estimate` |
+| MAP 与锚点 | `test_v2_units.py::test_map_*`、`test_anchor_segments_and_round_robin` |
+| 预算预留与多预算 | `test_reservation_states_and_cap`、`test_independent_accounts_no_borrowing_and_pools`、`test_from_total_reserves_shares`、`test_tuning_budget_is_separate_and_capped` |
+| 还原固定逐项基线 | `test_v2_engine.py::test_all_optional_off_reproduces_frozen_pointwise` |
+| 启用分组但无派发不改调度 | `test_groups_without_dispatch_do_not_change_schedule` |
+| 工作流 §6 九项场景 | `test_all_optional_off_*`、`test_undispatched_scores_do_not_affect_choices`、`test_probe_fee_kept_and_same_tier_s0_not_recharged`、`test_paired_difference_zero_and_absolute_floor`、`test_pointwise_positive_survives_group_close_and_skips_useless_s1`、`test_s2_skipped_when_balance_only_covers_the_group`、`test_costlier_witness_unaffordable_stays_unjudged`、`test_witness_failing_s0_is_not_returned`、`test_entity_score_materialization_is_distinct_sum`、`test_insufficient_budget_records_unjudged_and_stop` |
+| 特征隔离、跨波核验、定额替补、结构退出 | `test_paid_feature_hidden_until_paid`、`test_witness_failing_s0_is_not_returned`（承诺跨波）、`test_quota_substitute_value_reduces_recheck_value`、`test_structure_exit_after_realized_cost_exceeds_direct` |
+| 发证、目录维护、外部校准、协议隔离、system 不依赖 eval | `test_certification_uses_audit_budget_only`、`test_catalog_maintenance_beta_and_gaussian_update`、`test_external_oracle_requires_validated_mapping`、`test_catalog_reference_must_match_query_protocol`、`test_system_never_imports_eval` |
+| CPU 调度 | `test_cpu_scheduling_scales_without_full_table_work`、`test_cost_capped_plan_does_not_starve_scan_order` |
+| 审计能发现篡改 | `test_audit_detects_tampering` |
+
 ## 6. 运行记录与审计
 
 `RunResult`（`trace.py`）包含：返回集、每个候选的最终决定（状态、最佳档、p、原始分数、证据依赖、校准参数、关组来源、失败读出）、逐波记录、四科目账本、按用途的实耗、超支、停止原因、预测效用与下限状态、未兑现承诺、未核验原因、来源（Catalog 版本、成本曲面版本、Git 状态、配置摘要）。

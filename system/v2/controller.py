@@ -126,6 +126,13 @@ class Engine:
         self.dirty: set[str] = set()  # candidates whose re-check valuation may have changed
         self.entity_scores: dict[tuple[str, str], tuple | None] = {}
         self.has_reference = any(t == self.ref.tier for t, _ in self.point)
+        ref_costs = [
+            min(self.costs.call(a, 1), self.costs.call(a, 64))
+            for (t, _), a in self.point.items()
+            if t == self.ref.tier and self.costs.dispatchable(a)
+        ]
+        self._min_ref_cost = min(ref_costs) if ref_costs else inf
+        self._ref_cids: set[str] = set()
         self._prev_returned: set[str] = set()
         self.set_partition(Scheme("single"), {"all": list(self.cands)})
         self.cpu += time.process_time() - t0
@@ -412,15 +419,17 @@ class Engine:
         return self.m.calibration and b.tune > 0 and self.has_reference and b.unit("tune") == b.unit("exec")
 
     def _anchor_requests(self, rec) -> list[Request]:
+        if self.ledger.available("tune") < self._min_ref_cost - 1e-12:
+            return []
         pools: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
-        for b, B in self.buckets.items():
-            for c in B.members:
+        for (b, t), cids in self.store.support.items():
+            if t == self.ref.tier:
+                continue
+            for c in cids:
                 it = self.store.items[c]
-                if it.status != "judged" or it.best is None or it.best == self.ref.tier:
+                if it.status != "judged" or self.ref.tier in it.ev or it.inflight or (self.ref.tier, c) not in self.point:
                     continue
-                if self.ref.tier in it.ev or it.inflight or (self.ref.tier, c) not in self.point:
-                    continue
-                pools[b][it.best].append((c, it.z0))
+                pools[b][t].append((c, it.z0))
         picks = self.anchor_selector.select({b: dict(v) for b, v in pools.items()})
         out = []
         for b, t, c in picks:
@@ -436,10 +445,10 @@ class Engine:
             if t == self.ref.tier or t not in self.catalog.map_prior:
                 continue
             zs, ys = [], []
-            for c in self.buckets[b].members:
+            a, bb = self.catalog.platt_ab(t)
+            for c in sorted(self._ref_cids):
                 it = self.store.items[c]
-                if t in it.ev and self.ref.tier in it.ev:
-                    a, bb = self.catalog.platt_ab(t)
+                if it.bucket == b and t in it.ev and self.ref.tier in it.ev:
                     zs.append(logit(platt(it.ev[t][0], a, bb)))
                     ys.append(self.ref.decide(it.ev[self.ref.tier][0]))
             if not zs:
@@ -595,6 +604,8 @@ class Engine:
                     it = self.store.items[cid]
                     if it.status == "unjudged" and not it.ev:
                         self._return_to_pool(cid)
+                elif a.tier == self.ref.tier:
+                    self._ref_cids.add(cid)
                 updates.append({"cid": cid, "tier": a.tier, "key": a.key, "purpose": r.purpose, "p_before": before, "p_after": after})
                 self._on_p_change(cid, before, after, purpose=r.purpose)
                 if r.purpose == "verify" and r.commit_key in self.obligations:

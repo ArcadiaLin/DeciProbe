@@ -197,7 +197,7 @@ def _strata(Y, features, bucket_specs) -> dict[str, list[str]]:
     """Strata for the MAP dispersion prior: frozen lexical buckets if available, else folds."""
     out: dict[str, list[str]] = defaultdict(list)
     spec = None
-    for name, s in (bucket_specs or {}).items():
+    for s in (bucket_specs or {}).values():
         if s.get("feature") in ("bm25", "keyword_overlap"):
             spec = s
             break

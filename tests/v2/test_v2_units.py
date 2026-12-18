@@ -131,7 +131,7 @@ def test_anchor_segments_and_round_robin():
     picks = sel.select(pools)
     assert len(picks) == 4
     assert {b for b, _, _ in picks} == {"b0", "b1"}  # rotates across buckets
-    first_b0 = [c for b, _, c in picks if b == "b0"][0]
+    first_b0 = next(c for b, _, c in picks if b == "b0")
     assert first_b0 == "x1"  # nearest segment below the boundary first
     assert len({c for _, _, c in picks}) == 4
 

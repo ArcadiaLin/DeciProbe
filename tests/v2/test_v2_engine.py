@@ -128,7 +128,7 @@ def test_probe_fee_kept_and_same_tier_s0_not_recharged():
         [(gk, "probe_group", True, tuple(range(4)))] + [(s0(LO, c), "probe_pair", True, ()) for c in members],
         [(s0(LO, c), "scan", False, ()) for c in members] + [(s0(LO, "c005"), "scan", False, ())],
     ]
-    eng, r = run(b, cat, contract(exec=100.0), policy=Scripted(script), mech=Mechanisms(probe_alpha=0.5))
+    _eng, r = run(b, cat, contract(exec=100.0), policy=Scripted(script), mech=Mechanisms(probe_alpha=0.5))
     assert r.by_purpose["probe_group"] > 0 and r.by_purpose["probe_pair"] > 0
     keys = [x["key"] for w in r.waves for x in w.get("requests", [])]
     assert len(keys) == len(set(keys))
@@ -144,7 +144,7 @@ def test_paired_difference_zero_and_absolute_floor():
     cat = make_catalog()
     q = contract(epsilon_ref=0.0, limit=5)
     m, p = static_pointwise(REF)
-    eng, r = run(b, cat, q, mech=m, params=p, policy=FixedTierPolicy(REF, w=64, stop_when_full=False))
+    _eng, r = run(b, cat, q, mech=m, params=p, policy=FixedTierPolicy(REF, w=64, stop_when_full=False))
     assert r.predicted["paired_vs_reference"] == pytest.approx(0.0, abs=1e-9)
     assert r.predicted["floor_met"] is True
     M = sum(truth.values())
@@ -185,16 +185,16 @@ def test_s2_skipped_when_balance_only_covers_the_group():
     g_cost = next(a.cost for a in b.actions if a.key == gk)
     cat = make_catalog()
     nog = Params(tail_guard=False)
-    eng, r = run(b, cat, contract(exec=g_cost + 0.5), policy=Scripted([[(gk, "group", False, None)]]), params=nog)
+    _eng, r = run(b, cat, contract(exec=g_cost + 0.5), policy=Scripted([[(gk, "group", False, None)]]), params=nog)
     assert not r.waves[0].get("requests") and any(k == gk for k, _ in r.waves[0]["rejected"])
-    eng, r = run(b, cat, contract(exec=g_cost + 1.0 + 1e-9), policy=Scripted([[(gk, "group", False, None)]] + [[]] * 2), params=nog)
+    _eng, r = run(b, cat, contract(exec=g_cost + 1.0 + 1e-9), policy=Scripted([[(gk, "group", False, None)]] + [[]] * 2), params=nog)
     assert r.waves[0]["requests"][0]["key"] == gk
 
 
 def test_costlier_witness_unaffordable_stays_unjudged():
     b, gk = _s2_bundle(witness_tokens=5000)
     g_cost = next(a.cost for a in b.actions if a.key == gk)
-    eng, r = run(b, make_catalog(), contract(exec=g_cost + 1.0 + 1e-9), policy=Scripted([[(gk, "group", False, None)], []]), params=Params(tail_guard=False))
+    _eng, r = run(b, make_catalog(), contract(exec=g_cost + 1.0 + 1e-9), policy=Scripted([[(gk, "group", False, None)], []]), params=Params(tail_guard=False))
     assert r.decisions["c001"]["status"] == "unjudged" and "c001" not in r.returned
     assert any(u["cid"] == "c001" and u["reason"] == "witness_unaffordable" for u in r.unfulfilled)
     assert audit_result(r.to_json(), b).ok
@@ -202,7 +202,7 @@ def test_costlier_witness_unaffordable_stays_unjudged():
 
 def test_witness_failing_s0_is_not_returned():
     b, gk = _s2_bundle(witness_q=0.05)
-    eng, r = run(b, make_catalog(), contract(exec=100.0), policy=Scripted([[(gk, "group", False, None)], []]))
+    _eng, r = run(b, make_catalog(), contract(exec=100.0), policy=Scripted([[(gk, "group", False, None)], []]))
     verifies = [x for w in r.waves for x in w.get("requests", []) if x["purpose"] == "verify"]
     assert [x["members"] for x in verifies] == [["c001"]]  # cross-wave verification from the commitment
     assert r.decisions["c001"]["status"] == "judged" and "c001" not in r.returned
@@ -256,7 +256,7 @@ def test_tuning_budget_is_separate_and_capped():
     b, _ = make_bundle(80, seed=11)
     cat = make_catalog()
     q = contract(budgets=Budgets(exec=40.0, tune=20.0))
-    eng, r = run(b, cat, q, mech=Mechanisms(groups=()))
+    _eng, r = run(b, cat, q, mech=Mechanisms(groups=()))
     assert r.ledger["tune"]["settled"] <= 20.0 + 1e-9 and r.ledger["exec"]["settled"] <= 40.0 + 1e-6
     anchors = [x for w in r.waves for x in w.get("requests", []) if x["purpose"] == "anchor"]
     assert anchors and all(x["account"] == "tune" and x["tier"] == REF for x in anchors)
@@ -370,7 +370,7 @@ def test_certification_uses_audit_budget_only():
 
 def test_catalog_reference_must_match_query_protocol():
     b, _ = make_bundle(10)
-    from system.v2.contract import ReferenceProtocol, QueryContract
+    from system.v2.contract import QueryContract, ReferenceProtocol
 
     q = QueryContract(reference=ReferenceProtocol(tier=REF, threshold=0.7, protocol="synth"))
     with pytest.raises(ValueError):
@@ -382,7 +382,7 @@ def test_system_never_imports_eval():
     import re
 
     root = pathlib.Path(__file__).resolve().parents[2] / "system"
-    bad = [p for p in root.rglob("*.py") if re.search(r"^\s*(from|import)\s+eval\b", p.read_text(), re.M)]
+    bad = [p for p in root.rglob("*.py") if re.search(r"^\s*(from|import)\s+eval\b", p.read_text(), re.MULTILINE)]
     assert not bad, bad
 
 
@@ -393,7 +393,7 @@ def test_cpu_scheduling_scales_without_full_table_work():
     b, _ = make_bundle(4000, seed=41, pos_rate=0.1)
     cat = make_catalog(pi=0.1)
     t0 = time.process_time()
-    eng, r = run(b, cat, contract(exec=1500.0), mech=Mechanisms(groups=()))
+    _eng, r = run(b, cat, contract(exec=1500.0), mech=Mechanisms(groups=()))
     dt = time.process_time() - t0
     waves = r.stats["waves"]
     assert waves > 10
