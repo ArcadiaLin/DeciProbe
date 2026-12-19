@@ -1,0 +1,28 @@
+id,source,op,cohort,predicate,domain,split_unit,eval_target,target_unit,shared_side,external_evidence,profile_split,profile_n,profile_positives,positive_pct,tokens_median,tokens_p90,length_band,density_band
+movie_positive,movie,filter,reuse,正面评论,review,review,5000,rows,,sentiment,dev,5000,3303,66.06,121.0,137.9,short,dense
+movie_negative,movie,filter,reuse,负面评论,review,review,5000,rows,,sentiment,dev,5000,1697,33.94,118.0,134.9,short,dense
+movie_same,movie,join,new_predicate,两条影评情感相同（Q5）,same_movie_unordered,film,8128,pairs,review_a,scoreSentiment_equal,sf2000,8128,4036,49.656,217.5,255.0,medium,dense
+movie_opposite,movie,join,new_predicate,两条影评情感相反（Q6 与 Q7）,same_movie_unordered,film,8128,pairs,review_a,scoreSentiment_unequal,sf2000,8128,4092,50.344,217.5,255.0,medium,dense
+fever_supports,fever,filter,reuse,给定证据支持断言,claim_with_evidence,claim,6666,rows,,verdict,dev,6666,3333,50.0,159.5,213.0,short,dense
+fever_refutes,fever,filter,reuse,给定证据反驳断言,claim_with_evidence,claim,6666,rows,,verdict,dev,6666,3333,50.0,160.5,214.0,short,dense
+enron_entity,enron,filter,reuse,沿用 E16 实体提及谓词,email,email,500,rows,,entity,dev,500,45,9.0,825.5,2459.5,long,sparse
+enron_pipeline,enron,filter,reuse,沿用 E16 实体提及且非新闻谓词,email,email,500,rows,,conjunction,dev,500,32,6.4,845.5,2479.5,long,sparse
+esci_exact,esci,join,reuse,商品精确符合搜索意图,provided_pairs,query_id,25003,pairs,query,E,dev,25003,11039,44.151,469.5,869.8,medium,dense
+biodex_reaction,biodex,join,reuse,文章报告指定不良反应,article_x_train_top100,pmid,12500,pairs,article,annotation_membership,dev,12500,255,2.04,3853.5,7683.0,long,sparse
+esci_substitute,esci,join,new_predicate,商品是替代品,provided_pairs,query_id,25003,pairs,query,S,dev,25003,8653,34.608,456.5,856.8,medium,dense
+esci_complement,esci,join,new_predicate,商品是互补品,provided_pairs,query_id,25003,pairs,query,C,dev,25003,1237,4.947,459.5,859.8,medium,sparse
+esci_irrelevant,esci,join,new_predicate,商品与搜索意图无关,provided_pairs,query_id,25003,pairs,query,I,dev,25003,4074,16.294,455.5,855.8,medium,middle
+ag_business,ag_news,filter,new_source,新闻属于商业类,news,news,7600,rows,,category,train,120000,30000,25.0,155.0,175.0,short,middle
+go_gratitude,goemotions,filter,new_source,评论表达感激,comment,comment,5427,rows,,gratitude,train,43410,2662,6.132,103.0,115.0,short,sparse
+go_grief,goemotions,filter,new_source,评论表达悲痛,comment,comment,5427,rows,,grief,train,43410,77,0.177,103.0,115.0,short,sparse
+go_emotion,goemotions,join,new_source,评论表达指定情绪或符合中性类别,comment_x_28_categories,comment,400,left_entities,comment,label_membership,train,11200,466,4.161,143.0,155.0,short,sparse
+bank_intent,banking77,join,new_source,用户诉求属于指定银行业务意图,utterance_x_77_intents,utterance,200,left_entities,utterance,intent,train,15400,200,1.299,134.0,143.0,short,sparse
+eurlex_topic,multi_eurlex,join,new_source,英文法规涉及指定主题,law_x_level1,celex_id,500,left_entities,law,descriptor_membership,train,10500,1608,15.314,794.0,2880.7,long,middle
+dblp_scholar,dblp_scholar,join,new_source,两条文献记录对应同一论文,provided_pairs,official_pair_split,all,pairs,dblp,entity_match,train,17223,3207,18.62,236.0,256.0,medium,middle
+amazon_google,amazon_google,join,new_source,两个商品记录描述同款商品,provided_pairs,official_pair_split,all,pairs,amazon,entity_match,train,6874,699,10.169,201.0,216.0,medium,middle
+eurlex_100159,multi_eurlex,filter,new_source,法规属于 EUROVOC 一级主题「能源」,law,celex_id,2000,rows,,level1_100159,train,11000,221,2.009,779.5,3020.2,long,sparse
+eurlex_100148,multi_eurlex,filter,new_source,法规属于 EUROVOC 一级主题「金融」,law,celex_id,2000,rows,,level1_100148,train,11000,1728,15.709,779.5,3020.2,long,middle
+eurlex_100147,multi_eurlex,filter,new_source,法规属于 EUROVOC 一级主题「贸易」,law,celex_id,2000,rows,,level1_100147,train,11000,6121,55.645,779.5,3020.2,long,dense
+eurlex_100156,multi_eurlex,filter,new_source,法规属于 EUROVOC 一级主题「农业、林业与渔业」,law,celex_id,2000,rows,,level1_100156,train,11000,3805,34.591,783.5,3024.2,long,dense
+pqa_yes,pubmedqa,filter,new_source,给定摘要证据的问题答案类别为 yes,question_with_evidence,pmid,500,rows,,final_decision_yes,non-test,500,276,55.2,429.0,559.1,medium,dense
+pqa_maybe,pubmedqa,filter,new_source,给定摘要证据的问题答案类别为 maybe,question_with_evidence,pmid,500,rows,,final_decision_maybe,non-test,500,55,11.0,429.0,559.1,medium,middle

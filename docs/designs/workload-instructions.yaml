@@ -1,0 +1,459 @@
+# V2 工作负载指令目录。按 task_id 关联 workload-matrix.csv，统计与外部答案留在离线侧。
+# 用法见 prompt_structure.md §5。此处只声明可选请求，不授予算子准入或派发权限。
+schema_version: 1
+status: draft
+
+# 改这一段即可指定一次预览。group_size 是目标组长，n 是本次实际成员数。
+selection:
+  task_id: esci_complement
+  predicate_version: profile
+  witness_version: original
+  structure: S2
+  model: tdec_0p8b
+  group_size: 4
+
+# 每个任务只声明一次谓词，逐项、存在性、唯一见证及其回退复用同一版本。
+# profile 对应长度画像，未采集的题目没有历史观测保证。缺少指定版本时报错。
+# proposed 仅用于显式对照。Enron 修订改变了所指实体范围，须独立记录任务语义版本。
+protocol:
+  id: D2_famB_g5
+  label_profile: oss-new256-ascii-v1
+  models: [tdec_0p8b, tdec_2b, tdec_4b, tdec_9b]
+  predicate_versions: [profile, proposed]
+  witness_versions: [original, scoped]
+  # G、A。仅一条 user 消息。state_json 是 JSON 字符串，保留 Unicode。
+  # options 按下方列表顺序展开，逐行 "{code}: {text}"，code 从 New256 顺序取。
+  user: |-
+    Decide using the state below. Return only the label of the best option.
+    State:
+    {state_json}
+    Question:
+    {question}
+    Options:
+    {options}
+  chat: {add_generation_prompt: true, enable_thinking: false}
+  sampling: {max_new_tokens: 1, temperature: 1.0, top_p: 1.0, top_k: -1, min_p: 0.0}
+
+# B、D。只接受绑定中的字段，按 fields 声明顺序生成 State，空值由 D2 渲染。
+# P 中的 {a.field} 仅转换成字段引用，严禁把记录值插入 Question。
+# Join 同组同一共享实体。实体键、切分和桶号只用于候选组织。
+inputs:
+  filter: {member_alias: a, reference: "[{field}]"}
+  join: {member_alias: b, reference: "[{alias}.{field}]"}
+  group_sizes: [4, 8]
+  min_members: 2
+  singleton: S0
+  # 超长组只能改用已有的合法小组或逐项，逐项仍超长时记为未覆盖。
+  truncate: false
+
+# R、E、U、O。S0/S1 的证据限制在问题中，只有 S2 显式展开 E/U。
+rules:
+  scope:
+    filter: Items 1..{n} are independent records.
+    join: Items 1..{n} are each paired with the shared record above.
+  evidence: Use only the supplied fields. Require support for every constraint.
+  missing: >-
+    Missing evidence does not establish a positive assertion.
+    For an explicit 'not mentioned' condition, inspect the complete allowed field view.
+
+# 全部数据绑定均可表达以下结构。仅固定事件与问题，阈值、LIMIT 和预算留给控制器。
+structures:
+  S0:
+    name: pointwise
+    primitive: noul
+    group_size: 1
+    question:
+      filter: >-
+        Does this record satisfy the condition strictly from the given fields?
+        Condition: {condition}
+      join: >-
+        Does this (Left, Right) record pair satisfy the condition strictly from the given fields?
+        Condition: {condition}
+    options:
+      - {key: "false", text: "False"}
+      - {key: "true", text: "True"}
+  S1:
+    name: existence
+    primitive: noul
+    question: >-
+      {scope} Does AT LEAST ONE item satisfy the condition strictly from the given fields?
+      Condition: {condition}
+    options:
+      - {key: "false", text: "No item in the group satisfies the condition."}
+      - {key: "true", text: "At least one item in the group satisfies the condition."}
+  S2:
+    name: count_witness
+    primitive: choice
+    question:
+      original: |-
+        Classify how many of Items 1..{n} satisfy the condition, strictly from the given fields. Condition: {condition}
+        [E] {evidence}
+        [U] {missing}
+      # 仅改变组问题。即使全表恰有一个匹配，当前组也可以没有匹配。
+      scoped: |-
+        {scope} Evaluate each item separately, strictly from the given fields. Condition: {condition}
+        Count only the listed items that satisfy the condition. There may be no matches in this group. Distinguish no matches, exactly one match (identify its item number), and two or more matches.
+        [E] {evidence}
+        [U] {missing}
+    options:
+      - {key: none, text: "None of the items satisfies the condition."}
+      - key: "only_{i}"
+        repeat: members_1_to_n
+        text: "Exactly one item satisfies the condition, and it is Item {i}."
+      - {key: multi, text: "Two or more items satisfy the condition."}
+    positive_confirmation: same_tier_S0
+
+# 逻辑输入表。domain 限定候选范围，split_unit 是切分单位，二者不出现在指令中。
+# 只对来源已给答案的候选做评测，缺失配对不补负例。类别表给出全部备选描述。
+datasets:
+  movie_filter:
+    dataset: movie
+    op: filter
+    domain: review
+    split_unit: review
+    bindings:
+      a: {table: movie_10k, fields: [review_text]}
+
+  # 同一电影内按 reviewId 升序组成无序对，排除自身和反向重复。Q6 与 Q7 共用谓词。
+  movie_pair:
+    dataset: movie
+    op: join
+    domain: same_movie_unordered
+    split_unit: film
+    shared_alias: a
+    bindings:
+      a: {table: Reviews, fields: [review_text]}
+      b: {table: Reviews, fields: [review_text]}
+
+  fever:
+    dataset: fever
+    op: filter
+    domain: claim_with_evidence
+    split_unit: claim
+    bindings:
+      a: {table: fever_paper_dev_test, fields: [claim_text, evidence_text]}
+
+  enron:
+    dataset: enron
+    op: filter
+    domain: email
+    split_unit: email
+    bindings:
+      a: {table: enron_sf1000, fields: [email_text]}
+
+  esci:
+    dataset: esci
+    op: join
+    domain: provided_pairs
+    split_unit: query_id
+    shared_alias: a
+    bindings:
+      a: {table: esci_queries_us_small, fields: [query]}
+      b: {table: esci_products_us_small, fields: [product_title, product_brand, product_color, product_bullet_point, product_description]}
+
+  biodex:
+    dataset: biodex
+    op: join
+    domain: article_x_train_top100
+    split_unit: pmid
+    shared_alias: a
+    bindings:
+      a: {table: biodex_articles_official_test, fields: [title, fulltext_processed]}
+      b: {table: biodex_train_vocabulary100, fields: [name]}
+
+  ag_news:
+    dataset: ag_news
+    op: filter
+    domain: news
+    split_unit: news
+    bindings:
+      a: {table: news, fields: [title, body]}
+
+  goemotions_filter:
+    dataset: goemotions
+    op: filter
+    domain: comment
+    split_unit: comment
+    bindings:
+      a: {table: comments, fields: [comment]}
+
+  # 备选含 neutral，允许同一评论命中多个非中性类别。
+  goemotions_pair:
+    dataset: goemotions
+    op: join
+    domain: comment_x_28_categories
+    split_unit: comment
+    shared_alias: a
+    bindings:
+      a: {table: comments, fields: [comment]}
+      b: {table: emotions, fields: [emotion]}
+
+  # 意图名称将下划线替换为空格。全表单标签，组内允许零命中。
+  banking77:
+    dataset: banking77
+    op: join
+    domain: utterance_x_77_intents
+    split_unit: utterance
+    shared_alias: a
+    bindings:
+      a: {table: utterances, fields: [request]}
+      b: {table: intents, fields: [intent]}
+
+  # 英文原文配 21 个官方英文一级主题名，允许多选。
+  eurlex_pair:
+    dataset: multi_eurlex
+    op: join
+    domain: law_x_level1
+    split_unit: celex_id
+    shared_alias: a
+    bindings:
+      a: {table: laws, fields: [law]}
+      b: {table: eurovoc_level1, fields: [topic]}
+
+  dblp_scholar:
+    dataset: dblp_scholar
+    op: join
+    domain: provided_pairs
+    split_unit: official_pair_split
+    shared_alias: a
+    bindings:
+      a: {table: DBLP, fields: [title, authors, venue, year]}
+      b: {table: Scholar, fields: [title, authors, venue, year]}
+
+  amazon_google:
+    dataset: amazon_google
+    op: join
+    domain: provided_pairs
+    split_unit: official_pair_split
+    shared_alias: a
+    bindings:
+      a: {table: Amazon, fields: [title, manufacturer, price]}
+      b: {table: Google, fields: [title, manufacturer, price]}
+
+  eurlex_filter:
+    dataset: multi_eurlex
+    op: filter
+    domain: law
+    split_unit: celex_id
+    bindings:
+      a: {table: laws, fields: [law]}
+
+  # 仅 PQA-L。question 取 QUESTION，evidence 按原顺序用空格连接 CONTEXTS。
+  pubmedqa:
+    dataset: pubmedqa
+    op: filter
+    domain: question_with_evidence
+    split_unit: pmid
+    bindings:
+      a: {table: pqa_l, fields: [question, evidence]}
+
+# P。任务名是查询键，input 指向上方唯一的数据绑定。仅将选定的英文文本送入条件渲染器。
+tasks:
+  movie_positive:
+    title: 正面评论
+    input: movie_filter
+    predicates:
+      profile: >-
+        The review {a.review_text} expresses an overall positive rather than negative opinion of the
+        movie.
+  movie_negative:
+    title: 负面评论
+    input: movie_filter
+    predicates:
+      profile: >-
+        The review {a.review_text} expresses an overall negative opinion of the movie.
+  movie_same:
+    title: 两条影评情感相同（Q5）
+    input: movie_pair
+    predicates:
+      profile: >-
+        Reviews {a.review_text} and {b.review_text} express the same overall sentiment (both positive
+        or both negative).
+  movie_opposite:
+    title: 两条影评情感相反（Q6 与 Q7）
+    input: movie_pair
+    predicates:
+      profile: >-
+        Reviews {a.review_text} and {b.review_text} express opposite overall sentiments (one positive
+        and the other negative).
+  fever_supports:
+    title: 给定证据支持断言
+    input: fever
+    predicates:
+      profile: >-
+        The evidence {a.evidence_text} supports the claim {a.claim_text}.
+  fever_refutes:
+    title: 给定证据反驳断言
+    input: fever
+    predicates:
+      profile: >-
+        The evidence {a.evidence_text} refutes the claim {a.claim_text}.
+  enron_entity:
+    title: 沿用 E16 实体提及谓词
+    input: enron
+    predicates:
+      profile: >-
+        The email {a.email_text} refers to a fraudulent Enron scheme or entity (e.g., Raptor or LJM).
+      proposed: >-
+        The email {a.email_text} refers to an Enron scheme named Raptor, Deathstar, Chewco or Fat Boy.
+  enron_pipeline:
+    title: 沿用 E16 实体提及且非新闻谓词
+    input: enron
+    predicates:
+      profile: >-
+        (The email {a.email_text} refers to a fraudulent Enron scheme or entity (e.g., Raptor or
+        LJM).) AND (The email {a.email_text} does not quote a news article or outside source.)
+      proposed: >-
+        The email {a.email_text} refers to an Enron scheme named Raptor, Deathstar, Chewco or Fat Boy.
+        The email must also not quote a news article or an article written by someone outside Enron.
+  esci_exact:
+    title: 商品精确符合搜索意图
+    input: esci
+    predicates:
+      profile: >-
+        The product {b.product_title}, {b.product_brand}, {b.product_color}, {b.product_bullet_point},
+        and {b.product_description} is an exact match for the shopping query {a.query} (directly
+        satisfying all explicit specifications and intent of the query, rather than being only a
+        substitute, complement/accessory, or irrelevant item).
+  biodex_reaction:
+    title: 文章报告指定不良反应
+    input: biodex
+    predicates:
+      profile: >-
+        The article {a.title} and {a.fulltext_processed} reports an adverse reaction corresponding to
+        {b.name}.
+      proposed: >-
+        The article with title {a.title} and text {a.fulltext_processed} reports {b.name} as an
+        adverse reaction, beyond a general mention.
+  esci_substitute:
+    title: 商品是替代品
+    input: esci
+    predicates:
+      profile: >-
+        For query {a.query}, the product described by {b.product_title}, {b.product_brand},
+        {b.product_color}, {b.product_bullet_point} and {b.product_description} is a substitute
+        serving the same purpose but differing in a requested attribute, not an exact match.
+  esci_complement:
+    title: 商品是互补品
+    input: esci
+    predicates:
+      profile: >-
+        For query {a.query}, the product described by {b.product_title}, {b.product_brand},
+        {b.product_color}, {b.product_bullet_point} and {b.product_description} is a complementary
+        item intended to be used with the requested product, not the requested product itself or a
+        substitute.
+  esci_irrelevant:
+    title: 商品与搜索意图无关
+    input: esci
+    predicates:
+      profile: >-
+        For query {a.query}, the product described by {b.product_title}, {b.product_brand},
+        {b.product_color}, {b.product_bullet_point} and {b.product_description} is irrelevant to the
+        request, neither an exact match, a substitute nor a complementary item.
+  ag_business:
+    title: 新闻属于商业类
+    input: ag_news
+    predicates:
+      profile: >-
+        The main subject of {a.title} and {a.body} belongs to Business rather than World, Sports or
+        Science and Technology.
+  go_gratitude:
+    title: 评论表达感激
+    input: goemotions_filter
+    predicates:
+      profile: >-
+        The comment {a.comment} expresses gratitude even if other emotions are present.
+  go_grief:
+    title: 评论表达悲痛
+    input: goemotions_filter
+    predicates:
+      profile: >-
+        The comment {a.comment} expresses grief even if other emotions are present.
+  go_emotion:
+    title: 评论表达指定情绪或符合中性类别
+    input: goemotions_pair
+    predicates:
+      profile: >-
+        The comment {a.comment} expresses {b.emotion}. Multiple emotions may apply. Neutral means no
+        emotion is expressed.
+      proposed: >-
+        The comment {a.comment} expresses {b.emotion}. For neutral, require no expressed emotion.
+        Other labels may co-occur.
+  bank_intent:
+    title: 用户诉求属于指定银行业务意图
+    input: banking77
+    predicates:
+      profile: >-
+        The primary intent of {a.request} is {b.intent}. A shared topic alone is insufficient.
+  eurlex_topic:
+    title: 英文法规涉及指定主题
+    input: eurlex_pair
+    predicates:
+      profile: >-
+        The law {a.law} has {b.topic} as a substantive EUROVOC subject. Multiple subjects may apply.
+  dblp_scholar:
+    title: 两条文献记录对应同一论文
+    input: dblp_scholar
+    predicates:
+      profile: >-
+        The two records {a.title} and {b.title} refer to the same publication, allowing minor
+        formatting or metadata differences.
+      proposed: >-
+        The records ({a.title}, {a.authors}, {a.venue}, {a.year}) and ({b.title}, {b.authors},
+        {b.venue}, {b.year}) describe the same publication, allowing minor formatting or metadata
+        differences.
+  amazon_google:
+    title: 两个商品记录描述同款商品
+    input: amazon_google
+    predicates:
+      profile: >-
+        The two records {a.title} and {b.title} refer to the same product and model variant, allowing
+        different prices and wording.
+      proposed: >-
+        The offers ({a.title}, {a.manufacturer}, {a.price}) and ({b.title}, {b.manufacturer},
+        {b.price}) describe the same product and model variant. Price differences alone do not rule
+        out a match.
+  eurlex_100159:
+    title: 法规属于 EUROVOC 一级主题「能源」
+    input: eurlex_filter
+    predicates:
+      profile: >-
+        The law {a.law} has energy as a substantive EUROVOC subject.
+  eurlex_100148:
+    title: 法规属于 EUROVOC 一级主题「金融」
+    input: eurlex_filter
+    predicates:
+      profile: >-
+        The law {a.law} has finance as a substantive EUROVOC subject.
+  eurlex_100147:
+    title: 法规属于 EUROVOC 一级主题「贸易」
+    input: eurlex_filter
+    predicates:
+      profile: >-
+        The law {a.law} has trade as a substantive EUROVOC subject.
+  eurlex_100156:
+    title: 法规属于 EUROVOC 一级主题「农业、林业与渔业」
+    input: eurlex_filter
+    predicates:
+      profile: >-
+        The law {a.law} has agriculture, forestry and fisheries as a substantive EUROVOC subject.
+  pqa_yes:
+    title: 给定摘要证据的问题答案类别为 yes
+    input: pubmedqa
+    predicates:
+      profile: >-
+        The best answer to {a.question} based only on {a.evidence} is yes among yes, no and maybe.
+      proposed: >-
+        Given {a.question} and {a.evidence}, the best answer is yes. Choose yes for an affirmative
+        conclusion, no for a negative conclusion, and maybe for an explicitly uncertain or
+        inconclusive finding. Missing text alone does not imply maybe.
+  pqa_maybe:
+    title: 给定摘要证据的问题答案类别为 maybe
+    input: pubmedqa
+    predicates:
+      profile: >-
+        The best answer to {a.question} based only on {a.evidence} is maybe among yes, no and maybe.
+      proposed: >-
+        Given {a.question} and {a.evidence}, the best answer is maybe. Choose yes for an affirmative
+        conclusion, no for a negative conclusion, and maybe for an explicitly uncertain or
+        inconclusive finding. Missing text alone does not imply maybe.

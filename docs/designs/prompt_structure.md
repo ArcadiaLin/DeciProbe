@@ -64,6 +64,74 @@ D2 把字段绑定和正文放在 `State`，把问题与谓词放在 `Question`�
 
 重放可以改变路由阈值和复核范围。更改指令、选项内容或顺序、字段绑定、组内成员、标尺或读出协议时，须重新核对动作身份。已采集的概率只能回答原输入对应的问题。新请求要记录模型与 tokenizer 版本、渲染器、模板哈希、实际输入哈希、标签映射、推理参数及[成本](model-cost-catalog.md)。
 
+<a id="v2-instructions"></a>
+
+## 5. 按任务装配 V2 指令
+
+[指令目录](workload-instructions.yaml)以 `task_id` 关联[工作负载表](workload-matrix.csv)。先从 `tasks` 取谓词和输入表名，再从 `datasets` 取算子、候选域和有序字段，最后按 `structures` 组装问题和事件。长度、选择率、外部答案和参考判决均不传给模型。
+
+| 改动位置 | 用途 |
+|---|---|
+| `selection.task_id` | 例如从 `esci_complement` 切到 `esci_exact`，沿用相同商品对与字段 |
+| `predicate_version` | `profile` 复现画像谓词。仅有候选修订的 8 题可选 `proposed`，逐项和两种约简同步切换 |
+| `witness_version` | `original` 沿用 E17 问法。`scoped` 仅改唯一见证的问题，明确配对关系和当前组可为空 |
+| `structure`、`group_size`、`model` | 逐项用 1，约简目标组长用 4 或 8。尾组按实际成员数展开，单项走逐项。档位不改写谓词 |
+
+在项目根目录运行下例，可预览所选任务的单条 user 消息。示例用占位文本检查结构，真实请求必须从相同候选域按绑定投影。新增任务可复用已有输入表，新来源需另声明绑定并核对外部答案覆盖。
+
+```python
+import json
+from pathlib import Path
+import yaml
+from system.layer2.acquisition.common import P, ST
+
+cfg = yaml.safe_load(Path("docs/designs/workload-instructions.yaml").read_text())
+sel = cfg["selection"]
+task = cfg["tasks"][sel["task_id"]]
+data = cfg["datasets"][task["input"]]
+pred = task["predicates"][sel["predicate_version"]]
+meta = dict(data, predicate=pred, _shared_alias=data.get("shared_alias"))
+op, kind, n = data["op"], sel["structure"], sel["group_size"]
+structure = cfg["structures"][kind]
+template = structure["question"]
+assert sel["model"] in cfg["protocol"]["models"]
+assert n in ([structure["group_size"]] if kind == "S0" else cfg["inputs"]["group_sizes"])
+
+def record(alias, i):
+    return {f: f"sample {alias}.{f} {i}" for f in data["bindings"][alias]["fields"]}
+
+if kind == "S0":
+    row = {a: record(a, 1) for a in data["bindings"]}
+    state, _, _ = P.build_tdecision_item(cfg["protocol"]["id"], meta, row)
+    template = template[op]
+else:
+    shared, member = ST.resolve_sides(meta)
+    anchor = record(shared, 1) if shared else None
+    members = [record(member, i) for i in range(1, n + 1)]
+    build = {"S1": ST.build_group_existence_item, "S2": ST.build_count_witness_item}
+    state, _, _ = build[kind](meta, anchor, members)
+    n = len(members)
+    if kind == "S2":
+        template = template[sel["witness_version"]]
+
+rules = cfg["rules"]
+question = template.format(
+    n=n, scope=rules["scope"][op].format(n=n), condition=P.format_condition(op, pred),
+    evidence=rules["evidence"], missing=rules["missing"],
+)
+options = {}
+for event in structure["options"]:
+    indices = range(1, n + 1) if event.get("repeat") == "members_1_to_n" else [None]
+    for i in indices:
+        options[event["key"].format(i=i)] = event["text"].format(i=i)
+lines = [f"{code}: {text}" for code, text in zip(P.NEW256_LABELS, options.values())]
+print(cfg["protocol"]["user"].format(
+    state_json=json.dumps(state, ensure_ascii=False), question=question, options="\n".join(lines),
+))
+```
+
+**接入边界**　目录用于选型和核对。示例复用冻结渲染器的 State、字段引用和标签表，从 YAML 读取问题及选项。现有采集入口接受单任务配置，需要另给无标签 JSONL 路径、摘要和输出位置，不能直接传入整份目录。`scoped` 目前仅供预览，正式采集前需在渲染器中独立版本化。谓词和问法的对照每次只改一项，变更请求按 §4 重新核对。
+
 <a id="31-llm"></a>
 
 [历史提示词规范](archive/prompt_structure.md)保留了外部模型对照和旧接口模板。早期算子文档引用的自回归模板见[归档 §3.1](archive/prompt_structure.md#31-llm)。

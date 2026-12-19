@@ -9,6 +9,8 @@
 | 一条查询怎样分工，谁能读取哪些信息？ | [系统架构](system-architecture-overview.md) |
 | 从绑定候选到交付结果，每一波做什么？怎样在 CPU 上重放？ | [执行流程与重放](system-execution-workflow.md) |
 | 有限预算或效用下限怎样影响选型、录取、复核与停止？ | [优化器设计](optimizer-design.md) |
+| V2 用哪些数据比较过滤和两表连接，怎样复用旧观测、控制规模差异？ | [实验工作负载提案](experimental-workloads.md) · [27 个谓词清单](workload-matrix.csv) |
+| 怎样按任务选择英文指令、可见字段、共享侧和问题版本？ | [指令配置 YAML](workload-instructions.yaml) · [装配示例](prompt_structure.md#v2-instructions) |
 | 哪些动作已有观测，怎样核算一次实际调用或模拟调用？ | [模型与成本目录](model-cost-catalog.md) |
 | 如何保持证据口径、模板与概率读出一致？ | [提示词与读出](prompt_structure.md) |
 | 为什么同时优化结构、计划和代价？ | [理论背景](three-dimensional-semantic-query-optimization.md) |

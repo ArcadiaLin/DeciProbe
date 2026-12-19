@@ -153,3 +153,38 @@ experiments/e11-dataset-construction/.venv/bin/python \
 ```
 
 新 notebook 保持空输出，执行副本保存在 `runs/`。本工作不改变 SemCEB 数据或已有实验协议。
+
+## SemBench Movie
+
+[官方代码及样本](https://github.com/SemBench/SemBench/tree/c4b2bcff3a5907148f504cfb6faea4c6d3f90e8f/files/movie) 固定于 `c4b2bcff3a5907148f504cfb6faea4c6d3f90e8f`。[来源清单](sembench_movie_sources.json) 记录官方 SF 2000、Q1–Q7 查询及结果、生成和评测代码、[上游 Kaggle v4](https://www.kaggle.com/datasets/andrezaza/clapper-massive-rotten-tomatoes-movies-and-reviews/versions/4) 压缩包的 SHA-256。完整源包共 1,444,963 行影评，1,375,738 行正文非空。官方样本直接使用仓库发布版。只读分析第三方代码。
+
+在仓库根目录恢复本地数据并生成新版本。已有校验匹配的来源无需重下。若已有输出，使用 `--output` 另指定目录，并相应更改下列 `out`。
+
+```bash
+python3 - <<'PY'
+import hashlib, json, pathlib, subprocess
+spec = json.loads(pathlib.Path("experiments/e11-dataset-construction/sembench_movie_sources.json").read_text())
+for name, digest in spec["sha256"].items():
+    path = pathlib.Path("references/datasets/sembench-movie") / name
+    if not path.exists():
+        url = spec["archive_url"] if name == "clapper-v4.zip" else f"https://raw.githubusercontent.com/SemBench/SemBench/{spec['commit']}/{name}"
+        temp = path.with_suffix(path.suffix + ".part")
+        subprocess.run(["curl", "-fsSL", "--retry", "2", "--create-dirs", url, "-o", str(temp)], check=True)
+        if hashlib.sha256(temp.read_bytes()).hexdigest() != digest:
+            raise ValueError(name)
+        temp.rename(path)
+    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        raise ValueError(name)
+PY
+python3 experiments/e11-dataset-construction/build_sembench_movie.py
+out=runs/e11-dataset-construction/sembench-movie-sf2000-v1
+uv run --locked python -m system.acquisition plan "$out/movie_same.json"
+uv run --locked python -m system.acquisition plan "$out/movie_opposite.json"
+uv run --locked pytest -q tests/test_sembench_movie.py
+```
+
+[构建器](build_sembench_movie.py) 对照原始 SQL 与发布 CSV，再按影评 ID 规范化无序对。校准从其余电影中排除 `taken_3`，固定种子 20261218，取完整电影直至至少 5,000 对，实收 23 部电影的 5,022 对。评测只用 `ant_man_and_the_wasp_quantumania` 的 8,128 对。详见[查询与答案差异](../../docs/designs/experimental-workloads.md#sembench-movie-配对对照)。
+
+- `pairs.jsonl` 给两种谓词共用，模型只见两条影评正文。电影和影评 ID 仅用于对齐。离线 `external.csv` 单列来源答案。运行时不得把评分、来源情感标签或旧过滤判断附到输入。
+- `manifest.json` 记录构建摘要、SQL 核对、切分、Q5–Q7 对应任务和名额。Q6、Q7 共享反向谓词，分别结算。
+- 两个采集配置是**单桶预检**。每档每谓词需 13,150 次逐项、5,147 次存在性和 5,147 次唯一见证判断，合计四档两谓词 187,552 次。多分区观测须另行规划。CPU 逐请求编码共 65,639,424 个输入 Token，最长 1,028。按历史 A800 曲面、批量 32 估计约 2,840 卡秒，未计启动、重试和实际批次偏差。尚未采集模型输出。

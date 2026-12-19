@@ -1,0 +1,28 @@
+id,profile_predicate,proposed_change
+movie_positive,The review {a.review_text} expresses an overall positive rather than negative opinion of the movie.,
+movie_negative,The review {a.review_text} expresses an overall negative opinion of the movie.,
+movie_same,Reviews {a.review_text} and {b.review_text} express the same overall sentiment (both positive or both negative).,
+movie_opposite,Reviews {a.review_text} and {b.review_text} express opposite overall sentiments (one positive and the other negative).,
+fever_supports,The evidence {a.evidence_text} supports the claim {a.claim_text}.,
+fever_refutes,The evidence {a.evidence_text} refutes the claim {a.claim_text}.,
+enron_entity,"The email {a.email_text} refers to a fraudulent Enron scheme or entity (e.g., Raptor or LJM).","The email {a.email_text} refers to an Enron scheme named Raptor, Deathstar, Chewco or Fat Boy."
+enron_pipeline,"(The email {a.email_text} refers to a fraudulent Enron scheme or entity (e.g., Raptor or LJM).) AND (The email {a.email_text} does not quote a news article or outside source.)","The email {a.email_text} refers to an Enron scheme named Raptor, Deathstar, Chewco or Fat Boy. The email must also not quote a news article or an article written by someone outside Enron."
+esci_exact,"The product {b.product_title}, {b.product_brand}, {b.product_color}, {b.product_bullet_point}, and {b.product_description} is an exact match for the shopping query {a.query} (directly satisfying all explicit specifications and intent of the query, rather than being only a substitute, complement/accessory, or irrelevant item).",
+biodex_reaction,The article {a.title} and {a.fulltext_processed} reports an adverse reaction corresponding to {b.name}.,"The article with title {a.title} and text {a.fulltext_processed} reports {b.name} as an adverse reaction, beyond a general mention."
+esci_substitute,"For query {a.query}, the product described by {b.product_title}, {b.product_brand}, {b.product_color}, {b.product_bullet_point} and {b.product_description} is a substitute serving the same purpose but differing in a requested attribute, not an exact match.",
+esci_complement,"For query {a.query}, the product described by {b.product_title}, {b.product_brand}, {b.product_color}, {b.product_bullet_point} and {b.product_description} is a complementary item intended to be used with the requested product, not the requested product itself or a substitute.",
+esci_irrelevant,"For query {a.query}, the product described by {b.product_title}, {b.product_brand}, {b.product_color}, {b.product_bullet_point} and {b.product_description} is irrelevant to the request, neither an exact match, a substitute nor a complementary item.",
+ag_business,"The main subject of {a.title} and {a.body} belongs to Business rather than World, Sports or Science and Technology.",
+go_gratitude,The comment {a.comment} expresses gratitude even if other emotions are present.,
+go_grief,The comment {a.comment} expresses grief even if other emotions are present.,
+go_emotion,The comment {a.comment} expresses {b.emotion}. Multiple emotions may apply. Neutral means no emotion is expressed.,"The comment {a.comment} expresses {b.emotion}. For neutral, require no expressed emotion. Other labels may co-occur."
+bank_intent,The primary intent of {a.request} is {b.intent}. A shared topic alone is insufficient.,
+eurlex_topic,The law {a.law} has {b.topic} as a substantive EUROVOC subject. Multiple subjects may apply.,
+dblp_scholar,"The two records {a.title} and {b.title} refer to the same publication, allowing minor formatting or metadata differences.","The records ({a.title}, {a.authors}, {a.venue}, {a.year}) and ({b.title}, {b.authors}, {b.venue}, {b.year}) describe the same publication, allowing minor formatting or metadata differences."
+amazon_google,"The two records {a.title} and {b.title} refer to the same product and model variant, allowing different prices and wording.","The offers ({a.title}, {a.manufacturer}, {a.price}) and ({b.title}, {b.manufacturer}, {b.price}) describe the same product and model variant. Price differences alone do not rule out a match."
+eurlex_100159,The law {a.law} has energy as a substantive EUROVOC subject.,
+eurlex_100148,The law {a.law} has finance as a substantive EUROVOC subject.,
+eurlex_100147,The law {a.law} has trade as a substantive EUROVOC subject.,
+eurlex_100156,"The law {a.law} has agriculture, forestry and fisheries as a substantive EUROVOC subject.",
+pqa_yes,"The best answer to {a.question} based only on {a.evidence} is yes among yes, no and maybe.","Given {a.question} and {a.evidence}, the best answer is yes. Choose yes for an affirmative conclusion, no for a negative conclusion, and maybe for an explicitly uncertain or inconclusive finding. Missing text alone does not imply maybe."
+pqa_maybe,"The best answer to {a.question} based only on {a.evidence} is maybe among yes, no and maybe.","Given {a.question} and {a.evidence}, the best answer is maybe. Choose yes for an affirmative conclusion, no for a negative conclusion, and maybe for an explicitly uncertain or inconclusive finding. Missing text alone does not imply maybe."
