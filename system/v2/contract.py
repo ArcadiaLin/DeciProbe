@@ -13,6 +13,7 @@ from typing import Literal
 
 Account = Literal["part", "exec", "tune", "audit"]
 ACCOUNTS: tuple[str, ...] = ("part", "exec", "tune", "audit")
+DEFAULT_TUNE_SHARE = 0.05  # development setting for a single local total
 
 
 @dataclass(frozen=True)
@@ -35,10 +36,8 @@ class Budgets:
     """Four independent accounts B_part, B_exec, B_tune, B_audit with explicit units.
 
     ``units`` maps each account to a unit label. Accounts with different units are never summed.
-    ``pools`` adds same-unit total caps. When only a total is given (``total``) for a set of
-    same-unit accounts, ``reserve_shares`` fixes the pre-declared shares reserved for tune/audit
-    out of the total; unused reserved shares are released to exec at freeze time according to
-    ``release_rule`` (only "at_freeze" is implemented: reserved shares are never borrowed by exec).
+    Explicit caps are independent. Only from_total reserves a releasable share for
+    additional calibration requests. The original contract stays frozen on release.
     """
 
     part: float = 0.0
@@ -52,6 +51,7 @@ class Budgets:
         ("audit", "gpu_s"),
     )
     pools: tuple[Pool, ...] = ()
+    release_unused_tune: bool = False
 
     def __post_init__(self):
         for acc in ACCOUNTS:
@@ -64,6 +64,10 @@ class Budgets:
         for p in self.pools:
             if len({u[a] for a in p.accounts}) != 1:
                 raise ValueError(f"pool {p.name} mixes units; convert explicitly before pooling")
+        if self.release_unused_tune and not any(
+            {"exec", "tune"} <= set(p.accounts) and isfinite(p.cap) for p in self.pools
+        ):
+            raise ValueError("releasing tune requires a shared finite exec/tune pool")
 
     def cap(self, account: str) -> float:
         return float(getattr(self, account))
@@ -76,7 +80,7 @@ class Budgets:
         cls,
         total: float,
         *,
-        tune_share: float = 0.0,
+        tune_share: float = DEFAULT_TUNE_SHARE,
         audit_share: float = 0.0,
         part_share: float = 0.0,
         unit: str = "gpu_s",
@@ -85,8 +89,10 @@ class Budgets:
 
         exec receives the remainder; the pool enforces the shared total.
         """
+        if not isfinite(total) or total < 0:
+            raise ValueError("total must be finite and non-negative")
         shares = tune_share + audit_share + part_share
-        if not 0 <= shares <= 1:
+        if not 0 <= shares <= 1 or min(tune_share, audit_share, part_share) < 0:
             raise ValueError("shares must sum to [0, 1]")
         return cls(
             part=total * part_share,
@@ -95,6 +101,7 @@ class Budgets:
             audit=total * audit_share,
             units=tuple((a, unit) for a in ACCOUNTS),
             pools=(Pool("total", ACCOUNTS, total),),
+            release_unused_tune=tune_share > 0,
         )
 
 

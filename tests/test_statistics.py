@@ -67,6 +67,16 @@ def test_paired_bootstrap_and_multiple_tests():
 
 def test_dependency_direction():
     root = Path(__file__).resolve().parents[1] / "system"
+    # V2 reuses only the infrastructure interfaces listed in system/v2/README.md.
+    # Keep the legacy policy, runner and evaluation modules out of V2.
+    shared_interfaces = {
+        ("system.v2.api", "system.hardware_cost"): "HardwareCostSurface",
+        ("system.v2.api", "system.layer2.backends.replay"): "ReplayBackend",
+        ("system.v2.api", "system.layer2.backends.wave_replay"): "WaveSurfaceReplayBackend",
+        ("system.v2.catalog_build", "system.layer2.acquisition.snapshot"): "Snapshot",
+        ("system.v2.data", "system.layer2.acquisition.snapshot"): "Snapshot",
+        ("system.v2.certify", "system.layer3.certification"): "count_interval",
+    }
     for file in root.rglob("*.py"):
         module = "system." + ".".join(file.relative_to(root).with_suffix("").parts)
         for node in ast.walk(ast.parse(file.read_text())):
@@ -76,13 +86,21 @@ def test_dependency_direction():
                 path = node.module or ""
                 if node.level:
                     path = ".".join(module.split(".")[: -node.level] + [path])
-                names = [path]
+                names = (
+                    [f"{path.rstrip('.')}.{n.name}" for n in node.names]
+                    if path.rstrip(".") == "system"
+                    else [path]
+                )
             else:
                 continue
             for name in names:
                 assert name.split(".")[0] != "eval"
+                if (module, name) in shared_interfaces:
+                    assert isinstance(node, ast.ImportFrom)
+                    assert [n.name for n in node.names] == [shared_interfaces[module, name]]
+                    continue
                 # Only the command-line entry may delegate to the layer 2 collector.
                 if module == "system.acquisition" and name == "system.layer2.acquisition.engine":
                     continue
                 if name.startswith("system.") and module != "system.runner":
-                    assert name.split(".")[1] in {module.split(".")[1], "contracts"}
+                    assert name.split(".")[1] in {module.split(".")[1], "contracts"}, (module, name)

@@ -35,7 +35,8 @@ class Mechanisms:
     mu: bool = True  # quota substitute value μ in valuation (admission always honors K)
     rewave: bool = True  # per-wave re-estimation; False freezes the first execution plan
     direction: bool = True
-    calibration: bool = True  # MAP refresh (needs B_tune > 0)
+    calibration: bool = True  # local MAP from eligible paid pairs and optional extra anchors
+    reuse_exec_pairs: bool = True
     probe_alpha: float = 0.05  # cumulative extra-probe cap as a share of B_exec; 0 disables
     struct_exit: bool = True
     exploration: bool = True
@@ -60,6 +61,7 @@ class Params:
     direction_z: float = 1.2816
     single_proxy: str = "bm25"
     anchor_batch: int = 4
+    reuse_min_pairs: int = 4
     max_waves: int = 100000
     scan_lookahead: int = 64
     group_window: int = 32  # frozen groups inspected per (bucket, structure) and wave

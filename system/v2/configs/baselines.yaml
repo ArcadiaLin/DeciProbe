@@ -17,7 +17,9 @@
 #   --set mechanisms.adaptive_init_tier=false --set mechanisms.init_tier=tdec_0p8b
 #   --set params.batch.adaptive=false     fixed wave size params.batch.fixed
 #   --set params.tail_guard=false
-#   --set mechanisms.calibration=false    no MAP refresh even with B_tune
+#   --set mechanisms.calibration=false    frozen mapping, no new tuning purchases
+#   --set mechanisms.reuse_exec_pairs=false  use only dedicated calibration anchors
+#   --set query.budgets.tune_share=0      reuse only (total-budget optimizer.yaml)
 #   --set mechanisms.probe_alpha=0        no extra paid structure probes
 #   --set mechanisms.direction=false      random scan order inside buckets
 

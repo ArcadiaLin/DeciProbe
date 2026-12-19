@@ -263,7 +263,8 @@ def test_tuning_budget_is_separate_and_capped():
     assert r.stats["map_fits"]
     assert audit_result(r.to_json(), b).ok
     _, r0 = run(b, cat, contract(budgets=Budgets(exec=40.0, tune=0.0)), mech=Mechanisms(groups=()))
-    assert r0.ledger["tune"]["settled"] == 0 and not r0.stats["map_fits"]
+    assert r0.ledger["tune"]["settled"] == 0 and "anchor" not in r0.by_purpose
+    assert all(fit["n_tune"] == 0 for fit in r0.stats["map_fits"].values())
 
 
 # ---------------------------------------------------------------- feature isolation (paid view)

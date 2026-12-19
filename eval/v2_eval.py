@@ -13,6 +13,7 @@ from math import inf
 from pathlib import Path
 
 from system.layer2.acquisition.snapshot import Snapshot
+from system.v2.trace import settled_by_unit
 
 from .loaders import ROOT, manifest
 
@@ -69,12 +70,14 @@ def evaluate_result(result, task: str, split: str = "test", *, ref_labels=None, 
     gold = gold if gold is not None else gold_labels(task, split)
     w = (q["r_tp"], q["l_fp"], q["l_fn"])
     returned = doc["returned"]
+    costs = settled_by_unit(doc["ledger"], q["budgets"])
     out = {
         "reference": score(returned, ref_labels, K, *w),
         "gold": score(returned, gold, K, *w) if gold else None,
         "n_returned": len(returned),
         "exec_cost": doc["ledger"]["exec"]["settled"],
-        "total_cost": sum(v["settled"] for v in doc["ledger"].values()),
+        "cost_by_unit": costs,
+        "total_cost": next(iter(costs.values())) if len(costs) == 1 else None,
         "stop_reason": doc["stop_reason"],
     }
     return out

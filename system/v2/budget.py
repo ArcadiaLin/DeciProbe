@@ -10,7 +10,7 @@ over settled + in-flight + committed + new extra entries.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import fsum, inf, isfinite
 
 from .contract import ACCOUNTS, Budgets
@@ -92,7 +92,22 @@ class Ledger:
     def extra_used(self) -> float:
         return fsum(e.amount for e in self.entries.values() if e.extra)
 
+    def release_tune(self) -> float:
+        """One-way transfer of unused auto-reserved funds, never independent caps."""
+        b = self.budgets
+        if not b.release_unused_tune:
+            return 0.0
+        amount = b.tune - self.used("tune")
+        if amount <= 1e-12:
+            return 0.0
+        self.budgets = replace(
+            b, exec=b.exec + amount, tune=self.used("tune"), release_unused_tune=False
+        )
+        return amount
+
     def total_settled(self, unit: str | None = None) -> float:
+        if unit is None and len({self.budgets.unit(a) for a in ACCOUNTS}) > 1:
+            raise ValueError("specify a unit for a mixed-unit ledger")
         return fsum(
             self._tot[a, "settled"]
             for a in ACCOUNTS

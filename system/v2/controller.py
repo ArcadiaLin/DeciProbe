@@ -22,7 +22,7 @@ import numpy as np
 from ..contracts import ActionSpec, group_required_paid_features
 from .batching import TailGuard
 from .budget import Ledger
-from .calibration import AnchorSelector, map_fit
+from .calibration import AnchorSelector, map_fit, segment_of
 from .catalog import Catalog
 from .config import Mechanisms, Params, to_dict
 from .contract import QueryContract
@@ -85,8 +85,11 @@ class Engine:
             raise ValueError("no executable tier")
         self.ref = contract.reference
         cref = catalog.reference
-        if (cref.get("tier"), float(cref.get("threshold", 0.5))) != (self.ref.tier, float(self.ref.threshold)) or (
-            cref.get("protocol") not in (None, "", self.ref.protocol)
+        if (
+            cref.get("tie_rule", "ge") != self.ref.tie_rule
+            or cref.get("tier") != self.ref.tier
+            or float(cref.get("threshold", 0.5)) != self.ref.threshold
+            or cref.get("protocol") not in (None, "", self.ref.protocol)
         ):
             raise ValueError(f"catalog reference {cref} does not match the query reference protocol {self.ref.key}")
         fees = getattr(vault, "fees", {}) if vault is not None else {}
@@ -132,7 +135,8 @@ class Engine:
             if t == self.ref.tier and self.costs.dispatchable(a)
         ]
         self._min_ref_cost = min(ref_costs) if ref_costs else inf
-        self._ref_cids: set[str] = set()
+        # (bucket, lower tier) -> candidate -> (frozen logit, reference decision, source)
+        self._pairs: dict[tuple[str, str], dict[str, tuple[float, int, str]]] = defaultdict(dict)
         self._prev_returned: set[str] = set()
         self.set_partition(Scheme("single"), {"all": list(self.cands)})
         self.cpu += time.process_time() - t0
@@ -379,12 +383,22 @@ class Engine:
         while self.wave < self.P.max_waves:
             self.wave += 1
             rec = {"wave": self.wave}
+            if not self._can_buy_anchors():
+                self._release_tune(rec, "disabled_or_below_minimum")
             self.refresh_bucket_stats()
             obligations = self._obligation_requests()
             prop = self.policy.propose(self, rec)
-            anchors = self._anchor_requests(rec) if self._tuning_enabled() else []
+            # Fit only after the initial sample has been assigned to its final buckets.
+            finished = prop.stop in ("floor_reached", "quota_filled")
+            anchors = []
+            if not finished and rec.get("phase") != "explore" and self._can_buy_anchors():
+                anchors = self._anchor_requests(rec)
             dispatched = self._reserve(obligations, prop, anchors, rec)
             if not dispatched:
+                if not finished and self._release_tune(rec, "no_dispatch"):
+                    rec["policy"] = prop.diag
+                    self.waves.append(rec)
+                    continue  # replan once with the released execution balance
                 pending = [k for k in self.obligations]
                 self.stop_reason = prop.stop or ("unaffordable_obligations" if pending else "no_affordable_action")
                 rec["stop"] = self.stop_reason
@@ -412,22 +426,41 @@ class Engine:
         return out
 
     # ------------------------------------------------------------------ tuning anchors
-    def _tuning_enabled(self) -> bool:
+    def _release_tune(self, rec, reason: str) -> bool:
+        amount = self.ledger.release_tune()
+        if not amount:
+            return False
+        rec["tune_release"] = {"amount": amount, "reason": reason}
+        self.stats["tune_released"] += amount
+        return True
+
+    def _can_buy_anchors(self) -> bool:
         # local reference anchors are priced in the execution unit; a differently priced (e.g.
         # money) calibration service needs the external adapter (extensions.PricedExternalOracle)
-        b = self.contract.budgets
-        return self.m.calibration and b.tune > 0 and self.has_reference and b.unit("tune") == b.unit("exec")
+        b = self.ledger.budgets
+        return (
+            self.m.calibration
+            and self.has_reference
+            and self.P.anchor_batch > 0
+            and b.tune > 0
+            and b.unit("tune") == b.unit("exec")
+            and self.ledger.available("tune") >= self._min_ref_cost - 1e-12
+            and any(t != self.ref.tier and t in self.catalog.map_prior for t in self.tiers)
+        )
 
     def _anchor_requests(self, rec) -> list[Request]:
-        if self.ledger.available("tune") < self._min_ref_cost - 1e-12:
-            return []
         pools: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
         for (b, t), cids in self.store.support.items():
-            if t == self.ref.tier:
+            if t == self.ref.tier or t not in self.catalog.map_prior:
                 continue
             for c in cids:
                 it = self.store.items[c]
-                if it.status != "judged" or self.ref.tier in it.ev or it.inflight or (self.ref.tier, c) not in self.point:
+                ref_action = self.point.get((self.ref.tier, c))
+                if (
+                    it.status != "judged" or self.ref.tier in it.ev or it.inflight
+                    or ref_action is None or ref_action.key in self.dispatched
+                    or not self.costs.dispatchable(ref_action)
+                ):
                     continue
                 pools[b][t].append((c, it.z0))
         picks = self.anchor_selector.select({b: dict(v) for b, v in pools.items()})
@@ -438,21 +471,44 @@ class Engine:
         rec["anchor_candidates"] = sum(len(v) for tiers in pools.values() for v in tiers.values())
         return out
 
-    def _refresh_map(self, touched: set[tuple[str, str]], rec) -> None:
-        """Refit θ_b for (bucket, tier) pairs that received new reference anchors."""
-        fits = []
-        for b, t in sorted(touched):
+    def _collect_pairs(self, cid: str, tier: str, touched: set) -> None:
+        """Index only settled, valid pairs, regardless of observation order."""
+        it = self.store.items[cid]
+        if self.ref.tier not in it.ev:
+            return
+        q, key, _ = it.ev[self.ref.tier]
+        source = self.ledger.entries[key].account
+        if source == "exec" and not self.m.reuse_exec_pairs:
+            return
+        lower_tiers = it.ev if tier == self.ref.tier else (tier,)
+        for t in lower_tiers:
             if t == self.ref.tier or t not in self.catalog.map_prior:
                 continue
-            zs, ys = [], []
-            a, bb = self.catalog.platt_ab(t)
-            for c in sorted(self._ref_cids):
-                it = self.store.items[c]
-                if it.bucket == b and t in it.ev and self.ref.tier in it.ev:
-                    zs.append(logit(platt(it.ev[t][0], a, bb)))
-                    ys.append(self.ref.decide(it.ev[self.ref.tier][0]))
-            if not zs:
+            pair = (it.bucket, t)
+            z = logit(platt(it.ev[t][0], *self.catalog.platt_ab(t)))
+            self._pairs[pair][cid] = (z, self.ref.decide(q), source)
+            touched.add(pair)
+
+    def _refresh_map(self, touched: set[tuple[str, str]], rec) -> None:
+        """Screen policy-selected pairs separately from stratified paid anchors."""
+        fits = []
+        for b, t in sorted(touched):
+            pairs = self._pairs[b, t]
+            segments = [0] * 4
+            for z, _, source in pairs.values():
+                if source == "exec":
+                    segments[segment_of(z, self.anchor_selector.z_star)] += 1
+            reuse = (
+                sum(segments) >= self.P.reuse_min_pairs and any(segments[:2]) and any(segments[2:])
+            )
+            n_exec = sum(segments) if reuse else 0
+            n_tune = len(pairs) - sum(segments)
+            info = {"bucket": b, "tier": t, "exec_segments": segments, "n_exec": n_exec, "n_tune": n_tune}
+            rec.setdefault("map_coverage", []).append(info)
+            if n_exec + n_tune == self.map_fits.get((b, t), {}).get("n", 0):
                 continue
+            rows = [pairs[c] for c in sorted(pairs) if reuse or pairs[c][2] == "tune"]
+            zs, ys, _ = zip(*rows)
             m, cov = self.catalog.map_prior[t]
             fit = map_fit(np.array(zs), np.array(ys), m, cov)
             self.map_version += 1
@@ -460,13 +516,14 @@ class Engine:
             for cid, old, new in changed:
                 self._on_p_change(cid, old, new)
             self.map_fits[b, t] = {
+                **info,
                 "theta": fit.theta,
                 "hessian": fit.hessian,
                 "n": fit.n,
                 "interior": fit.interior,
                 "version": self.map_version,
             }
-            fits.append({"bucket": b, "tier": t, "theta": fit.theta, "n": fit.n, "version": self.map_version, "changed": len(changed)})
+            fits.append({**info, "theta": fit.theta, "n": fit.n, "version": self.map_version, "changed": len(changed)})
         if fits:
             rec["calibration"] = fits
 
@@ -604,8 +661,8 @@ class Engine:
                     it = self.store.items[cid]
                     if it.status == "unjudged" and not it.ev:
                         self._return_to_pool(cid)
-                elif a.tier == self.ref.tier:
-                    self._ref_cids.add(cid)
+                elif self.m.calibration:
+                    self._collect_pairs(cid, a.tier, touched_map)
                 updates.append({"cid": cid, "tier": a.tier, "key": a.key, "purpose": r.purpose, "p_before": before, "p_after": after})
                 self._on_p_change(cid, before, after, purpose=r.purpose)
                 if r.purpose == "verify" and r.commit_key in self.obligations:
@@ -615,11 +672,6 @@ class Engine:
                     ob["members"] = [c for c in ob["members"] if self.store.needs_tier(c, ob["tier"])]
                     if not ob["members"]:
                         self._finish_obligation(r.commit_key)
-                if r.purpose == "anchor" or (self.ref.tier == a.tier and before is not None):
-                    it = self.store.items[cid]
-                    for t in it.ev:
-                        if t != self.ref.tier:
-                            touched_map.add((it.bucket, t))
             elif a.kind == "S4":
                 self.entity_scores[a.tier, a.entity_key] = res.probs
             elif a.kind in ("S1", "S2"):
@@ -631,7 +683,7 @@ class Engine:
                     new_obl += o_
         self.tail.observe(pred_total, act_total)
         self._resolve_probes(rec)
-        if touched_map and self._tuning_enabled():
+        if touched_map:
             self._refresh_map(touched_map, rec)
         ret = self.store.returned()
         prev = self._prev_returned
@@ -701,13 +753,15 @@ class Engine:
                     B.random_ids.add(cid)
             else:
                 B.sample_sum += after - before
-        elif purpose in ("scan", "verify"):
-            if before is None:
-                B.scanned_n += 1
-                B.scanned_sum += after
-                B.recent.append(after)
-            else:
-                B.scanned_sum += after - before
+        elif cid in B.scanned_p:
+            # MAP and upgrades revise the original scan, never append a new sample.
+            B.scanned_sum += after - B.scanned_p[cid]
+            B.scanned_p[cid] = after
+        elif purpose in ("scan", "verify") and before is None:
+            B.scanned_n += 1
+            B.scanned_sum += after
+            B.recent.append(cid)
+            B.scanned_p[cid] = after
 
     def _struct_online(self, bucket: str, skey) -> StructOnline:
         B = self.buckets[bucket]

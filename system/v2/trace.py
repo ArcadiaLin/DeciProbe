@@ -16,6 +16,15 @@ from pathlib import Path
 import numpy as np
 
 
+def settled_by_unit(ledger: dict, budgets: dict) -> dict[str, float]:
+    units = dict(budgets["units"])
+    costs = {}
+    for account, balance in ledger.items():
+        unit = units[account]
+        costs[unit] = costs.get(unit, 0.0) + balance["settled"]
+    return costs
+
+
 def _clean(x):
     if isinstance(x, np.ndarray):
         x = x.tolist()
@@ -60,8 +69,13 @@ class RunResult:
         return self.ledger["exec"]["settled"]
 
     @property
-    def total_cost(self) -> float:
-        return sum(v["settled"] for v in self.ledger.values())
+    def cost_by_unit(self) -> dict[str, float]:
+        return settled_by_unit(self.ledger, self.config["contract"]["budgets"])
+
+    @property
+    def total_cost(self) -> float | None:
+        costs = self.cost_by_unit
+        return next(iter(costs.values())) if len(costs) == 1 else None
 
     def to_json(self) -> dict:
         return _clean(

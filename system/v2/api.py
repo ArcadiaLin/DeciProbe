@@ -26,7 +26,7 @@ from .batching import BatchParams
 from .catalog import Catalog
 from .catalog_build import build_catalog
 from .config import Mechanisms, Params, mechanisms_from, params_from, static_pointwise, to_dict
-from .contract import Budgets, Pool, QueryContract, ReferenceProtocol
+from .contract import ACCOUNTS, DEFAULT_TUNE_SHARE, Budgets, Pool, QueryContract, ReferenceProtocol
 from .controller import Engine
 from .costs import CostModel
 from .data import EXT8, TaskData, guard_sealed, load_bucket_specs, load_features, load_task
@@ -89,30 +89,52 @@ def contract_from(q: dict, data: TaskData, cost_model: CostModel) -> QueryContra
     w = q.get("weights", {})
     ref = ReferenceProtocol(**q.get("reference", {}))
     b = dict(q.get("budgets", {}))
-    base = None
+    bases = {}
 
     def resolve(v):
-        nonlocal base
         if v is None:
             return inf
         if isinstance(v, dict):
-            if base is None:
-                base = full_scan_cost(data, v.get("tier", "tdec_0p8b"), cost_model)
-            return float(v["mult"]) * base
+            tier = v.get("tier", "tdec_0p8b")
+            if tier not in bases:
+                bases[tier] = full_scan_cost(data, tier, cost_model)
+            return float(v["mult"]) * bases[tier]
         return float(v)
 
     total = b.pop("total", None)
-    pools = []
-    if total is not None:
-        pools.append(Pool("total", tuple(b.pop("total_accounts", ("part", "exec", "tune", "audit"))), resolve(total)))
-    budgets = Budgets(
-        part=resolve(b.get("part", 0.0)),
-        exec=resolve(b.get("exec")),
-        tune=resolve(b.get("tune", 0.0)),
-        audit=resolve(b.get("audit", 0.0)),
-        units=tuple((k, v) for k, v in {**{a: "gpu_s" for a in ("part", "exec", "tune", "audit")}, **b.get("units", {})}.items()),
-        pools=tuple(pools),
-    )
+    units = dict.fromkeys(ACCOUNTS, "gpu_s") | b.get("units", {})
+    auto = total is not None and not {"exec", "tune", "total_accounts"}.intersection(b)
+    if "tune_share" in b and not auto:
+        raise ValueError("tune_share requires total without exec, tune or total_accounts")
+    if auto:
+        cap = resolve(total)
+        if set(units) != set(ACCOUNTS) or set(units.values()) != {"gpu_s"}:
+            raise ValueError("automatic tune_share requires a local gpu_s total")
+        part, audit = resolve(b.get("part", 0.0)), resolve(b.get("audit", 0.0))
+        if not (0 <= part <= cap and 0 <= audit <= cap):
+            raise ValueError("part and audit must fit the total")
+        budgets = Budgets.from_total(
+            cap,
+            tune_share=float(b.get("tune_share", DEFAULT_TUNE_SHARE)),
+            part_share=part / cap if cap else 0.0,
+            audit_share=audit / cap if cap else 0.0,
+        )
+    else:
+        pools = ()
+        if total is not None:
+            pools = (Pool("total", tuple(b.get("total_accounts", ACCOUNTS)), resolve(total)),)
+        exec_cap = resolve(b.get("exec"))
+        if pools and "exec" in pools[0].accounts:
+            # Keep the probe limit and dual-constraint mode finite with total + tune.
+            exec_cap = min(exec_cap, pools[0].cap)
+        budgets = Budgets(
+            part=resolve(b.get("part", 0.0)),
+            exec=exec_cap,
+            tune=resolve(b.get("tune", 0.0)),
+            audit=resolve(b.get("audit", 0.0)),
+            units=tuple(units.items()),
+            pools=pools,
+        )
     return QueryContract(
         op=q.get("op", data.op),
         limit=q.get("limit"),

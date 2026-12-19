@@ -117,7 +117,8 @@ class Bucket:
     sample_sum: float = 0.0
     direction: int = 1
     rho: float = 0.0
-    recent: deque = field(default_factory=lambda: deque(maxlen=64))
+    recent: deque = field(default_factory=lambda: deque(maxlen=64))  # directed scan IDs
+    scanned_p: dict[str, float] = field(default_factory=dict)
     scanned_sum: float = 0.0
     scanned_n: int = 0
     cost_sum: dict[str, float] = field(default_factory=dict)
@@ -165,7 +166,7 @@ class Bucket:
         if not self.recent or self.random_order:
             return pi_rem
         r = len(self.recent)
-        pi_recent = sum(self.recent) / r
+        pi_recent = sum(self.scanned_p[c] for c in self.recent) / r
         return (kappa_local * pi_rem + r * pi_recent) / (kappa_local + r)
 
 

@@ -100,7 +100,17 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
 
     # 2. ledgers -------------------------------------------------------------------------------
     led = doc["ledger"]
+    releases = [w["tune_release"]["amount"] for w in doc["waves"] if "tune_release" in w]
+    if len(releases) > 1 or (releases and (
+        not budgets.get("release_unused_tune") or not 0 < releases[0] <= _num(budgets["tune"])
+    )):
+        fails.append("invalid tune release")
+    released = sum(releases)
+    checks["tune_released"] = released
     for acc, v in led.items():
+        delta = {"exec": released, "tune": -released}.get(acc, 0.0)
+        if not isclose(_num(v["cap"]), _num(budgets[acc]) + delta, abs_tol=1e-9):
+            fails.append(f"cap mismatch {acc}")
         if not isclose(v["settled"], per_account.get(acc, 0.0), rel_tol=1e-9, abs_tol=1e-9) and acc in ("exec", "tune", "audit"):
             fails.append(f"ledger mismatch {acc}: {v['settled']} vs {per_account.get(acc, 0.0)}")
         for st in ("inflight", "committed", "new"):

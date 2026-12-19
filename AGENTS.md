@@ -2,56 +2,98 @@
 
 ## Project Context
 
-The project, **semantic query optimization**, studies three-layer physical
-optimization for **Semantic Filter** and two-table **Semantic Join** queries
-(covering both exhaustive and `LIMIT K` queries) within a closed execution space
-built on **Decision Model (DM) primitives** (`noul`, `choice`, `score`) and
-lightweight preprocessing. The primary objective is to maximize the expected
-final-result utility under a hard resource budget (`Cost <= B`), accounting for
-all execution, materialization, property-verification, calibration, audit,
-fallback, and repair work in measured GPU wall-clock seconds.
+This project studies physical optimization of **Semantic Filter** and **Semantic
+Join** over a fixed candidate domain, for exhaustive queries and `LIMIT K`.
+Join covers ordinary two-table pairs. Self-joins are a special case. Maximize
+expected final-result utility under the query's resource caps, or minimize
+cost subject to a utility floor. `LIMIT K` allows up to K results.
 
-Rather than a flat catalog of standalone physical operators, execution is
-organized around a shared `Catalog` and three layers:
-- **Layer 1 (Evidence Representation & Candidate Partitioning)**: constructs
-  evidence views (`RawText`, `ShortText`, `ScoreVec`, `Resolved`) and
-  full-coverage candidate partitions.
-- **Layer 2 (Judgment Execution)**: statelessly executes a batch using a chosen
-  judgment structure and DM tier, returning structured observations, provenance
-  dependencies, residuals, and measured costs.
-- **Layer 3 (Runtime Control)**: stateful wave-based controller managing
-  routing/escalation, relation closure, budget/quota accounting, admission,
-  value-of-information (VOI) verification, calibration, circuit breaking,
-  stopping, and optional selective quality certification.
+- Start with `paper/method-narrative-draft.md` for the research claims,
+  comparisons and evidence. Use `paper/优化器系统描述.md` for the formal
+  contract, formulas, assumptions and scope of each mechanism.
+- Develop the current optimizer in `system/v2/`. Read `system/v2/README.md`
+  for the implementation map, approximations and known limits. Check actual
+  defaults in `system/v2/configs/` and code. Call out discrepancies explicitly.
+- Keep historical reproduction on the corresponding frozen code, configs and
+  snapshots. The original runner and `system/layer3/vnext.py` support earlier
+  experiments. Reuse shared acquisition, backends and cost infrastructure.
+- Distinguish proposed designs, implemented behavior, CPU replay evidence and
+  measured live results. `experiments/v2-smoke/README.md` records development
+  checks. Trace audits check consistency. Comparative experiments measure gains.
 
-For each candidate mechanism, establish its layer interface, `Catalog`
-preconditions, advantage regions, and failure boundaries relative to the static
-pointwise DM baseline—and verify whether those regions can be identified from
-observable or paid-probe information with net gain after accounting for
-verification and misadmission costs. Respect the architecture invariants: full
-candidate coverage, full cost accounting, evidence provenance isolation,
-traceable precondition admission, and no online access to ground-truth labels.
+## V2 Execution and Evidence
 
-Keep the roles of the research elements explicit:
-- Models, primitive interfaces, and their capabilities are given external
-  conditions (DM tiers `T-Decision-1-{0.8B,2B,4B,9B}` for optimization; Causal LLMs
-  only as external references in premise validation).
-- Calibrated judgment probabilities, conditional error distributions and
-  correlations, group open rates, fallback rates, and measured GPU wall-clock
-  costs are statistics to measure or estimate.
-- View selection, partitioning, judgment structure, model tiering, escalation,
-  verification, stopping, and optional certification are optimization variables.
-- Final-result utility, error loss, budget feasibility, and optional
-  certification risk define the objectives and constraints; local prediction
-  accuracy alone is not the optimization goal.
+1. **Layer 1** provides evidence views and full-coverage partitions. Keep the
+   single-partition option. Estimate selectivity and scan direction from
+   permitted priors and paid observations. Unlock paid features only for the
+   sampled candidates until the full materialization balance is paid. Apply
+   the same visibility rule to groups derived from those features.
+2. **Layer 2** executes stateless Decision Model (DM) requests. Compare direct
+   row/pair judgment (`noul`, S0) with same-tier existence reduction (`noul`, S1)
+   and unique witness reduction (`choice`, S2). Preserve distributions, member
+   order, dependencies, residuals and costs. A witness requires same-tier
+   direct confirmation before return. Closing a group preserves prior direct
+   judgments for its members.
+3. **Layer 3** uses a frozen Catalog and query-local evidence to compare scan,
+   reduction and noisy upgrade plans across partitions. Revalue by wave,
+   reserve before dispatch, settle actual usage, track verification obligations
+   and recompute the result set. For finite K, account for displacement and
+   shared slots. Document the approximations in action valuation and allocation.
 
-The research direction is established; particular model formulations,
-calibration/certification designs, and scheduling policies remain subject to
-validation. Start with `paper/method-narrative-draft.md` as the primary entry
-point for the research narrative, architecture, candidate mechanisms, and
-experimental plan; consult documents under `docs/designs/` and experiment
-records as supporting references when needed. Distinguish design hypotheses,
-agreed decisions, and measured findings.
+Evaluate physical plan alternatives, marginal result-set value and net online
+gains separately. Structural probes, cost prediction,
+local MAP calibration and batching support these claims. Entity scoring
+(`score`, S4) and post-freeze certification are optional extensions. Short
+views (S3) were dropped. Relation closure belongs to the historical prototype.
+
+### Reference and data isolation
+
+- Fix one reference protocol per comparison (default 9B direct judgment).
+  Record checkpoint, input identity, prompt, readout, threshold and tie rule.
+  Cache the first valid decision within its scope. Failure is unresolved.
+  Use the same-tier direct plan to isolate structural effects. Assess fidelity
+  to the reference and external-label quality separately, per task.
+- `system/` must never import `eval/`. Online policies see only allowed inputs,
+  the frozen Catalog and observations paid for in that run. Keep undispatched
+  scores, external answers and hindsight plans inaccessible. Build priors on
+  the authorized calibration split. Keep updates local until a separately
+  versioned Catalog is built. Evaluate frozen outputs in `eval/v2_eval.py`.
+- Support budgets, an absolute utility floor or relative reference tolerance,
+  and joint constraints. Compute realized relative utility by paired result-set
+  difference so the common unknown-positive term cancels. Separate predicted
+  feasibility from realized outcomes. Keep failures, unfulfilled obligations,
+  infeasible plans, overspend and stop reasons in reports.
+
+### Resource accounting
+
+| Account | Charge |
+|---|---|
+| `B_part` | Paid feature and reusable view materialization, including abandoned samples |
+| `B_exec` | Initial exploration, scans, structure probes, reductions, upgrades, verification, repair and predicate-specific scoring |
+| `B_tune` | Extra reference purchases for local MAP updates, independent or reserved within a local total |
+| `B_audit` | Optional selective certification after the result is frozen, default zero |
+
+- Extra paired structure probes compete within `B_exec`. The internal cap
+  `probe_alpha` limits incremental probe cost without setting aside a fifth
+  budget. Reuse ordinary execution evidence. Charge each call once to its
+  initiating purpose, including actual costs of failed calls.
+- Start from frozen Platt mappings. By default, reuse eligible execution
+  pairs for bucket/tier MAP after checking sample count and score coverage.
+  Zero tuning funds block new purchases only. Use `calibration: false` for
+  frozen-only runs. Sample extra anchors across score bands including rejected
+  items. Audit sampling follows its own design.
+  Reuse compatible observations with provenance. Certification must leave the
+  frozen result unchanged. Run independent trace checks regardless of audit
+  budget (`system.v2.audit.audit_result`).
+- With only a local total, reserve a configurable `tune_share` and release
+  unused tuning funds to execution under the declared rule. Explicit caps
+  remain independent. Compare allocations at fixed total cost separately
+  from results obtained with additional tuning resources.
+- Enforce each cap and any declared same-unit pool. Keep GPU-seconds, money
+  and anchor counts separate unless an exchange rule was fixed in advance.
+  Report CPU scheduling and end-to-end latency separately. Distinguish
+  static replay, batch-dependent cost-surface replay and live measurements.
+  Separate offline acquisition costs from each policy's simulated spend.
 
 ## Working Principles for Agents
 
@@ -73,21 +115,18 @@ agreed decisions, and measured findings.
 
 ## Model Resources and Exploration
 
-Within the current research scope, optimizer execution uses local **Decision
-Model (DM)** tiers (`T-Decision-1-{0.8B,2B,4B,9B}`) together with lightweight CPU
-rules or proxy scorers. **Causal LLMs do not enter the optimizer's candidate
-space** (nor are generative LLMs used to rewrite text in Layer 1); Causal LLMs
-are used only as external reference baselines in premise validation (Experiment
-1). Mechanisms depending on cloud-only interfaces or retired models are excluded
-from the main architecture.
+The local execution pool uses `T-Decision-1-{0.8B,2B,4B,9B}` with lightweight
+CPU rules and proxy scorers. Keep generative LLMs out of plan selection and
+text rewriting. Causal LLM comparisons belong to external premise validation.
 
-- **Local models**: Models available under `/srv/models` (with local serving
-  setups under `infra/`). Inspect the actual inventory and supported interfaces
-  before choosing a serving setup.
-- **Online / external reference models**: If an authorized comparison or
-  external-reference task requires an online API (e.g., via configured `.env`
-  keys), keep it strictly separated from the closed DM optimizer pool and
-  explicitly mark it as exploratory or external reference.
+- **Local models**: Inspect the inventory under `/srv/models` and serving
+  setup under `infra/` before choosing a backend.
+- **External services**: Use APIs only for an authorized external comparison
+  or separately budgeted calibration study. Keep credentials private and
+  external models outside the execution pool. If the calibration signal
+  differs from the reference, validate its mapping on independent paired
+  data or define a separate reference experiment. Never substitute it
+  directly for a reference judgment or certificate.
 - **Autonomy**: Within the authorized task, model pool, and budget, choose and
   combine permitted DM tiers, primitives (`noul`, `choice`, `score`), and
   lightweight preprocessing without requesting permission for routine calls.
@@ -95,8 +134,7 @@ from the main architecture.
   baselines, gold labels, model pools, or budgets. Distinguish exploratory runs
   from formal experiments; agree on changes to frozen configurations before
   applying them. Record model/version, prompts, readout protocol, inference
-  settings, usage, and measured GPU wall-clock costs (including materialization,
-  probing, calibration, audit, fallback, and repair calls).
+  settings, usage and costs in the declared units for every account.
 - **GPU memory cleanup**: After an experiment or temporary exploration completes,
   fails, or is cancelled, release GPU memory occupied by this project's workloads.
   Stop project-owned model-serving containers and GPU processes, including services
@@ -118,7 +156,6 @@ the user has already explicitly authorized without asking for confirmation again
    findings in the reply.
 2. **Update `docs/` only when asked.** Do not add design, discussion, or experiment
    records as incidental cleanup, which may conflict with the user's edits.
-   Initialization only establishes the category directories.
 3. **Focus on one clear task at a time.** Complete the authorized scope without
    expanding the research or starting the next phase on your own.
 4. **Work on `main`.** Commit only when asked. Do not create feature branches for
@@ -134,38 +171,56 @@ the user has already explicitly authorized without asking for confirmation again
 | `docs/designs/operators/` | Historical per-operator design documents (`OP-xx`, now mapped onto the three-layer architecture in `paper/method-narrative-draft.md`) |
 | `docs/experiments/` | Experimental protocols, results, and limitations |
 | `experiments/` | Tracked experiment code, configurations, and analysis scripts |
+| `system/v2/` | Current optimizer, query contracts, policies, CLI, trace checks and configuration examples |
+| `system/acquisition.py`, `system/layer2/` | Acquisition planning, snapshots, shared replay and execution backends |
+| `eval/` | Offline evaluation, external answers and statistics |
+| `tests/v2/`, `tests/` | V2 tests and shared or historical regressions |
 | `infra/` | Local model-serving configurations and runtime infrastructure |
 | `references/` | External material metadata and local copies; see its README |
 | `.agents/skills/` | Single source of truth for project skills |
 | `packages/arxiv2md/` | Standalone HTML-to-Markdown tool used for paper close reading |
 
-Create `system/` or `eval/` when needed; these names do not imply existing
-implementations. Keep external data, models, caches, and run outputs (`data/`,
-`cache/`, `runs/`, etc.) local according to `.gitignore`.
+Keep external data, models, caches, generated snapshots and run outputs local
+according to `.gitignore`. Track source manifests, protocols, configs and code.
 
-## Mechanism Design and Prompt Conventions
+## Workloads, Prompts and Comparisons
 
-- **Prompt structure reference**: Whenever implementing a DM mechanism or writing
-  model prompts, consult `docs/designs/prompt_structure.md` and follow its
-  modular ordering contract (`R/E/U/G`, `P/B/D/O`, `A`) so inputs remain directly
-  comparable with the baseline. Note that `T-Decision-1` introduces
-  bidirectional attention, so prefix KV-cache reuse and shared-prefix prefill
-  do **not** reduce cost; do not rely on prefix caching as a cost-saving
-  assumption.
-- **Three-layer alignment**: Organize new mechanisms by layer (Layer 1 evidence
-  views/partitioning, Layer 2 stateless judgment structures, Layer 3 stateful
-  runtime control) and register their required `Catalog` preconditions and
-  evidence-provenance contracts as specified in `paper/method-narrative-draft.md`.
-  Treat `docs/designs/operators/` as historical `OP-xx` reference material rather
-  than adding flat, cross-layer operator documents by default.
-- **Explicit optimization source vs. baseline**: Every candidate mechanism must
-  state how it saves measured GPU wall-clock seconds relative to the static
-  pointwise DM baseline—strictly through **fewer forward passes** (e.g., group
-  judging, relation closure, early stopping), **shorter inputs** (e.g.,
-  necessary-condition short views, amortized row-level `score` representations),
-  or **smaller DM tiers** (residual escalation)—along with its `Catalog`
-  preconditions, admission/probing cost, evidence-isolation rules, fallback
-  path, and failure boundaries.
+- Consult `docs/designs/experimental-workloads.md`, `workload-matrix.csv`
+  and `workload-audit.md` in the same directory. The 27-predicate workload
+  is a proposal. Verify coverage and availability before scheduling. Existing
+  `external-natural-v1/test` is development data. Keep SemCEB tasks and
+  priors out of the external main analysis. Respect sealed-set access rules
+  and never relabel viewed data as independent confirmation.
+- Use existing source answers or declared deterministic derivations only.
+  Check candidate keys, split units and coverage. Do not generate missing
+  labels or infer negatives from unlisted pairs. Keep incomplete coverage
+  explicit and outside the fully labeled comparison. Limit replays to legal
+  groups. Preserve the distinction between unavailable observations,
+  context overflow and structurally ineligible actions.
+- Before writing prompts or implementing DM mechanisms, read
+  `docs/designs/prompt_structure.md` and `docs/designs/workload-instructions.yaml`.
+  Use the task key to resolve the candidate domain, ordered fields, shared
+  side and predicate. Keep the predicate identical across direct, grouped
+  and fallback requests. Vary predicate and witness wording independently.
+  The instruction YAML is a design and preview registry. Acquisition needs
+  its own task config. Runtime optimizer YAML lives in `system/v2/configs/`.
+- Follow the logical `R/E/U/G → P/B/D/O → A` contract and preserve the frozen
+  renderer's physical layout. Match model, tokenizer, protocol, options,
+  ordered inputs and request fingerprints before reusing observations.
+  Plan missing requests with `python -m system.acquisition plan <config>` before
+  collection. Never silently truncate, reorder or splice frozen groups.
+- Explain each mechanism's Catalog preconditions, fallback, failure modes and
+  net value after exploration and verification. Compare shared-side versus
+  member length, fanout, group composition, batch cost and fallback rates.
+  T-Decision-1 uses bidirectional attention. Sharing text inside a request
+  can amortize work. Cross-request prefix caching gives no such saving.
+- Compare against deployable fixed tiers, lexical order, confidence-band
+  and interleaved cascades, and probe-then-freeze. Match query contracts,
+  eligible actions, seeds and resource caps. Separate best searched static
+  and partitioned plans from online performance. Hindsight diagnostics
+  must share query-wide resource caps and quota across partitions.
+  Never concatenate independently optimized bucket results or select
+  plans using test labels online.
 
 ## References and Evidence
 
@@ -178,7 +233,7 @@ implementations. Keep external data, models, caches, and run outputs (`data/`,
   Do not reuse the source project's literature rationale or add its papers by
   default.
 - Keep agent-generated close readings in `references/papers/<citekey>/` until
-  human review determines whether to turn them into notes in `docs/literature/`.
+  human review determines whether to turn them into formal literature notes.
   Do not put unreviewed conclusions in formal documents or BibTeX notes.
 - Read full papers and long literature notes only when the task requires them.
   Record the repository URL and commit when citing code as evidence.
@@ -195,19 +250,23 @@ agent settings, or caches.
 
 ## Environment and Notebooks
 
-There is currently no root Python workspace, shared `.venv`, or lockfile. Do not
-assume the source project's `make setup`, `make verify`, or evaluation harness
-exists here.
+The root project uses Python 3.12+, `pyproject.toml` and `uv.lock`. Run from
+the repository root. Use `uv sync --locked` for the default development
+environment or `uv sync --locked --extra collect` for acquisition dependencies.
+Preserve active extras when syncing. Keep standalone projects in their own
+environments.
 
+- Run `uv run --locked pytest -q tests/v2` for optimizer changes and targeted
+  shared tests for affected paths. Use `uv run --locked pytest -q` for wider
+  regression coverage. Run Ruff checks on changed Python files.
+- Use `uv run --locked python -m system.v2 --help` for CLI entry points.
+  Use fresh output directories and preserve frozen snapshots and traces.
 - `packages/arxiv2md/` is a standalone uv project. The close-reading wrapper
   explicitly locates and runs it. Install uv before use; the first run may
   download dependencies. The default cache is `.arxiv2md_cache/` at the root.
 - The local PDF helper declares its PyMuPDF dependency through PEP 723 and runs
   via `uv run`.
-- If a root uv workspace is introduced, use a shared lockfile and environment,
-  and sync from the root. Syncing from a member directory can remove shared
-  developer tools. Declare development and experiment runtime dependencies
-  separately.
+- Declare development and experiment runtime dependencies separately.
 - Put reproducible workflows in scripts and build entry points. Use notebooks
   to read artifacts, explore, and plot; they must not be the only way to produce
   reported numbers. Every notebook must run from top to bottom on a fresh kernel.

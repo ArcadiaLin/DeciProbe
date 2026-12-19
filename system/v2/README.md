@@ -1,6 +1,6 @@
 # System V2：正式版语义查询优化器
 
-依据 Git 提交 `dda8280` 的[系统描述](../../paper/优化器系统描述.md)（权威公式）、[论文叙事](../../paper/method-narrative-draft.md)与 `docs/designs/` 三篇设计文档实现。V2 与 `system/` 下的历史原型（`runner.py`、`layer3/vnext.py` 等）并存，历史实验的代码与产物不受影响。V2 只复用基础设施：`contracts.py` 的动作与观测类型、`ReplayBackend`、`WaveSurfaceReplayBackend`、实机 `LocalDM`/`BoundedDM`（同一 `execute(actions)` 接口）、快照读取 `Snapshot`、成本曲面 `HardwareCostSurface` 与超几何区间 `count_interval`。
+依据[系统描述](../../paper/优化器系统描述.md)（权威公式）、[论文叙事](../../paper/method-narrative-draft.md)与 `docs/designs/` 设计文档实现。V2 与 `system/` 下的历史原型（`runner.py`、`layer3/vnext.py` 等）并存。复现历史结果请使用对应提交与冻结配置。V2 复用 `contracts.py` 的动作与观测类型、`ReplayBackend`、`WaveSurfaceReplayBackend`、实机 `LocalDM`/`BoundedDM`（同一 `execute(actions)` 接口）、快照读取 `Snapshot`、成本曲面 `HardwareCostSurface` 与超几何区间 `count_interval`。
 
 `system/` 不依赖 `eval/`（有测试强制检查）。控制器只读取查询开始时冻结的 Catalog 与已付费观测；评测标签、未派发动作的输出和事后最优计划只在结果冻结后由 `eval/v2_eval.py` 离线读取。
 
@@ -38,7 +38,7 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 
 ## 2. 配置
 
-[`configs/optimizer.yaml`](configs/optimizer.yaml) 列出全部字段及默认值，[`configs/baselines.yaml`](configs/baselines.yaml) 给出对照策略与消融开关，[`configs/multi_budget.yaml`](configs/multi_budget.yaml) 给出同单位总上限、调优份额与相对参照容限的示例。
+[`configs/optimizer.yaml`](configs/optimizer.yaml) 示范本地总预算分配，[`configs/baselines.yaml`](configs/baselines.yaml) 给出对照策略与消融开关，[`configs/multi_budget.yaml`](configs/multi_budget.yaml) 示范独立调优上限、共享总上限与相对参照容限。
 
 | 段 | 内容 |
 |---|---|
@@ -50,6 +50,24 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 | `params` | 估计器参数（种子、κ、m0 规则、预留方式、批量、尾波护栏等） |
 | `backend` | `wave_surface`（按实际子批大小用硬件曲面结算，可加漂移/残差扰动）或 `replay`（冻结静态费用） |
 | `certification` | 可选的冻结后发证：`{epsilon, delta, seed}`，需 `budgets.audit > 0` 且有限 K |
+
+### 2.1 在线校准与额外采购
+
+默认从冻结 Platt 起步。执行中同一候选取得有效低档和参考档逐项判决后，按分区、低档累计配对。执行配对至少达到 `params.reuse_min_pairs`（开发初值 4），且冻结分数在无名额压力的录取线下方和线上或上方均有样本，才用于本桶本档 MAP。样本由策略选择，覆盖条件不能保证无偏。专门分层购买的有效锚点可独立拟合。映射更新会刷新仍用该档的候选、分区统计和返回集，保留已取得的参考判决。
+
+| 设置 | 行为 |
+|---|---|
+| `budgets: {total: 100}` | 开发默认预留 5 卡秒买锚点，初始执行 95 卡秒。另指定的 `part`、`audit` 从初始执行份额扣除 |
+| `budgets: {total: 100, tune_share: 0}` | 全部给执行，仍复用合格配对 |
+| `budgets: {exec: 100, tune: 5}` | 额外提供 5 卡秒，两个上限独立。只给 `exec` 时不额外采购 |
+| `mechanisms.reuse_exec_pairs: false` | 只用专门采购的锚点更新映射 |
+| `mechanisms.calibration: false` | 保持冻结映射，关闭额外采购和 MAP 更新，已取得的参考判断仍用于个体判决 |
+
+`tune_share` 只适用于本地总额模式，不能与 `exec`、`tune`、`total_accounts` 同时指定。自动份额在采购关闭、低于最低估价或无动作可派发时一次性退回执行，已达标停止时无需再规划。原始契约保留初始上限，`tune_release` 记录释放原因和金额，最终账本列出有效上限。结构试探上限仍按初始执行额度计算。独立限额不退回，异构费用不合并。5% 和 4 对均为开发初值，尚无同总预算最优性结论。
+
+逐波 `map_coverage` 记录执行配对四段计数、进入拟合的执行对数和采购对数。核对 `calibration` 与终局 `stats.map_fits` 可区分直接复核和概率传播。发证默认关闭，按需冻结返回集后只对未知项随机抽样。校准锚点若已在返回集中，按已知项处理。
+
+`RunResult.cost_by_unit` 与离线评测按单位分别汇总实耗。混合单位时 `total_cost` 为 `None`。金额限额不会自动触发外部服务调用，外部校准仍需另行接入并验证协议映射。
 
 ## 3. 模块与三层结构
 
@@ -98,7 +116,7 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 | §1.1 | U(R,Y;K)、g(p)、A、F；配对差只算对称差 | `utility.utility/g/paired_difference` | 已实现 |
 | §1.1 | 统一参考：Y_i = 1[q_ref ≥ 阈值]，取得参考判决时 p_i = Y_i | `contract.ReferenceProtocol`、`state._calibrate` | 已实现（阈值默认 0.5，可配置） |
 | §1.1 | 绝对下限需 E[min(K,M*)]；相对参照差 E[D] = V_K − A·E[min(K,M*)]（参照为参考协议逐项计划） | `utility.expected_min_K_M`、`controller.predicted_utility/floor_gap` | 近似：M* 用独立伯努利 + 桶选择率不确定性的正态近似 |
-| §1.2 | 四项预算、S/I/P/N、同单位池、只给总额时的预留份额、异构单位不相加 | `budget.Ledger`、`contract.Budgets/Pool/from_total` | 已实现；份额释放规则仅实现“不跨科目借用” |
+| §1.2 | 四项预算、S/I/P/N、同单位池、只给总额时的预留份额、异构单位不相加 | `budget.Ledger`、`contract.Budgets/Pool/from_total` | 已实现，自动预留的调优余额可单向退回执行 |
 | §1.2 | 预算 / 效用下限 / 双约束三种口径 | `contract.mode`、`frontier.allocate(need=)` | 已实现：下限模式以达标所需增益求 λ，达标即停止并记录 |
 | §1.3 | 正收益录取、零收益可录、同分按标识；μ_{-i}、τ*_K | `utility.AdmissionIndex`、`tau_K` | 已实现（增量有序结构，不做每波全表排序） |
 | §2.1 | 冻结 Catalog、版本摘要、目录与查询内证据分离 | `catalog.Catalog`、`catalog_build` | 已实现；统计全部以 9B 参考判决为目标，只用 cal 切分模型输出 |
