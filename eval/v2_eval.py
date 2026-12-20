@@ -18,6 +18,7 @@ from system.v2.trace import settled_by_unit
 from system.v2.utility import paired_difference
 
 from .loaders import ROOT, manifest
+from .workload import action_inventory_hash, check_result_context_clean
 
 SNAP = {"test": ROOT / "acquisition" / "external-natural-v1", "cal": ROOT / "acquisition" / "development-v1"}
 
@@ -36,6 +37,8 @@ def reference_labels(
     decide = (lambda p: int(p >= threshold)) if tie_rule == "ge" else (lambda p: int(p > threshold))
     out = {}
     for r in snap.rows(task, [tier]):
+        if r.get("overflow") or r.get("invalid"):
+            continue
         if r["structure"] == "S0" and r["split"] == split and r.get("prob_true") is not None:
             p = float(r["prob_true"])
             if 0 <= p <= 1:
@@ -92,13 +95,49 @@ def _reference_returned(ref_labels: dict[str, int], K: float, l_fp: float) -> li
     return pos + neg[: k_int - len(pos)]
 
 
-def evaluate_result(result, task: str, split: str = "test", *, ref_labels=None, gold=None) -> dict:
+def evaluate_result(
+    result,
+    task: str,
+    split: str = "test",
+    *,
+    ref_labels=None,
+    gold=None,
+    bundle=None,
+    require_clean_context: bool = False,
+) -> dict:
     doc = result.to_json() if hasattr(result, "to_json") else result
     q = doc["config"]["contract"]
     K = inf if q["limit"] is None else q["limit"]
     ref_tier = q["reference"]["tier"]
     thr = q["reference"]["threshold"]
     tie_rule = q["reference"].get("tie_rule", "ge")
+    if require_clean_context and bundle is None:
+        raise ValueError("formal clean-context workload requires the original frozen bundle")
+    if require_clean_context:
+        provenance = doc.get("provenance", {})
+        path = provenance.get("snapshot_dir")
+        if path:
+            guard_sealed(path)
+            snapshot = Snapshot(path)
+            if provenance.get("snapshot") != snapshot.version:
+                raise ValueError("formal clean-context workload snapshot mismatch")
+            frozen = snapshot.bundle(task, split)
+            if action_inventory_hash(frozen.actions) != action_inventory_hash(bundle.actions):
+                raise ValueError("formal clean-context workload inventory mismatch")
+        obs = {o.key: o for o in bundle.observations}
+        frozen_labels = {}
+        for a in bundle.actions:
+            if a.kind != "S0" or a.tier != ref_tier or len(a.members) != 1:
+                continue
+            o = obs.get(a.key)
+            if o and not (o.invalid or o.overflow) and len(o.probabilities) == 2:
+                p = o.probabilities[1]
+                if 0 <= p <= 1:
+                    frozen_labels[a.members[0]] = int(p >= thr if tie_rule == "ge" else p > thr)
+        if ref_labels is None:
+            ref_labels = frozen_labels
+        elif any(ref_labels.get(c) != frozen_labels.get(c) for c in doc["decisions"]):
+            raise ValueError("formal clean-context workload requires matching frozen reference decisions")
     if ref_labels is None:
         snapshot = doc.get("provenance", {}).get("snapshot_dir")
         ref_labels = reference_labels(task, split, ref_tier, thr, snapshot=snapshot, tie_rule=tie_rule)
@@ -125,10 +164,13 @@ def evaluate_result(result, task: str, split: str = "test", *, ref_labels=None, 
         ref_vs_gold = score(ref_ret, gold, K, *w)
         ref_all = _reference_returned(ref_labels, inf, max(q["l_fp"], 1e-12))
         ref_exh_vs_gold = score(ref_all, gold, inf, *w)
+    ctx_check = check_result_context_clean(doc, bundle=bundle, task=task, split=split)
     out = {
         "reference": reference,
         "reference_coverage": len(ref_labels) / len(domain) if domain else 1.0,
         "reference_missing": len(domain) - len(ref_labels),
+        "context_overflow_clean": ctx_check["clean"],
+        "context_overflow_detail": ctx_check,
         "predicted_floor_met": doc["predicted"].get("floor_met"),
         "predicted_floor_gap": doc["predicted"].get("floor_gap"),
         "realized_utility": reference["utility"] if complete else None,
@@ -144,6 +186,11 @@ def evaluate_result(result, task: str, split: str = "test", *, ref_labels=None, 
         "total_cost": next(iter(costs.values())) if len(costs) == 1 else None,
         "stop_reason": doc["stop_reason"],
     }
+    if require_clean_context and (not ctx_check["clean"] or out["reference_missing"] > 0):
+        raise ValueError(
+            f"formal clean-context workload requires 0 context overflows and 0 missing reference labels: "
+            f"missing={out['reference_missing']}, context={ctx_check}"
+        )
     return out
 
 

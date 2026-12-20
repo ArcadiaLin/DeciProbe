@@ -29,7 +29,7 @@ from ..layer2.backends.wave_replay import (
 )
 from .batching import BatchParams
 from .catalog import Catalog
-from .catalog_build import build_catalog
+from .catalog_build import build_catalog, calibration_snapshot
 from .config import Mechanisms, Params, mechanisms_from, params_from, static_pointwise, to_dict
 from .contract import ACCOUNTS, DEFAULT_TUNE_SHARE, Budgets, Pool, QueryContract, ReferenceProtocol
 from .controller import Engine
@@ -56,19 +56,27 @@ def catalog_for(
     gates: dict | None = None,
 ) -> Catalog:
     """Build (or load from cache) the frozen Catalog for a task from the calibration split."""
-    guard_sealed(snapshot)
+    snap = calibration_snapshot(snapshot, split, reference)
     if leave_task_out:
         srcs = [t for t in EXT8 if t != task]
     else:
         srcs = sources or [task]
     is_transfer = leave_task_out or (task not in srcs)
-    key_payload = [task, sorted(srcs), split, str(snapshot), reference.key, gates or {}, "hard_ref_groups_v1"]
+    if not task.startswith("semceb_") and any(t.startswith("semceb_") for t in srcs):
+        raise ValueError("internal priors are excluded from external tasks")
+    key_payload = [task, srcs, split, str(snapshot), snap.version, to_dict(reference), gates or {}, "hard_ref_groups_v2"]
     if is_transfer or len(srcs) > 1:
         key_payload.append("multi_v2")
     key = hashlib.sha256(json.dumps(key_payload, sort_keys=True).encode()).hexdigest()[:16]
     path = Path(cache_dir) / f"{task}-{key}.json"
     if path.exists():
-        return Catalog.load(path)
+        for t in srcs:
+            snap._verified_path(t)
+        cat = Catalog.load(path)
+        cat.validate_sources(task=task, snapshot_version=snap.version, models=snap.meta["models"], require_sources=True)
+        if cat.sources != tuple(f"{snap.version[:12]}:{t}:cal" for t in srcs) or cat.reference != to_dict(reference):
+            raise ValueError("catalog cache identity mismatch")
+        return cat
     feats = {}
     src_specs = {}
     for t in srcs:
@@ -88,8 +96,9 @@ def catalog_for(
         features=feats,
         gates=gates,
     )
+    cat.validate_sources(task=task, snapshot_version=snap.version, models=snap.meta["models"], require_sources=True)
     cat.save(path)
-    return cat
+    return Catalog.load(path)
 
 
 # ----------------------------------------------------------------------------- contract
@@ -243,6 +252,7 @@ def run_query(
     provenance: dict | None = None,
     certification: dict | None = None,
 ) -> RunResult:
+    catalog.validate_sources(task=data.task, require_sources="snapshot" in dict(data.provenance))
     proto = dict(data.provenance).get("protocol")
     if proto and proto != contract.reference.protocol:
         raise ValueError(f"reference protocol {contract.reference.protocol!r} != snapshot protocol {proto!r}")
@@ -250,7 +260,7 @@ def run_query(
     mech = mechanisms or Mechanisms()
     par = params or Params()
     policy, mech, par = make_policy(strategy, strategy_args or {}, catalog, contract, mech, par)
-    prov = dict(data.provenance) | (provenance or {}) | {"backend": (backend or {}).get("kind", "wave_surface"), "strategy": strategy}
+    prov = (provenance or {}) | dict(data.provenance) | {"backend": (backend or {}).get("kind", "wave_surface"), "strategy": strategy}
     eng = Engine(
         contract,
         catalog,
@@ -337,6 +347,10 @@ def run_config(cfg, *, out_dir=None, data: TaskData | None = None, catalog: Cata
         )
     if catalog is None:
         ccfg = cfg.get("catalog", {})
+        if ccfg.get("split", "cal") != "cal":
+            raise ValueError("catalog requires the cal split")
+        if ccfg.get("path"):
+            guard_sealed(ccfg["path"])
         catalog = Catalog.load(ccfg["path"]) if ccfg.get("path") else catalog_for(
             task,
             reference=ref,
@@ -346,6 +360,14 @@ def run_config(cfg, *, out_dir=None, data: TaskData | None = None, catalog: Cata
             leave_task_out=ccfg.get("leave_task_out", False),
             gates=ccfg.get("gates"),
         )
+        if ccfg.get("path"):
+            catalog.validate_sources(task=task, require_sources=True)
+            if ccfg.get("snapshot"):
+                snap = calibration_snapshot(ccfg["snapshot"], "cal", ref)
+                catalog.validate_sources(snapshot_version=snap.version, models=snap.meta["models"])
+                for src in catalog.sources:
+                    if src != "cold_start":
+                        snap._verified_path(src.split(":")[1])
     _, cm = make_backend(backend, data)
     contract = contract_from(cfg.get("query", {}), data, cm)
     strat = cfg.get("strategy", {"name": "optimizer"})

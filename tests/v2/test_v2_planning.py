@@ -135,8 +135,7 @@ def test_index_trials_restore_and_match_full_rebuild(k):
             assert idx.swap(h[1], h[2], commit=True) == trial
         for d in (3.5, 16.3, 30):
             a, b = [allocate(hulls, d, K=k, existing=existing, incremental=mode) for mode in (False, True)]
-            assert a.reached == b.reached and a.partial == b.partial
-            assert (a.lam, a.spent, a.value) == pytest.approx((b.lam, b.spent, b.value))
+            assert a == b
 
 
 def test_fractional_dispatch_homogeneous_heterogeneous_and_indivisible_cuts():
@@ -408,3 +407,57 @@ def test_local_replan_exposes_dominated_intermediate_tier_and_respects_frozen_is
         if pol_d.get("phase") == "execute_frozen":
             assert not any(k in pol_d for k in ("local_replan", "refill", "cross_plan_retry"))
     assert audit_result(r_fr.to_json(), b20).ok
+
+
+@pytest.mark.parametrize("local,retry", list(product([False, True], repeat=2)))
+def test_indivisible_floor_cut_is_a_gain_target(local, retry):
+    b, _ = make_bundle(1, q_override={(LO, "c000"): 0.30})
+    m = Mechanisms(groups=(), tiers=(LO, REF), adaptive_init_tier=False, init_tier=LO,
+                   calibration=False, fractional_dispatch=True, local_replan=local,
+                   cross_plan_retry=retry, refill=True)
+    _, r = run(b, make_catalog(), contract(limit=1, utility_floor=0), mech=m, params=Params(tail_guard=False))
+    assert r.stop_reason == "floor_reached" and r.predicted["floor_met"]
+    assert r.by_purpose == {"explore": 1, "upgrade": 8}
+    assert audit_result(r.to_json(), b).ok
+
+
+def test_marginal_physical_cost_reprices_verification_and_counted_anchors(monkeypatch):
+    from system.v2.layer2 import Request
+
+    b, _ = make_bundle(4)
+    eng, _ = run(b, make_catalog(), contract(exec=100), policy=Scripted([]))
+
+    def prices(_, actions):
+        return {a.key: (5 if sum(aa.tier == a.tier for aa in actions) == 1 else 3)
+                if a.tier == LO else 2 for a in actions}
+
+    monkeypatch.setattr(type(eng.costs), "wave", prices)
+    locked = Request(eng.point[LO, "c000"], "verify")
+    anchor = Request(eng.point[LO, "c001"], "anchor")
+
+    def physical(obl, anchors, tier=None):
+        new = [] if tier is None else [Request(eng.point[tier, "c002"], "scan")]
+        return eng._check_wave_budget(obl, new, anchors, 1, 10, True)[2]
+
+    for obl, anchors in (([locked], []), ([], [anchor])):
+        base = physical(obl, anchors)
+        assert physical(obl, anchors, LO) - base == 1
+        assert physical(obl, anchors, MID) - base == 2
+
+
+def test_tiny_cost_ties_have_exactly_equal_mass_trajectories():
+    values = [0.80, 0.77, 0.84, 0.83]
+    b, _ = make_bundle(4, q_override={(LO, f"c{i:03d}"): p for i, p in enumerate(values)})
+    b = replace(b, actions=tuple(
+        replace(a, cost=(1 - values[int(a.members[0][1:])]) / 200 if a.tier == REF else 0.0001)
+        for a in b.actions
+    ))
+    m = Mechanisms(groups=(), tiers=(LO, REF), adaptive_init_tier=False, init_tier=LO, calibration=False)
+    traces = []
+    for enabled in (False, True):
+        params = params_from({"valuation": {"incremental_quota": enabled},
+                              "batch": {"adaptive": False, "fixed": 4}, "tail_guard": False})
+        _, r = run(b, make_catalog(), contract(exec=0.0023, limit=4), mech=m, params=params)
+        assert audit_result(r.to_json(), b).ok
+        traces.append(([w.get("requests", []) for w in r.waves], r.returned, r.ledger))
+    assert traces[0] == traces[1]

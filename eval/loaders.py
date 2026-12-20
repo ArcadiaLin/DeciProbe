@@ -14,6 +14,12 @@ from system.layer2.backends.loaders.e16_e17 import frozen_bundle, read_rates
 from system.layer2.backends.loaders.schema import build_bundle
 
 from .calibration import fit_platt
+from .workload import (
+    ContextAdmissionRule,
+    action_inventory_hash,
+    check_bundle_context_clean,
+    filter_bundle_tables_by_context,
+)
 
 
 @dataclass(frozen=True)
@@ -96,9 +102,30 @@ def load_custom_bundle(
     feature_costs=(),
     calibration=(),
     bucket_specs=(),
+    context_rule: ContextAdmissionRule | None = None,
+    context_op: str | None = None,
+    context_task_id: str | None = None,
+    context_unit_key: str | None = None,
+    token_counter=None,
+    require_clean_context: bool = False,
 ):
     """rates[tier] in card-s/M tokens. Explicit feature_columns only."""
     rows = records(candidates_df)
+    s0_rows = None if s0_df is None else records(s0_df)
+    group_rows_in = None if groups_df is None else records(groups_df)
+    if context_rule is not None:
+        if snapshot is not None:
+            raise ValueError("apply context_rule before freezing a snapshot; use require_clean_context to audit snapshots")
+        rows, s0_rows, group_rows_in, _ = filter_bundle_tables_by_context(
+            rows,
+            s0_rows,
+            group_rows_in,
+            op=context_op,
+            task_id=context_task_id,
+            rule=context_rule,
+            token_counter=token_counter,
+            unit_key=context_unit_key,
+        )
     items = project(rows, ITEM)
     if any(
         re.search("truth|label|target|verdict|^y$|witness|prob", k, re.IGNORECASE)
@@ -107,6 +134,7 @@ def load_custom_bundle(
         raise ValueError("forbidden online feature")
     for r, item in zip(rows, items, strict=True):
         item["features"] = {k: r[k] for k in feature_columns}
+    ctx_limit = context_rule.context_limit if context_rule is not None else 32768
     if snapshot is not None:
         if any(source is not None for source in (s0_df, groups_df, entities_df, rates)):
             raise ValueError("snapshot already contains observations and rates")
@@ -132,19 +160,30 @@ def load_custom_bundle(
             if any(not k or not isfinite(v) or v < 0 for k, v in norm_fc):
                 raise ValueError("invalid feature_costs")
             bundle = replace(bundle, feature_costs=norm_fc)
+        if require_clean_context:
+            bundle = replace(bundle, provenance=(*bundle.provenance, ("action_inventory", action_inventory_hash(bundle.actions))))
+            rep = check_bundle_context_clean(bundle, context_limit=ctx_limit)
+            if not rep["clean"]:
+                raise ValueError(f"bundle fails clean-context check: {rep}")
         return bundle, truth_for(rows)
-    if s0_df is None or rates is None:
+    if s0_rows is None or rates is None:
         raise ValueError("provide s0_df and rates or a snapshot")
     bundle = build_bundle(
         items,
-        project(records(s0_df), POINT),
-        project(records(groups_df), GROUP),
+        project(s0_rows, POINT),
+        project(group_rows_in or (), GROUP),
         project(records(entities_df), ENTITY),
         rates=rates,
         calibration=calibration,
         bucket_specs=bucket_specs,
         feature_costs=feature_costs,
     )
+    if require_clean_context or context_rule is not None:
+        bundle = replace(bundle, provenance=(*bundle.provenance, ("action_inventory", action_inventory_hash(bundle.actions))))
+    if require_clean_context:
+        rep = check_bundle_context_clean(bundle, context_limit=ctx_limit)
+        if not rep["clean"]:
+            raise ValueError(f"bundle fails clean-context check: {rep}")
     return bundle, truth_for(rows)
 
 

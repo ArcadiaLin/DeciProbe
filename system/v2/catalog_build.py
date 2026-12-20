@@ -17,6 +17,7 @@ import numpy as np
 from ..layer2.acquisition.snapshot import Snapshot
 from .catalog import CLASSES, Catalog, StructureStats, TransitionTable
 from .contract import ReferenceProtocol
+from .data import guard_sealed
 from .gates import existence, witness_gate
 from .utility import XI
 
@@ -57,6 +58,17 @@ def _sig(x: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-np.clip(x, -500, 500)))
 
 
+def calibration_snapshot(snapshot_dir, split, reference):
+    if split != "cal":
+        raise ValueError("catalog requires the cal split")
+    guard_sealed(snapshot_dir)
+    snap = Snapshot(snapshot_dir)
+    meta = getattr(snap, "meta", {})
+    if meta and meta.get("protocol") != reference.protocol:
+        raise ValueError("catalog source protocol mismatch")
+    return snap
+
+
 def build_catalog(
     snapshot_dir,
     tasks: Iterable[str],
@@ -84,12 +96,14 @@ def build_catalog(
     if reference.tier not in tiers:
         raise ValueError("reference tier must be available in the catalog source")
     gates = dict({"theta_open": 0.5, "theta0": 0.9, "theta1": 0.95}, **(gates or {}))
-    snap = Snapshot(snapshot_dir)
+    snap = calibration_snapshot(snapshot_dir, split, reference)
+    if target_task and not target_task.startswith("semceb_") and any(t.startswith("semceb_") for t in tasks):
+        raise ValueError("internal priors are excluded from external tasks")
     q: dict[str, dict[str, float]] = defaultdict(dict)  # tier -> uid -> raw q
     group_rows = []
     for task in tasks:
         for r in snap.rows(task, tiers):
-            if r["split"] != split:
+            if r["split"] != split or r.get("invalid"):
                 continue
             if r["structure"] == "S0":
                 if r.get("prob_true") is None or not 0 <= float(r["prob_true"]) <= 1:
@@ -168,6 +182,8 @@ def build_catalog(
     structures = _structures(group_rows, q, {**cal_p, reference.tier: Y}, Y, gates, risk_cap_n)
     notes = {
         "split": split,
+        "snapshot_version": snap.version,
+        "models": getattr(snap, "meta", {}).get("models", {}),
         "n_reference": len(Y),
         "reference_positive_rate": float(np.mean(list(Y.values()))),
         "transfer": target_task is not None and target_task not in tasks,

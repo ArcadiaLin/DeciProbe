@@ -12,13 +12,12 @@ re-evaluated jointly with a pseudo top-K multiset so that shared slots are not c
 from __future__ import annotations
 
 import heapq
-from collections import Counter
 from dataclasses import dataclass, field
 from math import inf
 
 import numpy as np
 
-from .quota import MassIndex, independent_topk
+from .quota import MassIndex, MassTotals, independent_topk
 from .utility import topk_sum_with_pseudo
 
 
@@ -94,41 +93,32 @@ def allocate(
     budget mode: need=None, spend at most D. utility-floor mode: need=required gain, D may be inf.
     """
     E = np.zeros(0) if existing is None else np.asarray(existing, float)
-    E_cum = np.cumsum(E) if len(E) else np.zeros(0)
     joint = K != inf
     cur = {u: 0 for u in hulls}
     selected: dict[str, PlanPoint] = {}
-    before = topk_sum_with_pseudo(E, E_cum, [], K) if joint else 0.0
+    mass = None
+    before = 0.0
+    if joint and independent:
+        before = independent_topk(E, (), int(K))
+    elif joint:
+        mass = (MassIndex if incremental else MassTotals)(E, hulls, K)
+        before = mass.numerator() if incremental else mass.rebuild(())
 
-    index = MassIndex(E, hulls, K) if joint and incremental and not independent else None
-
-    def joint_value(u: str, point: PlanPoint) -> float:
-        # Override the previous plan of this unit. Each re-check removes one
-        # occurrence of its old gain, including ties outside the current top K.
-        if index is not None:
-            return index.swap(hulls[u][cur[u]], point)
+    def joint_value(u: str, point: PlanPoint):
+        if isinstance(mass, MassIndex):
+            return mass.swap_numerator(hulls[u][cur[u]], point)
         plans = selected | {u: point}
         if independent:
             return independent_topk(E, plans.values(), int(K))
-        removed = Counter(p.replaces for p in plans.values() if p.replaces is not None and p.replaces >= 0)
-        admits = [a for p in plans.values() for a in p.admits]
-        if not removed:
-            return topk_sum_with_pseudo(E, E_cum, admits, K)
-        # At most one additional substitute per removed item is needed.
-        kept = []
-        for v in E[:int(K) + sum(removed.values())]:
-            if removed[v]:
-                removed[v] -= 1
-            else:
-                kept.append(v)
-        return topk_sum_with_pseudo(np.asarray(kept), np.cumsum(kept), admits, K)
+        return mass.rebuild(plans.values())
 
-    def inc_gain(u: str, j: int) -> float:
+    def trial(u: str, j: int):
         h = hulls[u]
         if not joint:
-            return h[j].G - h[j - 1].G
+            return h[j].G - h[j - 1].G, before
         after = joint_value(u, h[j])
-        return (after - before) + (h[j].G_other - h[j - 1].G_other)
+        delta = (after - before) / (mass.scale if mass else 1)
+        return delta + (h[j].G_other - h[j - 1].G_other), after
 
     heap: list[tuple[float, str, int]] = []
     for u, h in hulls.items():
@@ -146,7 +136,7 @@ def allocate(
         _neg_s, u, j = heapq.heappop(heap)
         h = hulls[u]
         dC = h[j].C - h[j - 1].C
-        dG = inc_gain(u, j)
+        dG, after = trial(u, j)
         s = dG / dC if dC > 0 else inf
         if s <= eps:
             continue  # no longer positive after joint re-evaluation
@@ -166,18 +156,18 @@ def allocate(
             spent += frac * dC
             return Allocation(lam, value, spent, dict(cur), partial, True, n_inc)
         if dC <= remaining + eps:
-            cur[u] = j
-            if index is not None:
-                before = index.swap(h[j - 1], h[j], commit=True)
+            if isinstance(mass, MassIndex):
+                mass.swap_numerator(h[j - 1], h[j], commit=True)
             elif joint:
                 selected[u] = h[j]
-                before += dG - (h[j].G_other - h[j - 1].G_other)
+            before = after
+            cur[u] = j
             remaining -= dC
             spent += dC
             got += dG
             value = got
             if j + 1 < len(h):
-                nG = inc_gain(u, j + 1)
+                nG, _ = trial(u, j + 1)
                 ns = nG / (h[j + 1].C - h[j].C)
                 if ns > eps:
                     heapq.heappush(heap, (-round(ns, 12), u, j + 1))

@@ -215,6 +215,29 @@ class Catalog:
         if not self.version:
             self.version = self.digest()
 
+    def validate_sources(self, *, task=None, snapshot_version=None, models=None, require_sources=False):
+        if self.sources == ("cold_start",) and self.notes.get("cold_start"):
+            return
+        if task is not None and self.task != task:
+            raise ValueError("catalog target task mismatch")
+        if self.notes.get("split", "cal") != "cal" or (require_sources and not self.sources):
+            raise ValueError("catalog requires cal provenance")
+        version = self.notes.get("snapshot_version")
+        if snapshot_version is not None and version != snapshot_version:
+            raise ValueError("catalog snapshot version mismatch")
+        for source in self.sources:
+            parts = source.split(":")
+            if len(parts) != 3 or parts[-1] != "cal":
+                raise ValueError("catalog requires cal sources")
+            if not version or parts[0] != version[:12]:
+                raise ValueError("catalog source version mismatch")
+            if parts[1].startswith("semceb_") and not self.task.startswith("semceb_"):
+                raise ValueError("internal priors are excluded from external tasks")
+        if models and self.sources:
+            recorded = self.notes.get("models", {})
+            if any(recorded.get(t) != model for t, model in models.items() if t in self.tiers):
+                raise ValueError("catalog model identity mismatch")
+
     # -- lookups -----------------------------------------------------------------------------
     @property
     def ref_tier(self) -> str:

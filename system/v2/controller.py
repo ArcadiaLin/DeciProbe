@@ -13,6 +13,7 @@ requests, (3) add tuning anchors from B_tune, (4) reserve under the tail guard a
 from __future__ import annotations
 
 import heapq
+import json
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
@@ -21,7 +22,7 @@ from math import fsum, inf, isfinite, sqrt
 
 import numpy as np
 
-from ..contracts import ActionSpec, group_required_paid_features
+from ..contracts import ActionSpec
 from .batching import TailGuard
 from .budget import Ledger
 from .calibration import AnchorSelector, map_fit, segment_of
@@ -29,6 +30,7 @@ from .catalog import Catalog
 from .config import Mechanisms, Params, to_dict
 from .contract import QueryContract
 from .costs import CostModel
+from .data import PAID_FEATURES, paid_group_dependencies
 from .gates import existence, witness_gate
 from .layer1 import Bucket, Scheme, StructOnline, seeded_permutation
 from .layer2 import Executor, Request, Result
@@ -66,7 +68,7 @@ class Proposal:
     unit_of: dict[str, str] = field(default_factory=dict)
     chosen_units: dict[str, str] = field(default_factory=dict)
     empty_units: dict[str, str] = field(default_factory=dict)
-    replan: Callable[[float, set[str], set[str], bool], Proposal | None] | None = None
+    replan: Callable[[float, bool], Proposal | None] | None = None
     retry_candidates: Callable[[set[str]], list[tuple[Request, tuple, float | None, float]]] | None = None
     step_meta: dict[str, tuple[tuple, float | None, float]] = field(default_factory=dict)
 
@@ -97,11 +99,15 @@ class Engine:
         self.vault = vault
         self.bucket_specs = dict(bucket_specs or catalog.bucket_specs or {})
         self.provenance = dict(provenance or {})
+        catalog.validate_sources(
+            task=self.provenance.get("task"), require_sources="snapshot" in self.provenance,
+            models=json.loads(self.provenance.get("models", "{}")),
+        )
         self.cands = tuple(c.candidate_id for c in bundle.candidates)
         self.features = {c.candidate_id: dict(c.features) for c in bundle.candidates}
         self.revealed: dict[str, dict[str, float]] = defaultdict(dict)  # paid feature values
         self.materialized: set[str] = set()
-        self.actions = {a.key: a for a in bundle.actions}
+        self.actions = {a.key: a for a in bundle.actions if a.kind not in ("S1", "S2")}
         self.point: dict[tuple[str, str], ActionSpec] = {}
         for a in bundle.actions:
             if a.kind == "S0":
@@ -121,11 +127,23 @@ class Engine:
             or cref.get("protocol") not in (None, "", self.ref.protocol)
         ):
             raise ValueError(f"catalog reference {cref} does not match the query reference protocol {self.ref.key}")
-        fees = getattr(vault, "fees", {}) if vault is not None else {}
-        self.paid_feats = {f for f, v in fees.items() if v > 0}
-        self.groups_all = [
-            a for a in bundle.actions if a.kind in ("S1", "S2") and len(a.members) >= 2
-        ]
+        self.bucket_features = {k: v["feature"] for k, v in self.bucket_specs.items()}
+        for k, feature in json.loads(dict(bundle.provenance).get("bucket_features", "{}")).items():
+            if self.bucket_features.setdefault(k, feature) != feature:
+                raise ValueError("bucket feature disagrees with snapshot")
+        fees = dict(bundle.feature_costs)
+        for f, cost in getattr(vault, "fees", {}).items():
+            if fees.setdefault(f, cost) != cost:
+                raise ValueError("feature fee disagrees with bundle")
+        self.feature_fees = {f: v for f, v in fees.items() if v > 0}
+        for f in PAID_FEATURES:
+            self.feature_fees.setdefault(f, inf)
+        self.paid_feats = set(self.feature_fees)
+        for features in self.features.values():
+            for f in self.paid_feats:
+                features.pop(f, None)
+        self._frozen_groups = tuple(a for a in bundle.actions if a.kind in ("S1", "S2"))
+        self._unlock_groups()
         self.ledger = Ledger(contract.budgets)
         self.executor = Executor(backend, catalog.gates)
         self.tail = TailGuard(enabled=self.P.tail_guard, z=self.P.tail_z, prior=tuple(catalog.cost_ratio_prior))
@@ -204,8 +222,16 @@ class Engine:
         )
 
     def group_unlocked(self, a: ActionSpec) -> bool:
-        reqs = group_required_paid_features(a.bucket, self.paid_feats)
+        reqs = paid_group_dependencies(a.bucket, self.paid_feats, self.bucket_features)
         return all(f in self.materialized for f in reqs)
+
+    def _unlock_groups(self):
+        self.groups_all = []
+        for a in self._frozen_groups:
+            if self.group_unlocked(a):
+                self.actions[a.key] = a
+                if len(a.members) >= 2:
+                    self.groups_all.append(a)
 
     def fresh_positions(self, g: ActionSpec, tier: str) -> tuple[int, ...]:
         out = []
@@ -455,11 +481,14 @@ class Engine:
         return None
 
     # ------------------------------------------------------------------ paid views (B_part)
+    def _priced_view(self, feature):
+        return isfinite(self.feature_fees.get(feature, inf)) and feature in getattr(self.vault, "fees", {})
+
     def pay_feature_sample(self, feature: str, cids) -> bool:
-        if self.vault is None or feature not in self.paid_feats:
+        if not self._priced_view(feature):
             return False
         fee_total = self.vault.fees[feature]
-        new = [c for c in cids if c not in self.revealed.get(feature, {})]
+        new = [c for c in dict.fromkeys(cids) if c not in self.revealed.get(feature, {})]
         fee = fee_total * len(new) / max(1, len(self.cands))
         key = f"feature:{feature}:sample:{self.wave}"
         if not self.ledger.settle_auxiliary(key, "part", fee, purpose="materialize_sample"):
@@ -474,6 +503,8 @@ class Engine:
     def pay_feature_full(self, feature: str) -> bool:
         if feature in self.materialized:
             return True
+        if not self._priced_view(feature):
+            return False
         fee_total = self.vault.fees[feature]
         paid = fsum(e.amount for k, e in self.ledger.entries.items() if k.startswith(f"feature:{feature}:"))
         fee = max(0.0, fee_total - paid)
@@ -482,6 +513,7 @@ class Engine:
             return False
         self.revealed[feature].update(self.vault.reveal(feature, self.cands))
         self.materialized.add(feature)
+        self._unlock_groups()
         self.materialization_log.append(
             {"key": key, "wave": self.wave, "feature": feature, "scope": "full", "purpose": "materialize_full", "charge": fee, "n_cids": len(self.cands)}
         )
@@ -714,7 +746,9 @@ class Engine:
             if need_pool > room + 1e-12:
                 ok_pools = False
                 break
-        return (ok_exec, ok_probe, ok_tune, ok_pools), pred, new_cost + follow, short
+        # Physical marginal prices include batching effects on locked work and anchors.
+        # Account reservations above still use their own units (including anchor counts).
+        return (ok_exec, ok_probe, ok_tune, ok_pools), pred, fsum(pred.values()) + follow, short
 
     def _plan_wave(self, obligations, prop: Proposal, anchors, gamma: float, alpha_cap: float, count_tune: bool):
         obl = list(obligations)
@@ -730,6 +764,9 @@ class Engine:
         overflow_normal: list[Request] = []
         for r in prop.requests:
             if r.extra or r.action.key in seen:
+                continue
+            if r.action.kind in ("S1", "S2") and self.actions.get(r.action.key) != r.action:
+                rejected.append((r.action.key, "unpaid_group"))
                 continue
             if len(normal) >= prop.w:
                 overflow_normal.append(r)
@@ -763,7 +800,8 @@ class Engine:
 
         blocked_probes = {
             r.action.key for r in prop.requests if r.purpose == "probe_group"
-            and any(grouped.get(c) == r.action.tier or c in locked for c in r.action.members)
+            and (self.actions.get(r.action.key) != r.action
+                 or any(grouped.get(c) == r.action.tier or c in locked for c in r.action.members))
         }
         needed = paired_members(
             r for r in prop.requests if r.extra and r.action.key not in seen and r.action.key not in blocked_probes
@@ -771,6 +809,9 @@ class Engine:
         probes: list[Request] = []
         for r in prop.requests:
             if not r.extra or r.action.key in seen:
+                continue
+            if r.action.kind in ("S1", "S2") and self.actions.get(r.action.key) != r.action:
+                rejected.append((r.action.key, "unpaid_group"))
                 continue
             if r.action.key in blocked_probes:
                 rejected.append((r.action.key, "member_conflict"))
@@ -808,7 +849,7 @@ class Engine:
                 rejected.append((r.action.key, reason_tag))
 
         while True:
-            (ok_exec, ok_probe, ok_tune, ok_pools), pred, raw_exec, short = self._check_wave_budget(
+            (ok_exec, ok_probe, ok_tune, ok_pools), pred, raw_wave, short = self._check_wave_budget(
                 obl, new, anc, gamma, alpha_cap, count_tune
             )
             if ok_exec and ok_probe and ok_tune and ok_pools:
@@ -848,7 +889,7 @@ class Engine:
             "normal": kept_normal,
             "anchors": anc,
             "pred": pred,
-            "raw_exec": raw_exec,
+            "raw_wave": raw_wave,
             "short": short,
             "short_init": short_init,
             "rejected": rejected,
@@ -864,6 +905,8 @@ class Engine:
         if r.extra or a.key in cur_keys or a.key in self.dispatched or not self.costs.dispatchable(a):
             return False
         if a.kind in ("S1", "S2"):
+            if self.actions.get(a.key) != a:
+                return False
             fresh = self.fresh_positions(a, a.tier)
             if not fresh or fresh != r.fresh:
                 return False
@@ -912,8 +955,7 @@ class Engine:
             if wave_empty:
                 reasons.append("wave_empty")
             if reasons:
-                rej_keys = {r.action.key for r in plan["trimmed_normal"]}
-                replanned = prop.replan(d_eff, failed_units, rej_keys, not plan["normal"])
+                replanned = prop.replan(d_eff, not plan["normal"])
                 if replanned is not None:
                     replanned.diag["local_replan"]["reasons"] = reasons
                     replanned.diag["local_replan"]["initial_rejected"] = list(plan["rejected"])
@@ -935,7 +977,7 @@ class Engine:
         normal = plan["normal"]
         anc = plan["anchors"]
         pred = plan["pred"]
-        base_raw = plan["raw_exec"]
+        base_raw = plan["raw_wave"]
         rejected = plan["rejected"]
         locked = plan["locked"]
 
@@ -1514,6 +1556,8 @@ class Engine:
                 "policy": getattr(self.policy, "name", type(self.policy).__name__),
                 "tiers": list(self.tiers),
                 "paid_features": sorted(self.paid_feats),
+                "feature_fees": self.feature_fees,
+                "bucket_features": self.bucket_features,
                 "catalog_platt": {t: list(v) for t, v in self.catalog.platt.items()},
                 "catalog_gates": dict(self.catalog.gates),
             },

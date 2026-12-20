@@ -495,9 +495,9 @@ class OptimizerPolicy:
         E.last_mu = mu
         E.last_returned_n = len(E.store.returned())
         if E.m.rewave and E.m.local_replan and self.frozen is None:
-            def _replan_cb(d_eff: float, failed_units: set[str], rejected_keys: set[str], wave_empty: bool):
+            def _replan_cb(d_eff: float, wave_empty: bool):
                 return self._replan_execute_wave(
-                    E, rec, base_points, up_units, hulls, prop, d_eff, failed_units, rejected_keys,
+                    E, rec, base_points, up_units, hulls, prop, d_eff,
                     wave_empty, meta, pis, mu, existing, group_windows, red_points, red_diag,
                     lam_d, pred, gap, d_plan, boundary_flag, vp,
                 )
@@ -602,13 +602,12 @@ class OptimizerPolicy:
                 prop.retry_candidates = lambda trimmed_keys: self._cross_plan_pool(
                     E, pis, mu, existing, group_windows, red_points, trimmed_keys, w
                 )
-            else:
-                prop.fallback = lambda: self._affordable_step(E, pis, mu, group_windows, funded)
+            prop.fallback = lambda: self._affordable_step(E, pis, mu, group_windows, funded)
         return prop
 
     def _replan_execute_wave(
         self, E: Engine, rec, base_points, up_units, hulls, prev_prop: Proposal, d_eff: float,
-        failed_units: set[str], rejected_keys: set[str], wave_empty: bool,
+        wave_empty: bool,
         meta, pis, mu, existing, group_windows, red_points, red_diag, lam_d, pred, gap, d_plan, boundary_flag, vp,
     ) -> Proposal | None:
         w_step = 1 if wave_empty else max(1, min(prev_prop.w, E.P.reference_w))
@@ -623,9 +622,6 @@ class OptimizerPolicy:
             dropped = []
             ids_cache = None
             for p in raw:
-                if u in failed_units and p.name == prev_prop.chosen_units.get(u):
-                    dropped.append(p.name)
-                    continue
                 if p.structure in ("S1", "S2"):
                     k = int(p.name.split(":k")[-1])
                     ok = any(
@@ -662,8 +658,8 @@ class OptimizerPolicy:
             for p in raw_u:
                 a = E.point[p.tier, cid]
                 if (
-                    (u in failed_units and p.name == prev_prop.chosen_units.get(u))
-                    or (a.key in rejected_keys and wave_empty)
+                    a.key in E.dispatched or not E.costs.dispatchable(a)
+                    or p.tier in E.store.items[cid].failed
                     or E.costs.call(a, w_step) > d_eff + 1e-12
                 ):
                     dropped_u.append(p.name)
@@ -815,7 +811,7 @@ class OptimizerPolicy:
         allowance = (1 - theta) * lo.C + theta * hi.C
         if unit.startswith("up:"):
             cut["indivisible"] = True
-            if theta < 1.0 - 1e-12:
+            if not floor_mode and theta < 1.0 - 1e-12:
                 cut["retreated"] = lo.name
                 if lo.name == DEFER:
                     return [], cut

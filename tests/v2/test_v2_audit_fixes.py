@@ -539,16 +539,22 @@ def test_audit_catches_part_tampering_unpaid_group_and_gate_tampering():
     acts = tuple(replace(a, bucket="synth::bge_m3_cos__quantile__k4::b0") if a.key == gk else a for a in b.actions)
     b = replace(b, actions=acts, feature_costs=(("bge_m3_cos", 2.0),))
     vault = FeatureVault({"bge_m3_cos": 2.0}, {"bge_m3_cos": {c.candidate_id: 0.5 for c in b.candidates}})
-    _eng, r = run(b, make_catalog(), contract(budgets=Budgets(exec=50.0, part=5.0)), policy=Scripted([[(gk, "group", False, None)], []]), vault=vault)
-    # Without paying materialize_full, audit catches the unauthorized paid-view group dispatch!
-    rep_unpaid = audit_result(r.to_json(), b)
-    assert not rep_unpaid.ok and any("paid-view group" in f for f in rep_unpaid.failures)
+    _eng, r = run(b, make_catalog(), contract(budgets=Budgets(exec=50.0, part=5.0)), policy=Scripted([]), vault=vault)
+    assert gk not in _eng.actions
+    assert not r.by_purpose and audit_result(r.to_json(), b).ok
 
     # Normal run with paid view properly materialized passes audit, and tampering part ledger or S1 gate fails audit.
     b_free, _ = make_bundle(16, seed=43, groups=[("S1", LO, members, (0.2, 0.8))])
     _, r_ok = run(b_free, make_catalog(), contract(exec=50.0), policy=Scripted([[(gk, "group", False, None)], []]))
     doc = r_ok.to_json()
     assert audit_result(doc, b_free).ok
+    rep_unpaid = audit_result(doc, b)
+    assert not rep_unpaid.ok and any("paid-view group" in f for f in rep_unpaid.failures)
+    forged = r_ok.to_json()
+    forged["stats"]["materializations"] = [
+        {"feature": "bge_m3_cos", "scope": "full", "charge": 0, "purpose": "materialize_full", "n_cids": 16, "wave": 1}
+    ]
+    assert any("payment" in f for f in audit_result(forged, b).failures)
     bad_part = dict(doc, ledger={k: dict(v) for k, v in doc["ledger"].items()})
     bad_part["ledger"]["part"]["settled"] = 1.0
     assert not audit_result(bad_part, b_free).ok

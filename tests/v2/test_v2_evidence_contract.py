@@ -518,3 +518,106 @@ def test_frontier_slope_tie_rounding_and_unconsulted_window_cache_invalidation()
     eng.touched_wave = set()
     w3, _, _ = pol._group_window(eng, "all", "S1", LO, 4)
     assert w3 and w3[0][1] == (1, 2, 3)
+
+
+@pytest.mark.parametrize("probe", [False, True])
+def test_paid_alias_blocks_even_explicit_requests(probe):
+    b, _ = make_bundle(4, groups=[("S1", LO, MEMBERS, (0.9, 0.1))])
+    a = replace(b.actions[-1], bucket="synth::paid_only::b0")
+    feature = "bge_m3_cos"
+    specs = {"paid_only": {"feature": feature, "zero": False, "edges": [0.5]}}
+    b = replace(b, actions=(*b.actions[:-1], a), feature_costs=((feature, 2.0),))
+    vault = FeatureVault({feature: 2.0}, {feature: dict.fromkeys(MEMBERS, 0.5)})
+    script = [[(a.key, "probe_group" if probe else "group", probe, None)]]
+    class Injected:
+        def propose(self, E, rec):
+            from system.v2.controller import Proposal
+            from system.v2.layer2 import Request
+
+            assert a.key not in E.actions and a not in E.groups_all
+            return Proposal([Request(a, script[0][0][1], extra=probe, fresh=(0, 1, 2, 3))])
+
+    unpriced = replace(b, feature_costs=())
+    eng, r = run(unpriced, make_catalog(), contract(exec=100), policy=Injected(), specs=specs)
+    assert not eng.group_unlocked(a) and not r.by_purpose
+    eng, r = run(b, make_catalog(), contract(exec=100), policy=Injected(), vault=vault, specs=specs)
+    assert not eng.group_unlocked(a) and not r.by_purpose
+    assert audit_result(r.to_json(), b).ok
+
+    class Paid(Scripted):
+        def propose(self, E, rec):
+            if E.wave == 1:
+                assert E.pay_feature_sample(feature, MEMBERS)
+                assert not E.group_unlocked(a)
+                assert E.pay_feature_full(feature)
+            return super().propose(E, rec)
+
+    _, r = run(b, make_catalog(), contract(budgets=Budgets(exec=100, part=2)),
+               policy=Paid(script), vault=vault, specs=specs)
+    assert r.ledger["part"]["settled"] == 2 and r.exec_cost > 0
+    assert audit_result(r.to_json(), b).ok
+    doc = r.to_json()
+    doc["stats"]["materializations"] = []
+    assert any("paid-view group" in f for f in audit_result(doc, b).failures)
+
+
+def test_audit_rejects_probe_group_against_cross_wave_locks():
+    b, _ = make_bundle(4, groups=[("S1", LO, MEMBERS[:2], (0.1, 0.9)),
+                                  ("S1", MID, MEMBERS[::2], (0.9, 0.1))])
+    primary, probe = b.actions[-2:]
+    script = [[(primary.key, "group", False, None), (probe.key, "probe_group", True, None)], []]
+    _, r = run(b, make_catalog(), contract(exec=100), policy=Scripted(script))
+    doc = r.to_json()
+    assert audit_result(doc, b).ok
+    first, second = doc["waves"][:2]
+    for key in ("requests", "results"):
+        row = next(row for row in first[key] if row["key"] == probe.key)
+        first[key].remove(row)
+        second[key].append(row)
+    assert any("conflict in probe" in f for f in audit_result(doc, b).failures)
+
+
+def test_catalog_requires_cal_for_build_cache_and_execution(tmp_path):
+    ref = contract().reference
+    with pytest.raises(ValueError, match="cal split"):
+        api.catalog_for("synth", reference=ref, snapshot=tmp_path, split="test")
+    with pytest.raises(ValueError, match="cal split"):
+        build_catalog(tmp_path, ["synth"], split="test")
+    b, _ = make_bundle(2)
+    with pytest.raises(ValueError, match="cal sources"):
+        run(b, replace(make_catalog(), sources=("version:synth:test",)), contract())
+
+
+def test_catalog_cache_is_bound_to_manifest_protocol_and_verified_task(tmp_path, monkeypatch):
+    import json
+
+    from system.layer2.acquisition.common import digest, file_hash
+
+    ref = contract().reference
+    rows = tmp_path / "synth.jsonl"
+    rows.write_text("".join(
+        json.dumps({"tier": REF, "structure": "S0", "split": "cal", "candidate_id": c, "prob_true": i / 4}) + "\n"
+        for i, c in enumerate(MEMBERS)
+    ))
+    meta = {"format": 1, "files": {"synth": file_hash(rows)}, "protocol": ref.protocol,
+                "models": {t: t for t in (LO, MID, "tdec_4b", REF, "tdec_2b")}}
+    monkeypatch.setattr(api, "load_features", lambda *_: ({}, {}))
+    monkeypatch.setattr(api, "load_bucket_specs", lambda *_: {})
+
+    def load_catalog():
+        (tmp_path / "manifest.json").write_text(json.dumps(dict(meta, version=digest(meta))))
+        return api.catalog_for("synth", reference=ref, snapshot=tmp_path, cache_dir=tmp_path / "cache")
+
+    first = load_catalog()
+    assert first.version == load_catalog().version
+    meta["inventory"] = "new"
+    second = load_catalog()
+    assert second.version != first.version and second.notes["snapshot_version"] == digest(meta)
+    with pytest.raises(ValueError, match="model identity"):
+        second.validate_sources(models={REF: "new-model"})
+    rows.write_text("")
+    with pytest.raises(ValueError, match="checksum"):
+        load_catalog()
+    meta["protocol"] = "unrelated"
+    with pytest.raises(ValueError, match="protocol"):
+        load_catalog()

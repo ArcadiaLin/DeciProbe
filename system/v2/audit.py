@@ -8,11 +8,12 @@ rule, obligations and stop records.
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from dataclasses import dataclass, field
-from math import exp, inf, isclose, log
+from math import exp, inf, isclose, isfinite, log
 
-from ..contracts import group_required_paid_features
+from .data import PAID_FEATURES, paid_group_dependencies
 from .gates import existence, witness_gate
 
 
@@ -75,25 +76,46 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
     reports = {(u["group"], u["cid"]): u for u in doc["unfulfilled"]}
     mats = doc.get("stats", {}).get("materializations")
     paid_feats: set[str] = (
-        set(cfg.get("paid_features", ()))
+        set(PAID_FEATURES) | set(cfg.get("paid_features", ()))
         | {f for f, v in getattr(bundle, "feature_costs", ()) if v > 0}
         | {m["feature"] for m in (mats or []) if "feature" in m}
     )
+    bindings = dict(cfg.get("bucket_features", {}))
+    bindings.update(json.loads(dict(bundle.provenance).get("bucket_features", "{}")))
+    fees = {k: _num(v) for k, v in cfg.get("feature_fees", {}).items()}
+    fees.update(dict(bundle.feature_costs))
+    paid = defaultdict(float)
+    full_wave = {}
     if mats is not None:
-        for m in mats:
+        for m in sorted(mats, key=lambda m: m["wave"]):
             ch = m.get("charge", 0.0)
-            if ch is None or ch < 0:
+            feature = m["feature"]
+            fee = fees.get(feature, inf)
+            if ch is None or not isfinite(ch) or ch < 0:
                 fails.append(f"invalid materialization charge {m.get('key')}")
             else:
                 per_account["part"] += ch
                 per_purpose[m["purpose"]] += ch
-        full_wave = {m["feature"]: int(m.get("wave", 0)) for m in mats if m.get("scope") == "full"}
+                n = m.get("n_cids", 0)
+                full = m.get("scope") == "full"
+                expected = max(0.0, fee - paid[feature]) if full else fee * n / max(1, len(cands))
+                if (
+                    not isfinite(fee) or fee <= 0 or feature in full_wave
+                    or m.get("scope") not in ("sample", "full")
+                    or m["purpose"] != "materialize_" + m["scope"]
+                    or not 0 <= n <= len(cands) or (full and n != len(cands))
+                    or not isclose(ch, expected, abs_tol=1e-12)
+                ):
+                    fails.append(f"invalid materialization payment for {feature}")
+                    continue
+                paid[feature] += ch
+                if full and isclose(paid[feature], fee, abs_tol=1e-12):
+                    full_wave[feature] = m["wave"]
     else:
         for purp in ("materialize_sample", "materialize_full"):
             if purp in doc.get("by_purpose", {}):
                 per_account["part"] += doc["by_purpose"][purp]
                 per_purpose[purp] += doc["by_purpose"][purp]
-        full_wave = {pf: 0 for pf in paid_feats if doc["ledger"]["part"]["settled"] > 0}
     for w in doc["waves"]:
         res = {r["key"]: r for r in w.get("results", [])}
         wave = w["wave"]
@@ -101,6 +123,7 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
         newly_closed = set()
         claimed = {}
         point_calls = set()
+        probe_members = set()
         for rq in w.get("requests", []):
             k = rq["key"]
             if k in seen:
@@ -120,7 +143,7 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
                 fails.append(f"missing result {k}")
                 continue
             ch = r["charge"]
-            if ch is None or ch < 0:
+            if ch is None or not isfinite(ch) or ch < 0:
                 fails.append(f"invalid charge {k}")
                 continue
             per_account[rq["account"]] += ch
@@ -149,7 +172,7 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
                     if not obligation or wave <= obligation[0] or a.tier != obligation[1]:
                         fails.append(f"verification without prior matching obligation {k}")
             elif a.kind in ("S1", "S2"):
-                for pf in group_required_paid_features(a.bucket, paid_feats):
+                for pf in paid_group_dependencies(a.bucket, paid_feats, bindings):
                     if pf not in full_wave or full_wave[pf] > w["wave"]:
                         fails.append(f"paid-view group {k} dispatched before full materialization of {pf}")
                 fresh = tuple(
@@ -184,6 +207,10 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
                         or gt.get("witness") != g_exp.witness
                     ):
                         fails.append(f"S2 gate mismatch {k}")
+                if rq["extra"]:
+                    probe_members.update((a.tier, c) for c in a.members)
+                    if any(c in locked for c in a.members):
+                        fails.append(f"locked obligation member conflict in probe {k} in wave {wave}")
                 if not rq["extra"]:
                     for j in fresh:
                         c = a.members[j]
@@ -196,6 +223,9 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
                             newly_closed.add(c)
             if rq["account"] == "tune" and (a.kind != "S0" or a.tier != ref["tier"]):
                 fails.append(f"tuning charge on non-reference action {k}")
+        for tier, cid in sorted(probe_members):
+            if claimed.get(cid) == tier:
+                fails.append(f"probe/group member conflict {cid} in wave {wave}")
         for ob in w.get("obligations_new", []):
             group = ob["commit"].removeprefix("commit:")
             for c in ob["members"]:

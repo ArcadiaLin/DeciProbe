@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from ..contracts import Candidate, ReplayBundle
+from ..contracts import Candidate, ReplayBundle, group_required_paid_features
 from ..layer2.acquisition.snapshot import Snapshot
 
 DEFAULT_SNAPSHOTS = {
@@ -49,6 +49,17 @@ DEFAULT_PAID_FEES = {
     "enron_entity": 2.2745,
     "enron_pipeline": 2.2775,
 }
+
+
+def paid_group_dependencies(bucket, paid_features, bindings):
+    """Include aliased schemes as well as legacy feature-prefixed bucket names."""
+    required = set(group_required_paid_features(bucket, paid_features))
+    parts = bucket.split("::")
+    scheme = parts[1] if len(parts) >= 2 else bucket
+    feature = bindings.get(scheme)
+    if feature in paid_features:
+        required.add(feature)
+    return required
 
 
 def guard_sealed(*paths) -> None:
@@ -153,7 +164,12 @@ def load_task(
     for c in bundle.candidates:
         free = {k: v for k, v in feats.get(c.candidate_id, {}).items() if k in FREE_FEATURES}
         cands.append(Candidate(c.candidate_id, None, tuple(sorted(free.items())), "", c.entities))
-    bundle = replace(bundle, candidates=tuple(cands), feature_costs=tuple(fees.items()))
+    specs = load_bucket_specs(task, e16_dir)
+    bindings = {k: v["feature"] for k, v in specs.items()}
+    bundle = replace(
+        bundle, candidates=tuple(cands), feature_costs=tuple(fees.items()),
+        provenance=(*bundle.provenance, ("bucket_features", json.dumps(bindings, sort_keys=True))),
+    )
     endpoints = {}
     if task in JOIN_TASKS:
         for cid, key in keys.items():
@@ -167,6 +183,7 @@ def load_task(
         ("features", str(Path(e16_dir) / "features" / f"{task}.parquet")),
         ("pricing", f"surface_w{pricing_w}" if surface is not None else "snapshot_rates"),
         ("protocol", str(snap.meta.get("protocol", ""))),
+        ("models", json.dumps({t: snap.meta["models"][t] for t in tiers}, sort_keys=True)),
     )
     return TaskData(
         task,
@@ -174,7 +191,7 @@ def load_task(
         "join" if task in JOIN_TASKS else "filter",
         bundle,
         FeatureVault(fees, vault_vals),
-        load_bucket_specs(task, e16_dir),
+        specs,
         endpoints,
         prov,
     )

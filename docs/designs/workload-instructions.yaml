@@ -43,8 +43,18 @@ inputs:
   group_sizes: [4, 8]
   min_members: 2
   singleton: S0
-  # 超长组只能改用已有的合法小组或逐项，逐项仍超长时记为未覆盖。
+  # 抽样前按绑定字段的原文与 JSON 转义长度筛选，冻结前离线核验全部实际请求。
+  # 模板预留只用于估算，eval.validate_workload_context 用真实编码器验收。
+  # 严禁截断正文套用原标签。历史未过滤快照中若仍有超长组，只能改用合法小组或逐项，逐项仍超长时记为未覆盖。
   truncate: false
+  context_admission:
+    context_limit: 32768
+    max_group_size: 8
+    template_reserve: 2368
+    max_filter_member_tokens: 3800
+    max_join_shared_tokens: 30000
+    max_join_member_tokens: 3800
+    unit_atomic: true
 
 # R、E、U、O。S0/S1 的证据限制在问题中，只有 S2 显式展开 E/U。
 rules:

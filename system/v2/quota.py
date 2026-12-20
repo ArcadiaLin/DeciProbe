@@ -119,23 +119,69 @@ def independent_topk(existing, plans, K: int) -> float:
     return total
 
 
-class MassIndex:
+class MassTotals:
+    """Exact dyadic sums for the supplied binary64 values, with a sorted rebuild oracle.
+
+    All denominators are powers of two. A common scale for each axis keeps
+    additions, withdrawals and differences exact even at tiny marginal costs.
+    """
+
+    def __init__(self, existing, hulls, K):
+        initial = Counter(float(v) for v in existing if v > 0)
+        values = set(initial)
+        unit = 1
+        for h in hulls.values():
+            for p in h:
+                if p.replaces is not None and p.replaces > 0:
+                    values.add(p.replaces)
+                for v, n in p.admits:
+                    if v > 0 and n > 0:
+                        values.add(v)
+                        unit = max(unit, float(n).as_integer_ratio()[1])
+        gain_unit = max((float(v).as_integer_ratio()[1] for v in values), default=1)
+
+        def scaled(x, scale):
+            num, den = float(x).as_integer_ratio()
+            return num * (scale // den)
+
+        self.scale = unit * gain_unit
+        self.K = int(K) * unit
+        gains = {v: scaled(v, gain_unit) for v in values}
+        self.initial = {gains[v]: n * unit for v, n in initial.items()}
+        self.values = sorted(gains.values(), reverse=True)
+        self.terms = {}
+        for h in hulls.values():
+            for p in h:
+                terms = [(gains[v], scaled(n, unit)) for v, n in p.admits if v > 0 and n > 0]
+                if p.replaces is not None and p.replaces > 0:
+                    terms.append((gains[p.replaces], -unit))
+                self.terms[id(p)] = terms
+
+    def rebuild(self, plans):
+        counts = self.initial.copy()
+        for p in plans:
+            for v, n in self.terms[id(p)]:
+                counts[v] = counts.get(v, 0) + n
+        left, result = self.K, 0
+        for v in sorted(counts, reverse=True):
+            take = min(left, max(0, counts[v]))
+            result += v * take
+            left -= take
+            if not left:
+                break
+        return result
+
+
+class MassIndex(MassTotals):
     """Segment tree of expected counts and sums. Each trial changes only its paths."""
 
     def __init__(self, existing, hulls, K):
-        values = {v for h in hulls.values() for p in h for v, _ in p.admits if v > 0}
-        values.update(
-            p.replaces for h in hulls.values() for p in h if p.replaces is not None and p.replaces > 0
-        )
-        initial = Counter(float(v) for v in existing if v > 0)
-        values.update(initial)
-        self.values = sorted(values, reverse=True)
-        self.K = K
-        self.size = 1 << max(0, (len(values) - 1).bit_length())
+        super().__init__(existing, hulls, K)
+        self.size = 1 << max(0, (len(self.values) - 1).bit_length())
         self.pos = {v: self.size + i for i, v in enumerate(self.values)}
-        self.count = [0.0] * (2 * self.size)
-        self.weight = [0.0] * (2 * self.size)
-        for v, n in initial.items():
+        self.count = [0] * (2 * self.size)
+        self.weight = [0] * (2 * self.size)
+        for v, n in self.initial.items():
             self.count[self.pos[v]] = n
             self.weight[self.pos[v]] = v * n
         for i in range(self.size - 1, 0, -1):
@@ -153,7 +199,10 @@ class MassIndex:
             self._pull(i)
 
     def value(self):
-        left, result, i = self.K, 0.0, 1
+        return self.numerator() / self.scale
+
+    def numerator(self):
+        left, result, i = self.K, 0, 1
         while left > 0:
             if self.count[i] <= left:
                 return result + self.weight[i]
@@ -167,21 +216,21 @@ class MassIndex:
         return result
 
     def swap(self, old: PlanPoint, new: PlanPoint, *, commit=False):
-        delta = defaultdict(float)
+        return self.swap_numerator(old, new, commit=commit) / self.scale
+
+    def swap_numerator(self, old, new, *, commit=False):
+        delta = defaultdict(int)
         for plan, sign in ((old, -1), (new, 1)):
-            for v, n in plan.admits:
-                if v > 0:
-                    delta[v] += sign * n
-            if plan.replaces is not None and plan.replaces > 0:
-                delta[plan.replaces] -= sign
+            for v, n in self.terms[id(plan)]:
+                delta[v] += sign * n
         saved = {}
         try:
             for v, d in delta.items():
                 if d:
                     i = self.pos[v]
                     saved[i] = self.count[i]
-                    self._set(i, max(0.0, self.count[i] + d))
-            return self.value()
+                    self._set(i, max(0, self.count[i] + d))
+            return self.numerator()
         finally:
             if not commit:
                 for i, n in saved.items():
