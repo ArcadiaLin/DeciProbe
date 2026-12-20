@@ -12,6 +12,9 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from math import exp, inf, isclose, log
 
+from ..contracts import group_required_paid_features
+from .gates import existence, witness_gate
+
 
 @dataclass
 class AuditReport:
@@ -51,14 +54,36 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
     F = contract["l_fp"]
     K = inf if contract["limit"] is None else contract["limit"]
     ref = contract["reference"]
+    gates_cfg = dict({"theta_open": 0.5, "theta0": 0.9, "theta1": 0.95}, **(cfg.get("catalog_gates") or {}))
 
-    # 1. dispatch uniqueness & integrity ------------------------------------------------------
+    # 1. dispatch uniqueness, paid-view prerequisites & observation/gate integrity --------------
     seen: dict[str, int] = {}
     per_account = defaultdict(float)
     per_purpose = defaultdict(float)
     extra_charge = 0.0
     s0_seen: dict[str, tuple[int, float | None]] = {}
     results_by_key = {}
+    mats = doc.get("stats", {}).get("materializations")
+    paid_feats: set[str] = (
+        set(cfg.get("paid_features", ()))
+        | {f for f, v in getattr(bundle, "feature_costs", ()) if v > 0}
+        | {m["feature"] for m in (mats or []) if "feature" in m}
+    )
+    if mats is not None:
+        for m in mats:
+            ch = m.get("charge", 0.0)
+            if ch is None or ch < 0:
+                fails.append(f"invalid materialization charge {m.get('key')}")
+            else:
+                per_account["part"] += ch
+                per_purpose[m["purpose"]] += ch
+        full_wave = {m["feature"]: int(m.get("wave", 0)) for m in mats if m.get("scope") == "full"}
+    else:
+        for purp in ("materialize_sample", "materialize_full"):
+            if purp in doc.get("by_purpose", {}):
+                per_account["part"] += doc["by_purpose"][purp]
+                per_purpose[purp] += doc["by_purpose"][purp]
+        full_wave = {pf: 0 for pf in paid_feats if doc["ledger"]["part"]["settled"] > 0}
     for w in doc["waves"]:
         res = {r["key"]: r for r in w.get("results", [])}
         for rq in w.get("requests", []):
@@ -90,6 +115,34 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
                 if o is not None and r["valid"] and o.probabilities and not isclose(o.probabilities[1], r["q"], abs_tol=1e-12):
                     fails.append(f"observation mismatch {k}")
                 s0_seen[k] = (w["wave"], r["q"] if r["valid"] else None)
+            elif a.kind in ("S1", "S2"):
+                for pf in group_required_paid_features(a.bucket, paid_feats):
+                    if pf not in full_wave or full_wave[pf] > w["wave"]:
+                        fails.append(f"paid-view group {k} dispatched before full materialization of {pf}")
+                fresh = tuple(rq.get("fresh", ()))
+                gt = r.get("gate")
+                if a.kind == "S1":
+                    if o is not None and r["valid"] and o.probabilities and not isclose(o.probabilities[1], r["q"], abs_tol=1e-12):
+                        fails.append(f"S1 observation mismatch {k}")
+                    g_exp = existence(r["q"] if r["valid"] else None, fresh, gates_cfg["theta_open"])
+                    if gt is None or gt.get("branch") != g_exp.branch or gt.get("verify") != list(g_exp.verify):
+                        fails.append(f"S1 gate mismatch {k}")
+                else:
+                    rp = r.get("probs")
+                    if o is not None and r["valid"] and o.probabilities and (
+                        rp is None
+                        or len(rp) != len(o.probabilities)
+                        or any(not isclose(x, y, abs_tol=1e-12) for x, y in zip(o.probabilities, rp))
+                    ):
+                        fails.append(f"S2 observation mismatch {k}")
+                    g_exp = witness_gate(tuple(rp) if (r["valid"] and rp) else None, fresh, gates_cfg["theta0"], gates_cfg["theta1"])
+                    if (
+                        gt is None
+                        or gt.get("branch") != g_exp.branch
+                        or gt.get("verify") != list(g_exp.verify)
+                        or gt.get("witness") != g_exp.witness
+                    ):
+                        fails.append(f"S2 gate mismatch {k}")
             if rq["account"] == "tune" and (a.kind != "S0" or a.tier != ref["tier"]):
                 fails.append(f"tuning charge on non-reference action {k}")
     cert = doc.get("certificate") or {}
@@ -111,7 +164,7 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
         delta = {"exec": released, "tune": -released}.get(acc, 0.0)
         if not isclose(_num(v["cap"]), _num(budgets[acc]) + delta, abs_tol=1e-9):
             fails.append(f"cap mismatch {acc}")
-        if not isclose(v["settled"], per_account.get(acc, 0.0), rel_tol=1e-9, abs_tol=1e-9) and acc in ("exec", "tune", "audit"):
+        if not isclose(v["settled"], per_account.get(acc, 0.0), rel_tol=1e-9, abs_tol=1e-9):
             fails.append(f"ledger mismatch {acc}: {v['settled']} vs {per_account.get(acc, 0.0)}")
         for st in ("inflight", "committed", "new"):
             if abs(v[st]) > 1e-9:

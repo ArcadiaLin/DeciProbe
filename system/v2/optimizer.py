@@ -43,6 +43,7 @@ class OptimizerPolicy:
         self.phase = "explore"
         self.m0: int | None = None
         self.sample: list[str] = []
+        self.sample_skipped: dict[str, str] = {}
         self.frozen: dict | None = None
         self.exec_waves = 0
         self.freeze_after_waves = freeze_after_waves
@@ -123,8 +124,12 @@ class OptimizerPolicy:
         K = E.contract.K
         existing = self._existing(E)
         if E.contract.mode == "utility":
-            return allocate(hulls, inf, K=K, existing=existing, need=need)
-        return allocate(hulls, E.ledger.available("exec"), K=K, existing=existing)
+            req = None if need is None else max(0.0, need)
+            return allocate(hulls, inf, K=K, existing=existing, need=req)
+        alloc = allocate(hulls, E.ledger.available("exec"), K=K, existing=existing)
+        if need is not None:
+            alloc.feasible = alloc.value >= need - 1e-12
+        return alloc
 
     # ================================================================== exploration
     def _explore(self, E: Engine, rec) -> Proposal | None:
@@ -134,8 +139,32 @@ class OptimizerPolicy:
             self.sample = E.perm[: self.m0]
             for c in self.sample:
                 E.store.items[c].sampled = True
-        remaining = [c for c in self.sample if E.scan_available(c)]
+        tiers = list(E.tiers) if E.m.adaptive_init_tier or not E.m.init_tier else [E.m.init_tier]
+        raw_rem = [c for c in self.sample if E.scan_available(c) and c not in self.sample_skipped]
+        remaining = []
+        for c in raw_rem:
+            it = E.store.items[c]
+            ok_t = [
+                t
+                for t in tiers
+                if E.point.get((t, c)) is not None
+                and E.costs.dispatchable(E.point[t, c])
+                and t not in it.failed
+            ]
+            if ok_t:
+                remaining.append(c)
+            else:
+                any_disp = any(
+                    E.point.get((t, c)) is not None and E.costs.dispatchable(E.point[t, c])
+                    for t in tiers
+                )
+                reason = "all_tiers_failed" if any_disp else "context_overflow"
+                self.sample_skipped[c] = reason
+                E.sample_skipped[c] = reason
+                E.unverified.setdefault(c, f"explore_{reason}")
         if not remaining:
+            if self.sample_skipped:
+                rec["explore_skipped"] = dict(self.sample_skipped)
             return None
         mu = self._mu(E)
         existing = self._existing(E)
@@ -145,13 +174,17 @@ class OptimizerPolicy:
         gap = None
         if E.contract.has_floor:
             gap = E.floor_gap(E.predicted_utility({b: pi0 for b in E.buckets}))
+            if E.contract.mode == "utility" and gap is not None and gap <= 0:
+                rec["explore_end"] = "floor_reached"
+                return None
         alloc = self._allocate(E, hulls, rec, need=gap)
         lam0 = alloc.lam
-        tiers = list(E.tiers) if E.m.adaptive_init_tier or not E.m.init_tier else [E.m.init_tier]
         A, F, K, cat = E.contract.A, E.contract.F, E.contract.K, E.catalog
         lead = remaining[0]
         per_item = []
         for t in tiers:
+            if t in E.store.items[lead].failed:
+                continue
             c = E.c_dir(t, lead)
             if c == inf:
                 continue
@@ -205,6 +238,8 @@ class OptimizerPolicy:
             "init_tier": t,
             "adaptive_init_tier": E.m.adaptive_init_tier,
         }
+        if self.sample_skipped:
+            diag["sample_skipped"] = dict(self.sample_skipped)
         return Proposal(reqs, len(reqs), None, diag)
 
     # ================================================================== scheme selection
@@ -252,11 +287,35 @@ class OptimizerPolicy:
                 hulls[b] = upper_hull(self._unit_points(E, b, bucket_cost[b], pis[b], mu, existing), b)
             gap = None
             if E.contract.has_floor:
-                gap = E.floor_gap(E.predicted_utility({}))
+                ub_info = {b: (sizes[b], len(bucket_sample[b])) for b in sizes}
+                gap = E.floor_gap(E.predicted_utility(pis, unjudged_buckets=ub_info))
             alloc = self._allocate(E, hulls, rec, need=gap)
-            evals.append({"scheme": sc.name, "value": alloc.value, "spent": alloc.spent, "lambda": alloc.lam, "pis": pis, "sizes": sizes, "n_buckets": len(sizes)})
+            evals.append(
+                {
+                    "scheme": sc.name,
+                    "value": alloc.value,
+                    "spent": alloc.spent,
+                    "feasible": alloc.feasible,
+                    "gap": gap,
+                    "lambda": alloc.lam,
+                    "pis": pis,
+                    "sizes": sizes,
+                    "n_buckets": len(sizes),
+                }
+            )
         valid = [e for e in evals if "value" in e]
-        best = max(valid, key=lambda e: (round(e["value"], 12), -e["n_buckets"])) if valid else {"scheme": "single"}
+
+        def _scheme_rank(e: dict) -> tuple:
+            if E.contract.mode == "utility":
+                gap_rem = max(0.0, (e["gap"] or 0.0) - e["value"])
+                if e["feasible"]:
+                    return (1, -round(e["spent"], 12), -round(gap_rem, 12), -e["n_buckets"])
+                return (0, -round(gap_rem, 12), -round(e["spent"], 12), -e["n_buckets"])
+            if E.contract.mode == "dual":
+                return (int(bool(e["feasible"])), round(e["value"], 12), -round(e["spent"], 12), -e["n_buckets"])
+            return (round(e["value"], 12), -round(e["spent"], 12), -e["n_buckets"])
+
+        best = max(valid, key=_scheme_rank) if valid else {"scheme": "single"}
         chosen = next(s for s in schemes if s.name == best["scheme"])
         if chosen.paid and not E.pay_feature_full(chosen.feature):
             chosen = next(s for s in schemes if s.feature is None)
@@ -278,7 +337,22 @@ class OptimizerPolicy:
                 directions[b] = g_dir
         E.set_partition(chosen, assign, directions)
         E.refresh_bucket_stats()
-        rec["scheme_selection"] = {"evaluations": evals, "chosen": chosen.name, "directions": directions, "global_direction": g_dir}
+        cov = {
+            "target_m0": len(self.sample),
+            "valid_judged": len(sample),
+            "skipped": dict(self.sample_skipped),
+            "missing": max(0, len(self.sample) - len(sample)),
+            "complete": len(sample) == len(self.sample) and not self.sample_skipped,
+            "biased": bool(self.sample_skipped),
+        }
+        E.stats["sample_coverage"] = cov
+        rec["scheme_selection"] = {
+            "evaluations": evals,
+            "chosen": chosen.name,
+            "directions": directions,
+            "global_direction": g_dir,
+            "sample_coverage": cov,
+        }
 
     # ================================================================== execution
     def _execute(self, E: Engine, rec) -> Proposal:
@@ -310,7 +384,7 @@ class OptimizerPolicy:
         gap = E.floor_gap(pred) if pred is not None else None
         if E.contract.mode == "utility" and gap is not None and gap <= 0:
             return Proposal([], 0, "floor_reached", {"phase": "execute", "predicted": pred, "floor_gap": gap})
-        alloc = self._allocate(E, hulls, rec, need=gap if E.contract.mode == "utility" else None)
+        alloc = self._allocate(E, hulls, rec, need=gap)
         lam_d = alloc.lam
         # ---- reduced plans: admitted only if Δ_b(s;d) > 0 at λ_d after the physical prescreen
         red_diag = []
@@ -336,7 +410,7 @@ class OptimizerPolicy:
             hulls2 = dict(hulls)
             for b, pts in admitted.items():
                 hulls2[b] = upper_hull(points.get(b, []) + pts, b)
-            alloc2 = self._allocate(E, hulls2, rec, need=gap if E.contract.mode == "utility" else None)
+            alloc2 = self._allocate(E, hulls2, rec, need=gap)
             ch2 = self._choices(hulls2, alloc2)
             if any(p.structure in ("S1", "S2") for p in ch2.values()):
                 hulls, used_alloc, lam = hulls2, alloc2, alloc2.lam
@@ -395,10 +469,8 @@ class OptimizerPolicy:
         if not E.m.rewave and self.exec_waves >= self.freeze_after_waves and self.frozen is None:
             self.frozen = {
                 "lam": lam,
-                "choices": {
-                    u: (p.name, p.tier, p.structure, p.G / max(1, p.detail.get("n", 1)), p.detail.get("c_max", inf))
-                    for u, p in choices.items()
-                },
+                "choices": {u: p for u, p in choices.items() if not u.startswith("up:")},
+                "pis": dict(pis),
             }
             diag["frozen"] = True
         return Proposal(probes + reqs, w, stop, diag)
@@ -432,13 +504,19 @@ class OptimizerPolicy:
         key = (b, kind, t, k)
         i = self._gptr.get(key, 0)
         out, scanned = [], 0
-        def dead(g):  # used, or fewer than two members can ever need a same-tier judgment
-            if g.key in E.used_groups:
+        def dead(g):  # used, non-dispatchable, or fewer than two members can ever need a same-tier judgment
+            if g.key in E.used_groups or not E.costs.dispatchable(g):
                 return True
+            r_t = E.store.rank[t]
             live = 0
             for c in g.members:
                 it = E.store.items[c]
-                if t not in it.ev and it.status != "closed":
+                if (
+                    it.status != "closed"
+                    and t not in it.ev
+                    and t not in it.failed
+                    and (it.best is None or E.store.rank[it.best] < r_t)
+                ):
                     live += 1
             return live < 2
 
@@ -449,7 +527,7 @@ class OptimizerPolicy:
         while j < len(lst) and scanned < limit:
             g = lst[j]
             j += 1
-            if g.key in E.used_groups:
+            if g.key in E.used_groups or not E.costs.dispatchable(g):
                 continue
             scanned += 1
             seen_members.update(g.members)
@@ -592,7 +670,7 @@ class OptimizerPolicy:
             if p.structure in ("S1", "S2"):
                 key = (b, p.structure, p.tier, int(p.name.split(":k")[-1]))
                 for g, fr, gain, cost in group_windows.get(key, [])[: max(1, look // max(1, key[3]))]:
-                    if gain - lam * cost >= -1e-12 or lam == 0:
+                    if gain > 0 and gain - lam * cost >= -1e-12:
                         reqs.append(Request(g, "group", gain=gain, predicted=cost, fresh=fr, reason=f"{p.name}"))
                 rest_n = p.detail.get("rest_n", 0)
                 if rest_n > 0:
@@ -695,15 +773,22 @@ class OptimizerPolicy:
                 est = structure_estimate(stats, so, pi, tau_K(mu, A, F), k, opt_vp)
                 best = None
                 for g in lst[:64]:
+                    if not E.costs.dispatchable(g):
+                        continue
                     cd = [E.c_dir(t, c) for c in g.members]
                     if any(c == inf for c in cd):
                         continue
                     cg = E.costs.call(g, E.P.reference_w)
                     if cg / sum(cd) >= vp.rho_max:
                         continue
-                    missing = [c for c in g.members if t not in E.store.items[c].ev and (t, c) not in sched and t not in E.store.items[c].inflight]
-                    if any(E.store.items[c].status == "closed" or c in E.group_inflight for c in g.members):
+                    if any(
+                        E.store.items[c].status == "closed"
+                        or c in E.group_inflight
+                        or t in E.store.items[c].failed
+                        for c in g.members
+                    ):
                         continue
+                    missing = [c for c in g.members if t not in E.store.items[c].ev and (t, c) not in sched and t not in E.store.items[c].inflight]
                     c_extra = cg + sum(E.c_dir(t, c) for c in missing)
                     if best is None or c_extra < best[0]:
                         best = (c_extra, g, missing, cg, cd)
@@ -716,19 +801,52 @@ class OptimizerPolicy:
                 d_gain = m * ((F + mu) * (1 - pi) * min(est.r0, f1) - (A - mu) * pi * min(est.r1, h1)) if admit_branch else 0.0
                 d_cost = sum(cd) - (cg + est.q_verify * sum(cd))
                 delta_opt = d_gain + lam * d_cost
+                # If the bucket currently runs a superior non-direct plan (e.g. cascade or another
+                # reduction), deduct its per-item net advantage over same-tier direct (§5.1).
+                surplus = 0.0
+                if not p.name.startswith(f"direct:{t}:") and B.n_rem > 0:
+                    cov_f = float(p.detail.get("coverage", 1.0))
+                    arr_t = E.sorted_costs(b, t)
+                    if len(arr_t):
+                        n_d = max(1, ceil(cov_f * len(arr_t) - 1e-9))
+                        d_cov = scan_point(b, t, n_d, float(arr_t[:n_d].sum()), pi, mu, cat, A, F, E.contract.K, self._existing(E))
+                        net_cur_item = (p.G - lam * p.C) / max(1, p.detail.get("n", 1))
+                        net_dir_item = (d_cov.G - lam * d_cov.C) / n_d
+                        surplus = max(0.0, net_cur_item - net_dir_item)
+                delta_vs_cur = delta_opt - m * surplus
                 per_group_cost = cg + est.q_verify * sum(cd)
-                n_rem = min(len(lst) - 1, E.ledger.available("exec") / max(per_group_cost, 1e-12))
-                lhs = n_rem * max(0.0, delta_opt)
+                pz1 = pi * h1 + (1.0 - pi) * f1
+                quota_groups = (E.contract.K / max(m * pz1, 1e-6)) if (E.contract.K != inf and admit_branch) else inf
+                cap_groups = max(0.0, B.n_rem / max(1, m) - 1.0)
+                n_rem = min(
+                    float(len(lst) - 1),
+                    cap_groups,
+                    quota_groups,
+                    E.ledger.available("exec") / max(per_group_cost, 1e-12),
+                )
+                lhs = n_rem * max(0.0, delta_vs_cur)
                 rhs = lam * c_extra
-                row = {"bucket": b, "kind": kind, "tier": t, "k": k, "delta_opt": delta_opt, "n_rem": n_rem, "lhs": lhs, "rhs": rhs, "c_extra": c_extra}
+                row = {
+                    "bucket": b,
+                    "kind": kind,
+                    "tier": t,
+                    "k": k,
+                    "delta_opt": delta_opt,
+                    "delta_vs_current": delta_vs_cur,
+                    "n_rem": n_rem,
+                    "lhs": lhs,
+                    "rhs": rhs,
+                    "c_extra": c_extra,
+                }
                 ok = lhs > rhs and c_extra <= budget_left
                 row["admitted"] = ok
                 diag["considered"].append(row)
                 if not ok:
                     continue
-                out.append(Request(g, "probe_group", fresh=tuple(range(m)), extra=True, predicted=cg, reason=f"probe:{kind}:{t}:k{k}"))
+                out.append(Request(g, "probe_group", fresh=tuple(range(m)), extra=True, predicted=cg, reason=f"probe:{kind}:{t}:k{k}", probe_id=g.key))
                 for c in missing:
-                    out.append(Request(E.point[t, c], "probe_pair", extra=True, predicted=E.c_dir(t, c), reason=f"probe_pair:{g.key[:16]}"))
+                    sched.add((t, c))
+                    out.append(Request(E.point[t, c], "probe_pair", extra=True, predicted=E.c_dir(t, c), reason=f"probe_pair:{g.key[:16]}", probe_id=g.key))
                 budget_left -= c_extra
                 n_probes += 1
                 if n_probes >= E.P.probes_per_wave:
@@ -739,24 +857,107 @@ class OptimizerPolicy:
     def _execute_frozen(self, E: Engine, rec) -> Proposal:
         """Probe-then-freeze / no re-wave ablation: reuse the first plan and λ."""
         lam = self.frozen["lam"]
+        K = E.contract.K
         mu = self._mu(E)
-        reqs = []
-        for u, (name, tier, structure, g_item, c_max) in sorted(self.frozen["choices"].items()):
-            if u.startswith("up:") or "|" in u or name == DEFER:
+        pis = {b: self.frozen.get("pis", {}).get(b, B.pi_rand) for b, B in E.buckets.items()}
+        pred = E.predicted_utility(pis) if E.contract.has_floor else None
+        gap = E.floor_gap(pred) if pred is not None else None
+        if E.contract.mode == "utility" and gap is not None and gap <= 0:
+            return Proposal([], 0, "floor_reached", {"phase": "execute_frozen", "lambda": lam, "predicted": pred, "floor_gap": gap})
+        reqs: list[Request] = []
+        look = E.P.scan_lookahead
+        bucket_diag = {}
+        for u, p in sorted(self.frozen["choices"].items()):
+            if u.startswith("up:") or p.name == DEFER:
                 continue
+            n_plan = max(1, p.detail.get("n", 1))
+            c_max = p.detail.get("c_max", inf)
+            if u.endswith("|closed"):
+                b = u.split("|", 1)[0]
+                ids = E.closed_available(b)
+                if not ids:
+                    continue
+                up_cost = p.detail.get("upgrade_cost", 0.0) / n_plan
+                g_item = p.G / n_plan
+                bucket_diag[u] = {"plan": p.name, "frozen": True}
+                for c in ids[:look]:
+                    self._scan_req(E, reqs, c, p.tier, g_item, up_cost, lam, f"frozen:{u}:{p.name}", c_max)
+                continue
+            b = u
+            B = E.buckets.get(b)
+            if B is None or B.n_rem <= 0:
+                continue
+            bucket_diag[u] = {"plan": p.name, "frozen": True}
+            if p.structure in ("S1", "S2"):
+                k = int(p.name.split(":k")[-1])
+                so = B.structs.get((p.structure, p.tier, k))
+                _, gfirst, _ = signal_branches(pis[b], p.tier, mu, E.catalog, E.contract.A, E.contract.F)
+                if so is not None and so.exited:
+                    bucket_diag[u]["fallback"] = f"exited:{so.exit_reason}"
+                    got = 0
+                    for c in E.iter_scan(b):
+                        n0 = len(reqs)
+                        self._scan_req(E, reqs, c, p.tier, gfirst, 0.0, lam, f"frozen_exit:{p.name}")
+                        got += len(reqs) - n0
+                        if got >= look:
+                            break
+                    continue
+                window, _, _ = self._group_window(E, b, p.structure, p.tier, k)
+                rho_ok = [x for x in window if x[2] / sum(x[3]) < E.P.valuation.rho_max]
+                q_verify = float(p.detail.get("q_verify", 1.0))
+                n_mem_p = max(1e-12, float(p.detail.get("n_members", 1.0)))
+                du = float(p.detail.get("delta_u_members", 0.0)) / n_mem_p
+                loss_m = float(p.detail.get("lost_upgrade", 0.0)) / n_mem_p
+                for g, fr, cg, cd in rho_ok[: max(1, look // max(1, k))]:
+                    m = len(fr)
+                    gain = m * (gfirst + du + loss_m)
+                    cost = cg + q_verify * sum(cd)
+                    if gain > 0 and gain - lam * cost >= -1e-12:
+                        reqs.append(Request(g, "group", gain=gain, predicted=cost, fresh=fr, reason=f"frozen:{p.name}"))
+                if p.detail.get("rest_n", 0) > 0 or not rho_ok:
+                    in_groups = {g.members[j] for g, fr, _, _ in rho_ok for j in fr}
+                    for c in E.next_scan(b, look):
+                        if c in in_groups:
+                            continue
+                        self._scan_req(E, reqs, c, p.tier, gfirst, 0.0, lam, f"frozen:{p.name}:rest")
+                continue
+            up_cost = p.detail.get("upgrade_cost", 0.0) / n_plan
+            g_item = p.G / n_plan
             got = 0
-            for c in E.iter_scan(u):
+            for c in E.iter_scan(b):
                 n0 = len(reqs)
-                self._scan_req(E, reqs, c, tier, g_item, 0.0, lam, f"frozen:{name}", c_max)
+                self._scan_req(E, reqs, c, p.tier, g_item, up_cost, lam, f"frozen:{p.name}", c_max)
                 got += len(reqs) - n0
-                if got >= E.P.scan_lookahead:
+                if got >= look:
                     break
-        if E.m.upgrades:
-            for u, hull in self._upgrade_units(E, mu).items():
-                best = max(hull[1:], key=lambda p: (p.G - lam * p.C, -p.C))
-                if best.G - lam * best.C >= 0:
-                    reqs.append(Request(E.point[best.tier, u[3:]], "upgrade", gain=best.G, predicted=best.C, reason=f"frozen:{best.name}"))
+        up_units = self._upgrade_units(E, mu) if E.m.upgrades else {}
+        for u, hull in up_units.items():
+            best = max(hull[1:], key=lambda pt: (pt.G - lam * pt.C, -pt.C))
+            if best.G - lam * best.C >= 0:
+                reqs.append(Request(E.point[best.tier, u[3:]], "upgrade", gain=best.G, predicted=best.C, reason=f"frozen:{best.name}"))
         reqs.sort(key=lambda r: (-(r.gain / max(r.predicted, 1e-15)), r.action.key))
-        stop = None if reqs else "no_positive_gain"
-        w = E.P.batch.fixed if not E.P.batch.adaptive else 32
-        return Proposal(reqs, w, stop, {"phase": "execute_frozen", "lambda": lam})
+        stop = None
+        if not reqs:
+            stop = "no_positive_gain" if E.ledger.available("exec") > 0 else "budget_exhausted"
+            if all(B.n_rem == 0 for B in E.buckets.values()) and not up_units:
+                stop = "domain_exhausted"
+        lead = reqs[0] if reqs else None
+        w, wdiag = (E.P.batch.fixed, {"mode": "none"})
+        if lead is not None:
+            lb = E.store.items[lead.action.members[0]].bucket
+            unc = any(bucket_uncertainty(B, E.P.kappa) > E.P.batch.uncertain_rel_sd for B in E.buckets.values() if B.n_rem)
+            ratios = sorted((r.gain / max(r.predicted, 1e-15) for r in reqs[:2]), reverse=True)
+            close = len(ratios) == 2 and ratios[0] > 0 and (ratios[0] - ratios[1]) / ratios[0] < E.P.batch.close_ratio
+            boundary = K != inf and (abs(mu - E.last_mu) > 1e-12 or (E.last_returned_n < K <= len(E.store.returned())))
+            w, wdiag = choose_wave_size(
+                E.P.batch,
+                lambda w_: E.costs.call(lead.action, w_),
+                K,
+                len(E.store.returned()),
+                pis.get(lb, 0.2),
+                beta_H(E.P.batch, unc, close, boundary),
+                len(reqs),
+            )
+        E.last_mu = mu
+        E.last_returned_n = len(E.store.returned())
+        return Proposal(reqs, w, stop, {"phase": "execute_frozen", "lambda": lam, "buckets": bucket_diag, "batch": wdiag, "predicted": pred, "floor_gap": gap})

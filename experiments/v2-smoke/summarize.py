@@ -16,8 +16,8 @@ def f(x, nd=1):
 
 
 def main(path):
-    with (Path(path) / "results.csv").open() as f:
-        rows = list(csv.DictReader(f))
+    with (Path(path) / "results.csv").open() as fp:
+        rows = list(csv.DictReader(fp))
     ok = [r for r in rows if r["status"] == "ok"]
     print(f"runs={len(rows)} ok={len(ok)} audit_ok={sum(r['audit_ok'] == 'True' for r in ok)} "
           f"errors={len(rows) - len(ok)} overrun_runs={sum(int(r['overruns'] or 0) > 0 for r in ok)}")

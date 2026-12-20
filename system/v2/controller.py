@@ -12,6 +12,7 @@ requests, (3) add tuning anchors from B_tune, (4) reserve under the tail guard a
 
 from __future__ import annotations
 
+import heapq
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -33,6 +34,8 @@ from .layer2 import Executor, Request, Result
 from .state import EvidenceStore
 from .trace import RunResult
 from .utility import expected_min_K_M, logit, platt
+
+ANCHOR_COUNT_UNITS = ("anchors", "calls", "count")
 
 
 @dataclass
@@ -138,6 +141,8 @@ class Engine:
         # (bucket, lower tier) -> candidate -> (frozen logit, reference decision, source)
         self._pairs: dict[tuple[str, str], dict[str, tuple[float, int, str]]] = defaultdict(dict)
         self._prev_returned: set[str] = set()
+        self.sample_skipped: dict[str, str] = {}
+        self.materialization_log: list[dict] = []
         self.set_partition(Scheme("single"), {"all": list(self.cands)})
         self.cpu += time.process_time() - t0
 
@@ -166,7 +171,7 @@ class Engine:
         out = []
         for j, c in enumerate(g.members):
             it = self.store.items[c]
-            if tier in it.ev or tier in it.inflight or c in self.group_inflight:
+            if not self.store.needs_tier(c, tier) or c in self.group_inflight:
                 continue
             if it.status == "closed" or it.witness_of:
                 continue
@@ -209,11 +214,25 @@ class Engine:
                 if it.sampled and it.status == "judged":
                     B.n_sample += 1
                     B.sample_sum += it.p
+                elif it.status == "judged" and it.p is not None:
+                    B.scanned_n += 1
+                    B.scanned_sum += it.p
+                    B.scanned_p[c] = it.p
+                elif it.status == "closed" and it.p_closed is not None:
+                    B.closed.append(c)
+                    B.closed_p[c] = it.p_closed
+                    B.closed_sum += it.p_closed
                 if it.status == "unjudged":
                     B.n_rem += 1
                     for t in self.tiers:
                         B.cost_sum[t] += self._finite(self.c_dir(t, c))
             self.buckets[b] = B
+        if self._pairs:
+            repaired: dict[tuple[str, str], dict[str, tuple[float, int, str]]] = defaultdict(dict)
+            for (_old_b, t), cmap in self._pairs.items():
+                for cid, val in cmap.items():
+                    repaired[self.store.items[cid].bucket, t][cid] = val
+            self._pairs = repaired
         del old
         self._index_groups()
 
@@ -257,7 +276,10 @@ class Engine:
 
     def remove_from_pool(self, cid: str) -> None:
         B = self.buckets[self.store.items[cid].bucket]
-        B.avail[B.pos[cid]] = False
+        pos = B.pos[cid]
+        if not B.avail[pos]:
+            return
+        B.avail[pos] = False
         B.n_rem = max(0, B.n_rem - 1)
         for t in self.tiers:
             B.cost_sum[t] = max(0.0, B.cost_sum[t] - self._finite(self.c_dir(t, cid)))
@@ -309,7 +331,8 @@ class Engine:
         s = sum(B.sample_sum for B in self.buckets.values())
         if n == 0:
             return self.catalog.selectivity_prior
-        k0 = self.P.pbar_prior_weight
+        # Missing sample slots due to context overflow / readout failure shrink conservatively to prior (§2.2).
+        k0 = self.P.pbar_prior_weight + len(self.sample_skipped)
         return (k0 * self.catalog.selectivity_prior + s) / (k0 + n)
 
     def refresh_bucket_stats(self) -> None:
@@ -317,27 +340,64 @@ class Engine:
         for B in self.buckets.values():
             B.pi_rand = (self.P.kappa * pbar + B.sample_sum) / (self.P.kappa + B.n_sample)
 
-    def predicted_utility(self, pis: dict[str, float]) -> dict:
+    def predicted_utility(self, pis: dict[str, float], *, unjudged_buckets=None) -> dict:
         """E[U | H] = V_K(H) - L_FN E[min(K, M*) | H] and the paired reference difference."""
-        mean = var = 0.0
+        m_det = 0
+        mean_rand = var_rand = 0.0
+        item_ps: list[float] = []
         for it in self.store.items.values():
-            if it.status == "judged":
-                mean += it.p
-                var += it.p * (1 - it.p)
+            if it.status == "judged" and it.p is not None:
+                item_ps.append(it.p)
+                if it.best == self.ref.tier:
+                    m_det += int(it.p >= 0.5)
+                else:
+                    mean_rand += it.p
+                    var_rand += it.p * (1.0 - it.p)
             elif it.status == "closed" and it.p_closed is not None:
-                mean += it.p_closed
-                var += it.p_closed * (1 - it.p_closed)
-        for b, B in self.buckets.items():
-            n_u = B.n_rem
-            pi = pis.get(b, B.pi_rand)
-            mean += n_u * pi
-            var += n_u * pi * (1 - pi) + n_u * n_u * pi * (1 - pi) / (self.P.kappa + B.n_sample + 1)
+                item_ps.append(it.p_closed)
+                mean_rand += it.p_closed
+                var_rand += it.p_closed * (1.0 - it.p_closed)
+        bucket_rows = (
+            [(b, float(n_u), int(n_s), pis[b]) for b, (n_u, n_s) in unjudged_buckets.items()]
+            if unjudged_buckets is not None
+            else [(b, float(B.n_rem), B.n_sample, pis.get(b, B.pi_rand)) for b, B in self.buckets.items()]
+        )
+        unjudged_blocks: list[tuple[float, float]] = []
+        for _b, n_u, n_s, pi in bucket_rows:
+            if n_u <= 0:
+                continue
+            mean_rand += n_u * pi
+            var_rand += n_u * pi * (1.0 - pi) + n_u * n_u * pi * (1.0 - pi) / (self.P.kappa + n_s + 1.0)
+            unjudged_blocks.append((pi, n_u))
+        mean = m_det + mean_rand
         K = self.contract.K
-        emk = expected_min_K_M(mean, var, K)
+        if K == inf:
+            emk = mean
+        elif K <= 0:
+            emk = 0.0
+        else:
+            k_int = int(K)
+            k_rem = max(0.0, K - m_det)
+            emk_raw = min(K, float(m_det)) + expected_min_K_M(mean_rand, var_rand, k_rem)
+            top_items = heapq.nlargest(k_int, item_ps) if len(item_ps) > 2 * k_int else sorted(item_ps, reverse=True)[:k_int]
+            blocks = [(p_val, 1.0) for p_val in top_items] + unjudged_blocks
+            blocks.sort(key=lambda x: -x[0])
+            rem_k = float(K)
+            lb = 0.0
+            for p_val, cnt in blocks:
+                if rem_k <= 1e-12 or p_val <= 0.0:
+                    break
+                take = min(rem_k, cnt)
+                lb += p_val * take
+                rem_k -= take
+            ub = min(K, mean)
+            emk = min(ub, max(lb, emk_raw))
         V = self.store.index.V()
         u = V - self.contract.l_fn * emk
         d_ref = V - self.contract.A * emk
-        return {"V": V, "E_M": mean, "Var_M": var, "E_minKM": emk, "utility": u, "paired_vs_reference": d_ref}
+        if -1e-12 < d_ref < 1e-12:
+            d_ref = 0.0
+        return {"V": V, "E_M": mean, "Var_M": var_rand, "M_det": m_det, "E_minKM": emk, "utility": u, "paired_vs_reference": d_ref}
 
     def floor_gap(self, pred: dict) -> float | None:
         """Required additional expected gain to meet the floor (<= 0 means met)."""
@@ -360,6 +420,9 @@ class Engine:
             return False
         self.revealed[feature].update(self.vault.reveal(feature, new))
         self.stats[f"feature_sample_{feature}"] += fee
+        self.materialization_log.append(
+            {"key": key, "wave": self.wave, "feature": feature, "scope": "sample", "purpose": "materialize_sample", "charge": fee, "n_cids": len(new)}
+        )
         return True
 
     def pay_feature_full(self, feature: str) -> bool:
@@ -368,10 +431,14 @@ class Engine:
         fee_total = self.vault.fees[feature]
         paid = fsum(e.amount for k, e in self.ledger.entries.items() if k.startswith(f"feature:{feature}:"))
         fee = max(0.0, fee_total - paid)
-        if not self.ledger.settle_auxiliary(f"feature:{feature}:full", "part", fee, purpose="materialize_full"):
+        key = f"feature:{feature}:full"
+        if not self.ledger.settle_auxiliary(key, "part", fee, purpose="materialize_full"):
             return False
         self.revealed[feature].update(self.vault.reveal(feature, self.cands))
         self.materialized.add(feature)
+        self.materialization_log.append(
+            {"key": key, "wave": self.wave, "feature": feature, "scope": "full", "purpose": "materialize_full", "charge": fee, "n_cids": len(self.cands)}
+        )
         return True
 
     # ------------------------------------------------------------------ main loop
@@ -415,14 +482,24 @@ class Engine:
     # ------------------------------------------------------------------ obligations
     def _obligation_requests(self) -> list[Request]:
         out = []
-        for ck, ob in sorted(self.obligations.items()):
+        for ck in sorted(self.obligations):
+            ob = self.obligations[ck]
+            kept = []
             for cid in ob["members"]:
                 if not self.store.needs_tier(cid, ob["tier"]):
+                    self.store.items[cid].witness_of = ""
                     continue
                 a = self.point.get((ob["tier"], cid))
-                if a is None:
+                if a is None or not self.costs.dispatchable(a) or a.key in self.dispatched:
+                    self.store.items[cid].witness_of = ""
+                    self.unverified.setdefault(cid, f"verification_unavailable:{ob['group']}")
+                    self.unfulfilled.append({"group": ob["group"], "cid": cid, "reason": "verification_unavailable", "wave": self.wave})
                     continue
+                kept.append(cid)
                 out.append(Request(a, "verify", "exec", 0.0, gain=0.0, reason=f"obligation:{ob['group']}", commit_key=ck))
+            ob["members"] = kept
+            if not kept:
+                self._finish_obligation(ck)
         return out
 
     # ------------------------------------------------------------------ tuning anchors
@@ -434,17 +511,25 @@ class Engine:
         self.stats["tune_released"] += amount
         return True
 
+    def _tune_is_count(self) -> bool:
+        return self.ledger.budgets.unit("tune") in ANCHOR_COUNT_UNITS
+
     def _can_buy_anchors(self) -> bool:
-        # local reference anchors are priced in the execution unit; a differently priced (e.g.
-        # money) calibration service needs the external adapter (extensions.PricedExternalOracle)
+        # local reference anchors may be capped in the execution unit or by anchor count (§1.2);
+        # a differently priced (e.g. money) calibration service uses extensions.PricedExternalOracle
         b = self.ledger.budgets
+        if b.unit("tune") == b.unit("exec"):
+            min_tune = self._min_ref_cost
+        elif self._tune_is_count():
+            min_tune = 1.0
+        else:
+            return False
         return (
             self.m.calibration
             and self.has_reference
             and self.P.anchor_batch > 0
             and b.tune > 0
-            and b.unit("tune") == b.unit("exec")
-            and self.ledger.available("tune") >= self._min_ref_cost - 1e-12
+            and self.ledger.available("tune") >= min_tune - 1e-12
             and any(t != self.ref.tier and t in self.catalog.map_prior for t in self.tiers)
         )
 
@@ -556,35 +641,75 @@ class Engine:
         gamma = self.tail.gamma()
         rejected: list[tuple[str, str]] = []
         alpha_cap = self.m.probe_alpha * self.contract.budgets.exec
+        count_tune = self._tune_is_count()
+
+        def drop_last_probe(reason_tag: str) -> None:
+            p_groups = [r for r in probes if r.purpose == "probe_group"]
+            if p_groups:
+                victim = p_groups[-1]
+                probes.remove(victim)
+                new.remove(victim)
+                rejected.append((victim.action.key, reason_tag))
+                still_needed = {
+                    (g.action.tier, c)
+                    for g in probes
+                    if g.purpose == "probe_group"
+                    for c in g.action.members
+                }
+                for op in [
+                    r for r in probes
+                    if r.purpose == "probe_pair" and (r.action.tier, r.action.members[0]) not in still_needed
+                ]:
+                    probes.remove(op)
+                    new.remove(op)
+                    rejected.append((op.action.key, reason_tag))
+            else:
+                r = probes.pop()
+                new.remove(r)
+                rejected.append((r.action.key, reason_tag))
+
         while True:
             acts = [r.action for r in obligations + new + anchors]
             pred = self.costs.wave(acts)
+            rem_commit = {
+                ck: (self.ledger.entries[ck].amount if ck in self.ledger.entries else 0.0)
+                for ck in {r.commit_key for r in obligations if r.commit_key}
+            }
             short = 0.0
             for r in obligations:
-                c = self.ledger.entries.get(r.commit_key)
-                have = c.amount if c else 0.0
-                short += max(0.0, pred[r.action.key] - have)
+                have = rem_commit.get(r.commit_key, 0.0)
+                take = min(have, pred[r.action.key])
+                if r.commit_key in rem_commit:
+                    rem_commit[r.commit_key] = have - take
+                short += pred[r.action.key] - take
             follow = fsum(self._followup_amount(r.action, r.fresh) for r in new if r.action.kind in ("S1", "S2") and not r.extra)
             new_cost = fsum(pred[r.action.key] for r in new)
             extra_new = fsum(pred[r.action.key] for r in new if r.extra)
-            ok_exec = gamma * (new_cost + follow) + short <= self.ledger.available("exec") + 1e-12
+            exec_need = gamma * (new_cost + follow) + short
+            ok_exec = exec_need <= self.ledger.available("exec") + 1e-12
             ok_probe = self.ledger.extra_used() + extra_new <= alpha_cap + 1e-12 or extra_new == 0
-            tune_cost = fsum(pred[r.action.key] for r in anchors)
+            tune_cost = float(len(anchors)) if count_tune else fsum(pred[r.action.key] for r in anchors)
             ok_tune = tune_cost <= self.ledger.available("tune") + 1e-12
-            if ok_exec and ok_probe and ok_tune:
+            ok_pools = True
+            for pool in self.ledger.budgets.pools:
+                room = pool.cap - fsum(self.ledger.used(a) for a in pool.accounts)
+                need_pool = (exec_need if "exec" in pool.accounts else 0.0) + (tune_cost if "tune" in pool.accounts else 0.0)
+                if need_pool > room + 1e-12:
+                    ok_pools = False
+                    break
+            if ok_exec and ok_probe and ok_tune and ok_pools:
                 break
-            if not ok_tune and anchors:
-                rejected.append((anchors.pop().action.key, "tune_budget"))
+            if (not ok_tune or not ok_pools) and anchors:
+                rejected.append((anchors.pop().action.key, "tune_budget" if not ok_tune else "pool_budget"))
                 continue
             if not ok_probe and probes:
-                r = probes.pop()
-                new.remove(r)
-                rejected.append((r.action.key, "probe_cap"))
+                drop_last_probe("probe_cap")
+                continue
+            if (not ok_exec or not ok_pools) and probes:
+                drop_last_probe("tail_guard" if gamma > 1 else "exec_budget")
                 continue
             if new:
                 r = new.pop()
-                if r in probes:
-                    probes.remove(r)
                 rejected.append((r.action.key, "tail_guard" if gamma > 1 else "exec_budget"))
                 continue
             if obligations:
@@ -606,11 +731,11 @@ class Engine:
             if r.action.kind in ("S1", "S2") and not r.extra:
                 fu = (f"commit:{r.action.key}", self._followup_amount(r.action, r.fresh))
             if self.ledger.reserve(r.action.key, "exec", p, purpose=r.purpose, extra=r.extra, followup=fu):
-                out.append(Request(r.action, r.purpose, "exec", p, r.fresh, r.extra, r.gain, r.reason))
+                out.append(Request(r.action, r.purpose, "exec", p, r.fresh, r.extra, r.gain, r.reason, probe_id=r.probe_id))
             else:
                 rejected.append((r.action.key, "reservation_failed"))
         for r in anchors:
-            p = pred[r.action.key]
+            p = 1.0 if count_tune else pred[r.action.key]
             if self.ledger.reserve(r.action.key, "tune", p, purpose="anchor"):
                 out.append(Request(r.action, "anchor", "tune", p, reason=r.reason))
             else:
@@ -643,18 +768,25 @@ class Engine:
                         self.group_inflight.add(c)
                         self.remove_from_pool(c)
         results = self.executor.execute(reqs)
-        pred_total = fsum(r.predicted for r in reqs)
+        exec_unit = self.ledger.budgets.unit("exec")
+        count_tune = self._tune_is_count()
+        pred_total = fsum(r.predicted for r in reqs if self.ledger.budgets.unit(r.account) == exec_unit)
         act_total = 0.0
+        settled_charges: dict[str, float] = {}
         updates, closed, new_obl = [], [], []
         touched_map: set[tuple[str, str]] = set()
         for res in results:
             r = res.request
             a = r.action
-            self.ledger.settle(a.key, res.charge)
-            act_total += res.charge
-            self.stats[f"cost_{r.purpose}"] += res.charge
+            charge = 1.0 if (r.account == "tune" and count_tune) else res.charge
+            settled_charges[a.key] = charge
+            self.ledger.settle(a.key, charge)
+            if self.ledger.budgets.unit(r.account) == exec_unit:
+                act_total += charge
+            self.stats[f"cost_{r.purpose}"] += charge
             if a.kind == "S0":
                 cid = a.members[0]
+                was_closed = cid in self.buckets[self.store.items[cid].bucket].closed_p
                 before, after = self.store.record_s0(cid, a.tier, res.q, a.key, self.wave)
                 if res.q is None:
                     self.unverified[cid] = f"invalid_readout:{a.key}"
@@ -664,12 +796,15 @@ class Engine:
                 elif self.m.calibration:
                     self._collect_pairs(cid, a.tier, touched_map)
                 updates.append({"cid": cid, "tier": a.tier, "key": a.key, "purpose": r.purpose, "p_before": before, "p_after": after})
-                self._on_p_change(cid, before, after, purpose=r.purpose)
+                self._on_p_change(cid, before, after, purpose=r.purpose, was_closed=was_closed)
                 if r.purpose == "verify" and r.commit_key in self.obligations:
                     ob = self.obligations[r.commit_key]
-                    so = self._struct_online(ob["bucket"], ob["struct"])
-                    so.realized_cost += res.charge
-                    ob["members"] = [c for c in ob["members"] if self.store.needs_tier(c, ob["tier"])]
+                    ob["verify_charge"] = ob.get("verify_charge", 0.0) + charge
+                    ob["members"] = [
+                        c
+                        for c in ob["members"]
+                        if ob["tier"] in self.store.items[c].inflight or self.store.needs_tier(c, ob["tier"])
+                    ]
                     if not ob["members"]:
                         self._finish_obligation(r.commit_key)
             elif a.kind == "S4":
@@ -708,7 +843,7 @@ class Engine:
             {
                 "key": x.request.action.key,
                 "valid": x.valid,
-                "charge": x.charge,
+                "charge": settled_charges[x.request.action.key],
                 "q": x.q,
                 "probs": list(x.probs) if x.probs else None,
                 "gate": None if x.gate is None else {"verify": list(x.gate.verify), "branch": x.gate.branch, "witness": x.gate.witness},
@@ -733,19 +868,25 @@ class Engine:
 
     def _return_to_pool(self, cid: str) -> None:
         B = self.buckets[self.store.items[cid].bucket]
-        B.avail[B.pos[cid]] = True
+        pos = B.pos[cid]
+        if B.avail[pos]:
+            return
+        B.avail[pos] = True
         B.n_rem += 1
         for t in self.tiers:
             B.cost_sum[t] += self._finite(self.c_dir(t, cid))
 
-    def _on_p_change(self, cid, before, after, purpose: str = "") -> None:
+    def _on_p_change(self, cid, before, after, purpose: str = "", *, was_closed: bool = False) -> None:
         self.dirty.add(cid)
         it = self.store.items[cid]
         B = self.buckets[it.bucket]
         if after is None:
             return
-        if it.sampled or (purpose == "scan" and B.random_order and before is None) or cid in B.random_ids:
-            # uniform draws: the initial sample, and scans of buckets visited in random order
+        if cid in B.closed_p:
+            was_closed = True
+            B.closed_sum = max(0.0, B.closed_sum - B.closed_p.pop(cid))
+        if it.sampled or (purpose == "scan" and B.random_order and not was_closed and before is None) or cid in B.random_ids:
+            # uniform draws: the initial sample, and unscreened scans of buckets visited in random order
             if before is None:
                 B.n_sample += 1
                 B.sample_sum += after
@@ -754,14 +895,16 @@ class Engine:
             else:
                 B.sample_sum += after - before
         elif cid in B.scanned_p:
-            # MAP and upgrades revise the original scan, never append a new sample.
+            # MAP and upgrades revise the existing non-sample item, never append a new sample.
             B.scanned_sum += after - B.scanned_p[cid]
             B.scanned_p[cid] = after
-        elif purpose in ("scan", "verify") and before is None:
+        elif before is None:
+            # First judgment of a non-sample item; only unscreened directed scans enter `recent` (§2.2).
             B.scanned_n += 1
             B.scanned_sum += after
-            B.recent.append(cid)
             B.scanned_p[cid] = after
+            if purpose == "scan" and not B.random_order and not was_closed:
+                B.recent.append(cid)
 
     def _struct_online(self, bucket: str, skey) -> StructOnline:
         B = self.buckets[bucket]
@@ -788,8 +931,7 @@ class Engine:
         so = self._struct_online(bucket, skey)
         so.n_groups += 1
         so.branches[gate.branch] += 1
-        so.realized_cost += res.charge
-        so.direct_equiv += fsum(self._finite(self.c_dir(a.tier, a.members[j])) for j in r.fresh)
+        deq = fsum(self._finite(self.c_dir(a.tier, a.members[j])) for j in r.fresh)
         for j in r.fresh:
             self.group_inflight.discard(a.members[j])
         verify = set(gate.verify)
@@ -803,9 +945,14 @@ class Engine:
                 continue
             if a.kind == "S2" and gate.branch == "one" and gate.witness == j:
                 continue
-            self.store.close(c, a.key, p_closed)
-            self.buckets[bucket].closed.append(c)
-            closed.append(c)
+            if self.store.items[c].status != "judged":
+                self.store.close(c, a.key, p_closed)
+                B = self.buckets[bucket]
+                if c not in B.closed_p:
+                    B.closed.append(c)
+                B.closed_sum += p_closed - B.closed_p.get(c, 0.0)
+                B.closed_p[c] = p_closed
+                closed.append(c)
         new_obl = []
         members = [a.members[j] for j in sorted(verify)]
         if gate.branch == "one" and gate.witness is not None and gate.witness not in r.fresh:
@@ -844,26 +991,46 @@ class Engine:
                         if self.store.items[c].status == "unjudged":
                             self._return_to_pool(c)
             if kept:
-                self.obligations[fkey] = {"group": a.key, "struct": skey, "bucket": bucket, "members": list(kept), "tier": a.tier, "branch": gate.branch}
+                self.obligations[fkey] = {
+                    "group": a.key,
+                    "struct": skey,
+                    "bucket": bucket,
+                    "members": list(kept),
+                    "tier": a.tier,
+                    "branch": gate.branch,
+                    "group_charge": res.charge,
+                    "verify_charge": 0.0,
+                    "direct_equiv": deq,
+                }
                 for c in kept:
                     if a.kind == "S2" and gate.branch == "one":
                         self.store.items[c].witness_of = a.key
                         self.dirty.add(c)
                 new_obl.append({"commit": fkey, "members": list(kept), "branch": gate.branch})
-        if gate.branch in ("closed", "close"):
+            else:
+                so.realized_cost += res.charge
+                so.direct_equiv += deq
+                self._check_exit(bucket, skey)
+        if not members:
+            so.realized_cost += res.charge
+            so.direct_equiv += deq
             self._check_exit(bucket, skey)
         return closed, new_obl
 
     def _finish_obligation(self, ck: str) -> None:
         ob = self.obligations.pop(ck)
         self.ledger.release(ck)
+        so = self._struct_online(ob["bucket"], ob["struct"])
+        so.realized_cost += ob.get("group_charge", 0.0) + ob.get("verify_charge", 0.0)
+        so.direct_equiv += ob.get("direct_equiv", 0.0)
         self._check_exit(ob["bucket"], ob["struct"])
 
     def _check_exit(self, bucket, skey) -> None:
         if not self.m.struct_exit:
             return
         so = self._struct_online(bucket, skey)
-        if so.exited or so.n_groups < self.P.exit_min_groups or so.direct_equiv <= 0:
+        pending = sum(1 for ob in self.obligations.values() if ob["bucket"] == bucket and ob["struct"] == skey)
+        if so.exited or (so.n_groups - pending) < self.P.exit_min_groups or so.direct_equiv <= 0:
             return
         if so.realized_cost / so.direct_equiv >= self.P.exit_ratio:
             so.exited = True
@@ -910,6 +1077,9 @@ class Engine:
     def freeze(self, t0: float) -> RunResult:
         for ck in list(self.obligations):
             ob = self.obligations.pop(ck)
+            so = self._struct_online(ob["bucket"], ob["struct"])
+            so.realized_cost += ob.get("group_charge", 0.0) + ob.get("verify_charge", 0.0)
+            so.direct_equiv += ob.get("direct_equiv", 0.0)
             for c in ob["members"]:
                 self.unverified.setdefault(c, f"obligation_unfulfilled:{ob['group']}")
                 self.unfulfilled.append({"group": ob["group"], "cid": c, "reason": "stopped_before_verification", "wave": self.wave})
@@ -931,6 +1101,7 @@ class Engine:
         stats.update({f"n_{k}": v for k, v in counts.items()})
         stats["waves"] = self.wave
         stats["scheme"] = self.scheme.name
+        stats["materializations"] = list(self.materialization_log)
         stats["map_fits"] = {f"{b}|{t}": v for (b, t), v in self.map_fits.items()}
         stats["structs"] = {
             f"{b}|{k[0]}|{k[1]}|{k[2]}": {
@@ -967,7 +1138,9 @@ class Engine:
                 "params": to_dict(self.P),
                 "policy": getattr(self.policy, "name", type(self.policy).__name__),
                 "tiers": list(self.tiers),
+                "paid_features": sorted(self.paid_feats),
                 "catalog_platt": {t: list(v) for t, v in self.catalog.platt.items()},
+                "catalog_gates": dict(self.catalog.gates),
             },
             extra_used=self.ledger.extra_used(),
             cpu_seconds=self.cpu,

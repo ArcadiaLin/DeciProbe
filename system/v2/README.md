@@ -43,12 +43,12 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 | 段 | 内容 |
 |---|---|
 | `task`、`split`、`data` | 题目、切分（开发用 `test` = `external-natural-v1`）、付费视图费用。默认 BGE-M3 费用沿用 Main3 冻结口径，未知题目为无穷大（永远不可支付，因而依赖 BGE 分桶的冻结组也不会泄漏） |
-| `catalog` | Catalog 来源快照与切分（默认 `development-v1` 的 `cal`），`leave_task_out: true` 时用其余七题构建迁移目录 |
-| `query` | `op`、`limit`（`null` 为全额）、`weights`（R_TP、L_FP、L_FN）、`reference`（档位、阈值、协议）、`budgets`（`part/exec/tune/audit`，数值或 `{mult, tier}` 表示相对某档全表逐项费用；`total` 为同单位总上限；`units` 声明异构单位）、`utility_floor` 或 `epsilon_ref` |
+| `catalog` | Catalog 来源快照与切分（默认 `development-v1` 的 `cal`），`leave_task_out: true` 时仅用其余七题特征与各源任务桶边界构建迁移目录（零目标任务信息） |
+| `query` | `op`、`limit`（`null` 为全额）、`weights`（R_TP、L_FP、L_FN）、`reference`（档位、阈值、协议、并列规则 `tie_rule`）、`budgets`（`part/exec/tune/audit`，数值或 `{mult, tier}`；`total` 为同单位总上限；`units` 声明异构单位，其中 `tune` 支持 `gpu_s` 或 `anchors` 条数限额）、`utility_floor` 或 `epsilon_ref` |
 | `strategy` | `optimizer`、`fixed_tier`、`fixed_lexical`、`band_cascade`、`interleaved_cascade`、`probe_then_freeze` |
 | `mechanisms` | 消融开关，见 §4 |
 | `params` | 估计器参数（种子、κ、m0 规则、预留方式、批量、尾波护栏等） |
-| `backend` | `wave_surface`（按实际子批大小用硬件曲面结算，可加漂移/残差扰动）或 `replay`（冻结静态费用） |
+| `backend` | `wave_surface`（按实际子批大小用硬件曲面结算，支持 `drift`、`residual_multipliers` 或 `empirical_residuals`）、`replay`（冻结静态费用）、`local_dm`、`bounded_dm` 或 `instance` |
 | `certification` | 可选的冻结后发证：`{epsilon, delta, seed}`，需 `budgets.audit > 0` 且有限 K |
 
 ### 2.1 在线校准与额外采购
@@ -60,6 +60,7 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 | `budgets: {total: 100}` | 开发默认预留 5 卡秒买锚点，初始执行 95 卡秒。另指定的 `part`、`audit` 从初始执行份额扣除 |
 | `budgets: {total: 100, tune_share: 0}` | 全部给执行，仍复用合格配对 |
 | `budgets: {exec: 100, tune: 5}` | 额外提供 5 卡秒，两个上限独立。只给 `exec` 时不额外采购 |
+| `budgets: {exec: 100, tune: 8, units: {tune: anchors}}` | 按锚点条数独立限额（最多额外采购 8 个参考锚点），实耗按单位分列，不与 `gpu_s` 相加 |
 | `mechanisms.reuse_exec_pairs: false` | 只用专门采购的锚点更新映射 |
 | `mechanisms.calibration: false` | 保持冻结映射，关闭额外采购和 MAP 更新，已取得的参考判断仍用于个体判决 |
 
@@ -115,22 +116,22 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 |---|---|---|---|
 | §1.1 | U(R,Y;K)、g(p)、A、F；配对差只算对称差 | `utility.utility/g/paired_difference` | 已实现 |
 | §1.1 | 统一参考：Y_i = 1[q_ref ≥ 阈值]，取得参考判决时 p_i = Y_i | `contract.ReferenceProtocol`、`state._calibrate` | 已实现（阈值默认 0.5，可配置） |
-| §1.1 | 绝对下限需 E[min(K,M*)]；相对参照差 E[D] = V_K − A·E[min(K,M*)]（参照为参考协议逐项计划） | `utility.expected_min_K_M`、`controller.predicted_utility/floor_gap` | 近似：M* 用独立伯努利 + 桶选择率不确定性的正态近似 |
-| §1.2 | 四项预算、S/I/P/N、同单位池、只给总额时的预留份额、异构单位不相加 | `budget.Ledger`、`contract.Budgets/Pool/from_total` | 已实现，自动预留的调优余额可单向退回执行 |
-| §1.2 | 预算 / 效用下限 / 双约束三种口径 | `contract.mode`、`frontier.allocate(need=)` | 已实现：下限模式以达标所需增益求 λ，达标即停止并记录 |
+| §1.1 | 绝对下限需 E[min(K,M*)]；相对参照差 E[D] = V_K − A·E[min(K,M*)]（参照为参考协议逐项计划） | `utility.expected_min_K_M`、`controller.predicted_utility/floor_gap` | 近似：拆出已确认参考档阳性 M_det 后对随机余量做正态近似，并施加样本路径下界 max_{\|S\|≤K} Σ p̂_i 与 Jensen 上界 min(K, E[M*])，保证配对差恒 ≤ 0 |
+| §1.2 | 四项预算、S/I/P/N、同单位池、只给总额时的预留份额、按锚点条数限额、异构单位不相加 | `budget.Ledger`、`contract.Budgets/Pool/from_total`、`controller._can_buy_anchors` | 已实现，自动预留的调优余额可单向退回执行；支持 `tune` 按 `anchors` 条数计费并保持 `TailGuard` 单位隔离 |
+| §1.2 | 预算 / 效用下限 / 双约束三种口径 | `contract.mode`、`frontier.allocate(need=)`、`optimizer._select_scheme/_allocate` | 已实现：纯下限模式优先达标并最小化期望成本（探索或执行达标即停）；双约束模式在预算内最大化期望效用、同效用选低成本并记录达标可行性 |
 | §1.3 | 正收益录取、零收益可录、同分按标识；μ_{-i}、τ*_K | `utility.AdmissionIndex`、`tau_K` | 已实现（增量有序结构，不做每波全表排序） |
-| §2.1 | 冻结 Catalog、版本摘要、目录与查询内证据分离 | `catalog.Catalog`、`catalog_build` | 已实现；统计全部以 9B 参考判决为目标，只用 cal 切分模型输出 |
+| §2.1 | 冻结 Catalog、版本摘要、跨任务留一隔离、目录与查询内证据分离 | `catalog.Catalog`、`catalog_build`、`api.catalog_for` | 已实现；统计全部以 9B 参考判决为目标，`leave_task_out` 仅使用源任务特征与桶边界 |
 | §2.1 | 参考判决复用与协议隔离 | `state.EvidenceStore`（每档首个有效判决）、`api`/`Engine` 协议一致性检查 | 已实现于查询作用域内；跨运行不共享已付费状态 |
 | §2.1 | Ĉ(W) = Σ_D Σ_a ĉ(L_a,|D|)，超窗不可派发 | `costs.CostModel.wave` | 已实现（子批键默认按档，与 `WaveSurfaceReplayBackend` 一致） |
-| §2.2 | m0 = min{N',64,max(16,⌊0.02N'⌋)}，固定种子均匀无放回 | `layer1.m0_size`、`optimizer._explore` | 已实现 |
+| §2.2 | m0 = min{N',64,max(16,⌊0.02N'⌋)}，固定种子均匀无放回，缺失覆盖记录 | `layer1.m0_size`、`optimizer._explore/_select_scheme` | 已实现；超窗或全档读出失败的样本项记入 `sample_coverage` 并向目录先验保守收缩 |
 | §2.2 | 初始选档 argmax Ĝ_init − λ_0 Ĉ_init，λ_0 来自全域单桶前沿；无可行档位时缩批 | `optimizer._explore` | 已实现；定额下 Ĝ_init 用联合 top-K |
 | §2.2 | π̂_b = (κ p̄ + Σ p̂)/(κ + |S_b|) | `controller.refresh_bucket_stats` | 已实现（p̄ 为样本均值；`params.pbar_prior_weight` 可选地向目录先验收缩，默认 0） |
-| §2.2 | 单桶/BM25/关键词分区，按相同余额比较预计效用 | `optimizer._select_scheme` | 已实现；方案比较使用直扫与级联计划（约简在执行期逐波准入） |
+| §2.2 | 单桶/BM25/关键词分区，按相同余额或下限目标比较方案 | `optimizer._select_scheme` | 已实现；按候选方案各自桶分布估计下限缺口，兼容预算、纯下限与双约束三种口径 |
 | §2.2 | 方向识别，负相关证据充分时反转 | `layer1.direction` | 近似：Spearman ρ，z = ρ√(n−1) < −1.2816 时反转；桶内样本 ≥ 8 时用桶内估计 |
-| §2.2 | 局部选择率：近期窗口估计下一段，随机样本估计剩余区域 | `layer1.Bucket.remainder_pi/local_pi` | 近似：剩余正例 E[(T−F)_+]（T 由随机样本的 Beta 后验给出），与近期窗口按 κ_local 混合；随机顺序桶的扫描项计为均匀样本 |
-| §2.2 | 结构在线统计（关组/单核验/全展开频率、实际核验费用） | `layer1.StructOnline`、`controller._apply_group` | 已实现 |
-| §2.2 | BGE-M3：先付样本费只解锁样本值，采用后补差额 | `controller.pay_feature_sample/full` | 已实现（扩展，默认关闭） |
-| §2.3 | 逐项、存在性约简、唯一见证约简及门控 | `gates.existence/witness_gate`、`layer2.Executor` | 已实现；组结论不覆盖逐项判决，已付同档判断不重派 |
+| §2.2 | 局部选择率：近期窗口估计下一段，随机样本估计剩余区域 | `layer1.Bucket.remainder_pi/local_pi`、`controller._on_p_change` | 近似：剩余正例 E[(T−F)_+] / n_rem（F 含样本、已判非样本与关组后验之和），仅非筛选定向 `scan` 进入近期窗口 `recent`（排除 `verify`/`probe_pair`/关组重开） |
+| §2.2 | 结构在线统计（关组/单核验/全展开频率、实际核验费用） | `layer1.StructOnline`、`controller._apply_group/_finish_obligation` | 已实现（按已完成核验的完整组对齐累计组调用与全部成员核验实耗及逐项等价成本） |
+| §2.2 | BGE-M3：先付样本费只解锁样本值，采用后补差额 | `controller.pay_feature_sample/full` | 已实现（扩展，默认关闭；物化事件记入统计供独立审计核验） |
+| §2.3 | 逐项、存在性约简、唯一见证约简及门控 | `gates.existence/witness_gate`、`layer2.Executor`、`state.needs_tier` | 已实现；组结论不覆盖逐项判决，已有同档或更高档判决及已失败读出均不重派 |
 | §2.3 | 已有同档阳性触发开组时省去 S1 | `controller.group_known_positive` | 已实现 |
 | §3.1 | Δ_K 一步增益与共享名额共同取前 K | `frontier.allocate`（伪录取多重集）、`utility.topk_sum_with_pseudo` | 近似：期望录取数作为分数计数的联合 top-K |
 | §3.1 | Ĝ_first（二元信号，各分支取正部） | `utility.G_first`、`valuation.signal_branches` | 已实现；信号阈值取 τ_K(μ)，h/f 来自 cal 上校准分数分布 |
@@ -138,21 +139,21 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 | §3.1 | d±、Ĝ_up = (A−μ)d₊ + (F+μ)d₋，同分母 | `utility.transition_deltas/G_up`、`valuation.upgrade_unit_points` | 近似：P(高档判决 | Y, 低档分数区间) 取自 cal 配对样本，再乘当前 p_i 构成四个转移频率 |
 | §3.2 | Ĉ_s(G) = c_s(G) + Σ P(i∈D_G) c_dir,i；ρ_phys 物理预筛 | `valuation.reduced_point`、`optimizer._eval_reduced` | 已实现；回退概率由目录条件统计（按组内参考阳性数 0/1/≥2）在桶选择率下混合，并与在线计数按伪计数融合，取保守上界 |
 | §3.2 | σ、ρ_phys = 1 − σ(1 − 1/k)、两种省算条件 | `utility.shared_cost_fraction/rho_phys_affine/saving_condition_*` | 已实现（在线诊断记录隐含 σ） |
-| §3.2 | U_s − U_d = F N_FP − A N_TP，期望 k[F(1−p)r₀ − A p r₁] | `utility.skip_utility_delta/expected_skip_delta`、`valuation.reduced_point` | 已实现；定额时以 (A−μ)、(F+μ) 代入；仅在 Ĝ_first 判定直扫会录取的分支计入 |
+| §3.2 | U_s − U_d = F N_FP − A N_TP，期望 k[F(1−p)r₀ − A p r₁] | `utility.skip_utility_delta/expected_skip_delta`、`valuation.reduced_point` | 已实现；定额时以 (A−μ)、(F+μ) 代入，双信号分支均纳入联合 top-K 伪录取 |
 | §3.2 | 失去个体证据后放弃的跨档复核机会 | `valuation.cascade_bonus_net` | 近似：跳过概率 × 级联复核在当前 λ 下的净值 |
 | §3.3 | 分区非支配计划、上凸包、按斜率分配、λ | `frontier.upper_hull/allocate` | 已实现；直扫计划按最便宜优先的覆盖层级给出多点 |
 | §3.3 | 级联计划：以概率 q 升级的条件收益与成本 | `valuation.cascade_points/cascade_bins` | 已实现 |
 | §3.3 | Δ_b(s;d) > 0 才与其他档位竞争 | `optimizer._eval_reduced` | 已实现；若最终无桶选中约简，λ 与调度回退为不含约简的结果（保证“无分组派发不改变公共调度”） |
-| §3.3 | 入选计划下一步按 Ĝ/Ĉ 竞争波位；动态退出 | `optimizer._next_steps`、`controller._check_exit` | 已实现（实耗/逐项等价 ≥ `exit_ratio` 停发新组，已有核验义务保留） |
+| §3.3 | 入选计划下一步按 Ĝ/Ĉ 竞争波位；冻结执行与动态退出 | `optimizer._next_steps/_execute_frozen`、`controller._check_exit` | 已实现（冻结路径保留分组计划、级联附加费与自适应批量；实耗/逐项等价 ≥ `exit_ratio` 停发新组并回退同档直扫，已有核验义务保留） |
 | §4.1 | w* = argmax η_K / (ĉ_lead(w)[1 + β_H(w−1)])，n_fill、η_K | `batching.choose_wave_size`、`utility.eta_K` | 已实现；β_H 的上调规则为原型超参数 |
-| §4.2 | S+I+P+N ≤ B；组至少锁定 min c_dir；关组释放、开组补足；见证不可支付保持未判 | `budget`、`controller._reserve/_apply_group` | 已实现；`reservation` 支持 lock_min / cover_max / cover_all |
-| §4.2 | γ_H(Ĉ(W_new) + P_new) ≤ D_free | `batching.TailGuard`、`controller._reserve` | 已实现；不能承诺逐路径硬预算，超支如实记录 |
+| §4.2 | S+I+P/N ≤ B；组至少锁定 min c_dir；关组释放、开组补足；见证不可支付保持未判 | `budget`、`controller._reserve/_apply_group` | 已实现；同组多成员共享承诺按剩余余额逐条抵扣；`reservation` 支持 lock_min / cover_max / cover_all |
+| §4.2 | γ_H(Ĉ(W_new) + P_new) ≤ D_free | `batching.TailGuard`、`controller._reserve` | 已实现；余额不足时优先裁剪额外试探及其孤立配对，再裁正常执行；超支如实记录 |
 | §4.3 | 义务优先、重估、装波、更新、停止条件、乐观停止保护 | `controller.run`、`optimizer._optimistic` | 已实现 |
-| §5.1 | 配对试探、额外成本集合、C_extra ≤ α_probe B_exec（不预扣）、摊销准入 n_rem[Δ^opt]_+ > λ Ĉ_extra | `optimizer._probes`、`controller._resolve_probes`、`budget.extra_used` | 已实现；Δ^opt 取乐观（反向保守）估计 |
+| §5.1 | 配对试探、额外成本集合、C_extra ≤ α_probe B_exec（不预扣）、摊销准入 n_rem[Δ^opt]_+ > λ Ĉ_extra | `optimizer._probes`、`controller._resolve_probes`、`budget.extra_used` | 已实现；同波共用配对只计一次，`n_rem` 同时受剩余候选组数与 `LIMIT K` 名额限制，且扣减当前更优计划的净优势 |
 | §5.2 | 冻结 Platt、锚点四段分层、桶间轮询、每批 ≤ 4、MAP（1+Δa > 0）、后验刷新 | `calibration.map_fit/AnchorSelector`、`controller._refresh_map` | 已实现；Σ₀ 由 cal 上词法分层的偏移离散度给出（下限 0.05、上限 1.0） |
-| §5.2 | 外部按金额计费的校准服务 | `extensions.PricedExternalOracle` | 接口：未验证映射时拒绝替代 Y_i；tune 单位与执行单位不同时本地锚点自动关闭 |
-| §5.3 | 冻结后发证 A(K−|R|) + (A+F)U_n^FP ≤ ε | `certify.certify` | 已实现：超几何上界，检查点风险 6δ/(π²j²)；只针对有限 K 的返回集 |
-| §5.4 | 结构风险 Beta 更新、MAP 局部高斯近似、去重与父版本 | `maintenance.maintain` | 已实现（离线工具，不在查询内调用） |
+| §5.2 | 外部按金额计费的校准服务 | `extensions.PricedExternalOracle` | 接口：未验证映射时拒绝替代 Y_i；金额单位时本地锚点自动关闭 |
+| §5.3 | 冻结后发证 A(K−|R|) + (A+F)U_n^FP ≤ ε | `certify.certify` | 已实现：超几何上界，检查点风险 6δ/(π²j²)；先前参考档读出失败项按误报保守计入，不重复派发 |
+| §5.4 | 结构风险 Beta 更新、MAP 局部高斯近似、去重与父版本 | `maintenance.maintain` | 已实现（多桶按 Laplace 似然增量合并，先验精度只计一次；不在查询内调用） |
 | §6.1 | 注册契约四项 | `extensions.REGISTRY` | 已实现（S1、S2、S4） |
 | §6.2 | 实体评分 p̃ = Σ_{a≻b}P(a|e₁)P(b|e₂)，不同实体只计一次 | `extensions.pair_score/distinct_entity_actions`、引擎 S4 结算 | 接口与计费已实现；优化器默认计划空间不含 S4（外部八题无 S4 观测） |
 | §6.3 | 小包联合状态 | — | 未实现（系统描述只说明接口） |
@@ -174,7 +175,8 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 | 特征隔离、跨波核验、定额替补、结构退出 | `test_paid_feature_hidden_until_paid`、`test_witness_failing_s0_is_not_returned`（承诺跨波）、`test_quota_substitute_value_reduces_recheck_value`、`test_structure_exit_after_realized_cost_exceeds_direct` |
 | 发证、目录维护、外部校准、协议隔离、system 不依赖 eval | `test_certification_uses_audit_budget_only`、`test_catalog_maintenance_beta_and_gaussian_update`、`test_external_oracle_requires_validated_mapping`、`test_catalog_reference_must_match_query_protocol`、`test_system_never_imports_eval` |
 | CPU 调度 | `test_cpu_scheduling_scales_without_full_table_work`、`test_cost_capped_plan_does_not_starve_scan_order` |
-| 审计能发现篡改 | `test_audit_detects_tampering` |
+| 审计能发现篡改 | `test_audit_detects_tampering`、`test_v2_audit_fixes.py::test_audit_catches_part_tampering_unpaid_group_and_gate_tampering` |
+| 在线配对复用、自动份额释放与审计回归专项 | `test_v2_online_calibration.py`、`test_v2_audit_fixes.py`（覆盖选择率隔离、跨档/失败读出防护、`utility/dual` 选型、`paired_vs_reference ≤ 0`、冻结分组与退出、承诺抵扣与试探裁剪、留一目录隔离、多桶 MAP 维护、锚点条数限额、超窗探索覆盖与实机后端接口） |
 
 ## 6. 运行记录与审计
 
@@ -182,7 +184,7 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 
 逐波记录包括：阶段、λ（及不含约简时的 λ）、μ_K、分区方案与方向、每个计划单元的上凸包点（名称、Ĝ、Ĉ）、每桶入选计划与净值、约简评估（Ĝ_s、Ĉ_s、Ĝ_d、Ĉ_d、Δ、回退与风险估计、准入理由）、复核单元数、批量评分、试探准入记录、预留前后账本、派发请求（用途、科目、预测费用、增益、理由）、拒绝理由、观测与门控结果、概率更新、新增义务、关组成员、校准拟合、返回集增删、V_K。
 
-`audit.audit_result` 独立核对：派发唯一且与动作目录一致、观测未被篡改、各科目实耗与账本一致且冻结时无在途/承诺、超支均已报告、试探费用上限、每个已判候选的证据依赖与概率可由观测和记录的校准参数重算、返回集等于按记录概率重新录取的前 K 项、逐波增删可复现最终返回集、核验义务已兑现或已报告、见证与关组成员不能无逐项证据返回、停止原因存在。
+`audit.audit_result` 独立核对：派发唯一且与动作目录一致、逐项与分组（`S0/S1/S2`）原生观测与门控输出未被篡改、付费视图组仅在全量物化后派发、四科目（`part/exec/tune/audit`）实耗与账本一致且冻结时无在途/承诺、超支均已报告、试探费用上限、每个已判候选的证据依赖与概率可由观测和记录的校准参数重算、返回集等于按记录概率重新录取的前 K 项、逐波增删可复现最终返回集、核验义务已兑现或已报告、见证与关组成员不能无逐项证据返回、停止原因存在。离线评测 `eval/v2_eval.py` 按 `reference.tie_rule` 重建参考判决，并同时报告参考档对人工标注的质量（`reference_vs_gold`）、全域阳性数 `M`、可满足名额 `satisfiable_quota`、实际返回数与缺额 `shortfall`。
 
 ## 7. 假设与原型参数（集中暴露于 `config.Params`）
 

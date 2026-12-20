@@ -100,6 +100,7 @@ class EvidenceStore:
         before = it.p
         if q is None:
             it.failed[tier] = key  # failure is not a negative
+            it.witness_of = ""
             return before, it.p
         if tier in it.ev:  # duplicate protocol evidence is never re-dispatched; keep the first
             return before, it.p
@@ -148,10 +149,20 @@ class EvidenceStore:
     def mu_minus(self, cid: str | None) -> float:
         return self.index.mu_minus(cid)
 
-    def needs_tier(self, cid: str, tier: str) -> bool:
-        """True if a same-tier direct judgment is still missing and not in flight."""
+    def has_tier_or_higher(self, cid: str, tier: str) -> bool:
+        """True if `cid` already has settled or in-flight pointwise evidence at >= `tier`."""
         it = self.items[cid]
-        return tier not in it.ev and tier not in it.inflight
+        r = self.rank[tier]
+        if it.best is not None and self.rank[it.best] >= r:
+            return True
+        return any(self.rank[t] >= r for t in it.inflight if t in self.rank)
+
+    def needs_tier(self, cid: str, tier: str) -> bool:
+        """True if a same-tier direct verification is still missing, dispatchable, and not superseded."""
+        it = self.items[cid]
+        if tier in it.ev or tier in it.failed or tier in it.inflight:
+            return False
+        return not self.has_tier_or_higher(cid, tier)
 
     def decision_record(self, cid: str) -> dict:
         it = self.items[cid]

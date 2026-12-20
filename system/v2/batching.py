@@ -69,6 +69,10 @@ class TailGuard:
     prior: tuple[float, float] = (1.0, 0.05)
     history: deque = field(default_factory=lambda: deque(maxlen=8))
 
+    def __post_init__(self):
+        if self.history.maxlen != self.window:
+            self.history = deque(self.history, maxlen=self.window)
+
     def observe(self, predicted: float, actual: float) -> None:
         if predicted > 1e-12:
             self.history.append(actual / predicted)

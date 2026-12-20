@@ -54,8 +54,15 @@ def maintain(catalog: Catalog, results, *, source_ids=None, apply_map: bool = Tr
         for tier, items in precisions.items():
             if tier not in new.map_prior:
                 continue
-            P = sum(H for _, H in items)
-            m = np.linalg.solve(P, sum(H @ th for th, H in items))
+            m0, cov0 = catalog.map_prior[tier]
+            m0 = np.asarray(m0, float)
+            P0 = np.linalg.inv(np.asarray(cov0, float))
+            # Each J_b = H_{lik,b} + P_0 already contains P_0; combine likelihood increments once (§5.4).
+            P = P0 + sum((H - P0) for _, H in items)
+            info = P0 @ m0 + sum((H @ th - P0 @ m0) for th, H in items)
+            if np.any(np.linalg.eigvalsh(P) <= 1e-12):
+                continue
+            m = np.linalg.solve(P, info)
             new.map_prior[tier] = (m, np.linalg.inv(P))
     if len(ratios) >= 2:
         new.cost_ratio_prior = (float(np.mean(ratios)), float(np.std(ratios, ddof=1)))

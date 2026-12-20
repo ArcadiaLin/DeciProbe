@@ -20,8 +20,13 @@ from pathlib import Path
 import yaml
 
 from ..hardware_cost import HardwareCostSurface
+from ..layer2.backends.measured import BoundedDM, LocalDM
 from ..layer2.backends.replay import ReplayBackend
-from ..layer2.backends.wave_replay import WaveSurfaceReplayBackend
+from ..layer2.backends.wave_replay import (
+    DEFAULT_BATCHES_CSV,
+    WaveSurfaceReplayBackend,
+    load_empirical_residual_multipliers,
+)
 from .batching import BatchParams
 from .catalog import Catalog
 from .catalog_build import build_catalog
@@ -56,23 +61,30 @@ def catalog_for(
         srcs = [t for t in EXT8 if t != task]
     else:
         srcs = sources or [task]
-    key = hashlib.sha256(
-        json.dumps([task, sorted(srcs), split, str(snapshot), reference.key, gates or {}], sort_keys=True).encode()
-    ).hexdigest()[:16]
+    is_transfer = leave_task_out or (task not in srcs)
+    key_payload = [task, sorted(srcs), split, str(snapshot), reference.key, gates or {}]
+    if is_transfer or len(srcs) > 1:
+        key_payload.append("multi_v2")
+    key = hashlib.sha256(json.dumps(key_payload, sort_keys=True).encode()).hexdigest()[:16]
     path = Path(cache_dir) / f"{task}-{key}.json"
     if path.exists():
         return Catalog.load(path)
     feats = {}
+    src_specs = {}
     for t in srcs:
         f, _ = load_features(t, split)
-        feats.update(f)
+        for cid, fv in f.items():
+            feats[f"{t}::{cid}"] = fv
+        src_specs[t] = load_bucket_specs(t)
+    target_specs = None if is_transfer else src_specs.get(task) or load_bucket_specs(task)
     cat = build_catalog(
         snapshot,
         srcs,
         split=split,
         reference=reference,
         target_task=task,
-        bucket_specs=load_bucket_specs(task),
+        bucket_specs=target_specs,
+        source_bucket_specs=src_specs if (is_transfer or len(srcs) > 1) else None,
         features=feats,
         gates=gates,
     )
@@ -151,19 +163,47 @@ def contract_from(q: dict, data: TaskData, cost_model: CostModel) -> QueryContra
 # ----------------------------------------------------------------------------- backend
 def make_backend(spec: dict, data: TaskData):
     kind = spec.get("kind", "wave_surface")
+    ref_w = int(spec.get("reference_w", 32))
+    if "instance" in spec or kind == "instance":
+        be = spec["instance"]
+        mode = spec.get(
+            "cost_mode",
+            "static" if spec.get("surface") is None and getattr(be, "budget_mode", "") == "measured_bounded" else "surface",
+        )
+        surf = HardwareCostSurface.load(spec.get("surface", DEFAULT_SURFACE)) if mode == "surface" else None
+        return be, CostModel(surface=surf, mode=mode, reference_w=ref_w)
     if kind == "replay":
         return ReplayBackend(data.bundle), CostModel(mode="static")
+    if kind == "bounded_dm":
+        be = BoundedDM(spec["execute_bounded"], spec["bound_source"])
+        mode = spec.get("cost_mode", "static" if "surface" not in spec else "surface")
+        surf = HardwareCostSurface.load(spec["surface"]) if mode == "surface" else None
+        return be, CostModel(surface=surf, mode=mode, reference_w=ref_w)
     surface = HardwareCostSurface.load(spec.get("surface", DEFAULT_SURFACE))
     if kind == "wave_surface":
+        res_mults = spec.get("residual_multipliers")
+        if res_mults is None and spec.get("empirical_residuals"):
+            csv_path = DEFAULT_BATCHES_CSV if spec["empirical_residuals"] is True else spec["empirical_residuals"]
+            res_mults = load_empirical_residual_multipliers(surface, csv_path)
+        default_label = "emp_resid" if res_mults is not None else "det_surface"
         be = WaveSurfaceReplayBackend(
             data.bundle,
             surface,
+            residual_multipliers=res_mults,
             drift_factor=float(spec.get("drift", 1.0)),
             seed=int(spec.get("noise_seed", 0)),
-            noise_label=spec.get("noise_label", "det_surface"),
+            noise_label=spec.get("noise_label", default_label),
         )
-        return be, CostModel(surface=surface, mode="surface", reference_w=int(spec.get("reference_w", 32)))
-    raise ValueError(f"unsupported backend kind {kind!r} (live LocalDM requires encoded requests)")
+        return be, CostModel(surface=surface, mode="surface", reference_w=ref_w)
+    if kind == "local_dm":
+        kw = {"concurrency": int(spec.get("concurrency", 32))}
+        if "clock" in spec:
+            kw["clock"] = spec["clock"]
+        if "post" in spec:
+            kw["post"] = spec["post"]
+        be = LocalDM(spec["requests"], spec["ports"], **kw)
+        return be, CostModel(surface=surface, mode="surface", reference_w=ref_w)
+    raise ValueError(f"unsupported backend kind {kind!r}")
 
 
 # ----------------------------------------------------------------------------- strategies
@@ -236,6 +276,7 @@ def run_query(
         res.certificate = asdict(cert) | {"spec": asdict(spec)}
         res.ledger = eng.ledger.snapshot()
         res.by_purpose = eng.ledger.by_purpose()
+        res.overruns = list(eng.ledger.overruns)
     if hasattr(be, "provenance"):
         res.provenance["backend_provenance"] = dict(be.provenance())
     return res
@@ -263,7 +304,8 @@ def run_config(cfg, *, out_dir=None, data: TaskData | None = None, catalog: Cata
     ref = ReferenceProtocol(**cfg.get("query", {}).get("reference", {}))
     dcfg = cfg.get("data", {})
     backend = cfg.get("backend", {"kind": "wave_surface"})
-    surface = HardwareCostSurface.load(backend.get("surface", DEFAULT_SURFACE)) if backend.get("kind", "wave_surface") != "replay" else None
+    no_surface = backend.get("kind", "wave_surface") in ("replay", "bounded_dm", "instance") and "surface" not in backend
+    surface = None if no_surface else HardwareCostSurface.load(backend.get("surface", DEFAULT_SURFACE))
     if data is None:
         data = load_task(
             task,

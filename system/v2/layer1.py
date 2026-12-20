@@ -121,6 +121,8 @@ class Bucket:
     scanned_p: dict[str, float] = field(default_factory=dict)
     scanned_sum: float = 0.0
     scanned_n: int = 0
+    closed_p: dict[str, float] = field(default_factory=dict)
+    closed_sum: float = 0.0
     cost_sum: dict[str, float] = field(default_factory=dict)
     pos: dict = field(default_factory=dict)
     costs: dict = field(default_factory=dict)  # tier -> np.ndarray aligned with members
@@ -140,7 +142,10 @@ class Bucket:
         π_rem = E[(T - F)_+] / n_rem never collapses abruptly when the scan front-loads positives.
         """
         n_b = len(self.members)
-        rem_n = max(1, n_b - self.scanned_n - self.n_sample)
+        if self.avail is not None:
+            rem_n = max(1, self.n_rem)
+        else:
+            rem_n = max(1, n_b - self.scanned_n - self.n_sample - len(self.closed_p))
         if self.random_order:
             return min(1 - floor_pi, max(floor_pi, self.pi_rand))
         p = min(1 - 1e-6, max(1e-6, self.pi_rand))
@@ -149,7 +154,7 @@ class Bucket:
         var_pi = a * b / ((a + b) ** 2 * (a + b + 1))
         mean_t = p * n_b
         sd_t = sqrt(n_b * p * (1 - p) + n_b * n_b * var_pi)
-        found = self.scanned_sum + self.sample_sum
+        found = self.scanned_sum + self.sample_sum + self.closed_sum
         d = (mean_t - found) / max(sd_t, 1e-9)
         phi = exp(-0.5 * d * d) / sqrt(2 * pi_const)
         Phi = 0.5 * (1 + erf(d / sqrt(2)))

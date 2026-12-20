@@ -134,6 +134,8 @@ class StructEstimate:
     risk_factor: float
     n_obs: int
     detail: dict = field(default_factory=dict)
+    skip1: float = 0.0
+    skip0: float = 0.0
 
 
 def structure_estimate(
@@ -168,10 +170,14 @@ def structure_estimate(
     factor = min(hi, max(lo, post_u / max(prior_r, 1e-6)))
     r1 = min(1.0, factor * stats.skip_rates(pi, 1, tau, stats.k))
     r0 = min(1.0, factor * stats.skip_rates(pi, 0, tau, stats.k))
-    skip = pi * stats.skip_rates(pi, 1, None, stats.k) + (1 - pi) * stats.skip_rates(pi, 0, None, stats.k)
+    skip1 = min(1.0, factor * stats.skip_rates(pi, 1, None, stats.k))
+    skip0 = min(1.0, factor * stats.skip_rates(pi, 0, None, stats.k))
+    skip = min(1.0, pi * skip1 + (1 - pi) * skip0)
     return StructEstimate(
-        stats.kind, stats.tier, stats.k, q_verify, bp, r1, r0, min(1.0, skip * factor), factor, n_obs,
+        stats.kind, stats.tier, stats.k, q_verify, bp, r1, r0, skip, factor, n_obs,
         {"risk_post": post, "risk_prior": prior_r, "k_eff": k_eff},
+        skip1=skip1,
+        skip0=skip0,
     )
 
 
@@ -200,20 +206,31 @@ def reduced_point(
     """
     tier = est.tier
     _, gfirst, (h1, f1, _) = signal_branches(pi, tier, mu, cat, A, F)
+    h0, f0 = 1.0 - h1, 1.0 - f1
     n = n_mem + rest_n
     r1, r0 = min(est.r1, h1), min(est.r0, f1)
+    r1_z0 = min(h0, max(0.0, est.skip1 - r1))
+    r0_z0 = min(f0, max(0.0, est.skip0 - r0))
     # skipping only matters where the direct plan would admit (same branch rule as Ĝ_first)
-    admit_branch = pi * h1 * (A - mu) - (1 - pi) * f1 * (F + mu) > 0
-    delta_u = n_mem * ((F + mu) * (1 - pi) * r0 - (A - mu) * pi * r1) if admit_branch else 0.0
+    admit_z1 = pi * h1 * (A - mu) - (1 - pi) * f1 * (F + mu) > 0
+    admit_z0 = pi * h0 * (A - mu) - (1 - pi) * f0 * (F + mu) > 0
+    delta_u = 0.0
+    if admit_z1:
+        delta_u += n_mem * ((F + mu) * (1 - pi) * r0 - (A - mu) * pi * r1)
+    if admit_z0:
+        delta_u += n_mem * ((F + mu) * (1 - pi) * r0_z0 - (A - mu) * pi * r1_z0)
     loss_extra = -lost_bonus * est.skip * n_mem
-    # admits: first-touch composition minus members skipped although direct would admit
-    keep1 = pi * h1 * n - pi * r1 * n_mem
-    keep0 = (1 - pi) * f1 * n - (1 - pi) * r0 * n_mem
-    admits = ()
-    if keep1 + keep0 > 0:
-        v = g(keep1 / (keep1 + keep0), A, F)
-        if v >= 0:
-            admits = ((v, keep1 + keep0),)
+    # admits: first-touch composition on both signal branches minus members skipped although direct would admit
+    admits_list = []
+    for keep1, keep0 in (
+        (pi * h1 * n - pi * r1 * n_mem, (1 - pi) * f1 * n - (1 - pi) * r0 * n_mem),
+        (pi * h0 * n - pi * r1_z0 * n_mem, (1 - pi) * f0 * n - (1 - pi) * r0_z0 * n_mem),
+    ):
+        if keep1 + keep0 > 0:
+            v = g(keep1 / (keep1 + keep0), A, F)
+            if v >= 0:
+                admits_list.append((v, keep1 + keep0))
+    admits = tuple(admits_list)
     if K == inf:
         G = n * gfirst + delta_u + loss_extra
     else:

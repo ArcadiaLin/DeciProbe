@@ -25,6 +25,7 @@ class Request:
     gain: float = 0.0
     reason: str = ""
     commit_key: str = ""  # drawn commitment for verification
+    probe_id: str = ""  # group key owning an extra probe bundle
 
 
 @dataclass(frozen=True)

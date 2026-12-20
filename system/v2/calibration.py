@@ -53,7 +53,7 @@ def map_fit(
     H = P.copy()
     for it in range(1, iters + 1):
         eta = (1.0 + th[0]) * z + th[1]
-        s = 1.0 / (1.0 + np.exp(-eta))
+        s = 1.0 / (1.0 + np.exp(-np.clip(eta, -500.0, 500.0)))
         grad = X.T @ (s - y) + P @ (th - m)
         H = (X * (s * (1 - s))[:, None]).T @ X + P
         step = np.linalg.solve(H, grad)
@@ -71,7 +71,7 @@ def map_fit(
             break
         th = t_new
     eta = (1.0 + th[0]) * z + th[1]
-    s = 1.0 / (1.0 + np.exp(-eta))
+    s = 1.0 / (1.0 + np.exp(-np.clip(eta, -500.0, 500.0)))
     H = (X * (s * (1 - s))[:, None]).T @ X + P
     interior = th[0] > min_slope - 1.0 + 1e-9
     return MapFit(

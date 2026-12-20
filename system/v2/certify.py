@@ -63,6 +63,9 @@ def certify(engine, result, spec: CertSpec) -> Certificate:
         it = engine.store.items[cid]
         if ref.tier in it.ev:
             known_fp += 1 - ref.decide(it.ev[ref.tier][0])
+        elif ref.tier in it.failed:
+            # Previously attempted reference readout was invalid: count conservatively as FP without re-dispatching.
+            known_fp += 1
         else:
             unknown.append(cid)
     floor = regret_bound(A, F, K, len(R), known_fp)
@@ -89,7 +92,7 @@ def certify(engine, result, spec: CertSpec) -> Certificate:
         reqs = []
         for cid in batch:
             a = engine.point.get((ref.tier, cid))
-            if a is None:
+            if a is None or not engine.costs.dispatchable(a) or a.key in engine.dispatched or a.key in engine.ledger.entries:
                 return Certificate("uncertified", bound, known_fp + ub, known_fp, n, pop, cost, "reference action unavailable", draws)
             reqs.append(Request(a, "audit", "audit", engine.costs.call(a, len(batch))))
         if not all(engine.ledger.can_reserve("audit", r.predicted) for r in reqs) or sum(r.predicted for r in reqs) > engine.ledger.available("audit") + 1e-12:

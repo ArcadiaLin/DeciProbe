@@ -70,12 +70,17 @@ def test_dependency_direction():
     # V2 reuses only the infrastructure interfaces listed in system/v2/README.md.
     # Keep the legacy policy, runner and evaluation modules out of V2.
     shared_interfaces = {
-        ("system.v2.api", "system.hardware_cost"): "HardwareCostSurface",
-        ("system.v2.api", "system.layer2.backends.replay"): "ReplayBackend",
-        ("system.v2.api", "system.layer2.backends.wave_replay"): "WaveSurfaceReplayBackend",
-        ("system.v2.catalog_build", "system.layer2.acquisition.snapshot"): "Snapshot",
-        ("system.v2.data", "system.layer2.acquisition.snapshot"): "Snapshot",
-        ("system.v2.certify", "system.layer3.certification"): "count_interval",
+        ("system.v2.api", "system.hardware_cost"): {"HardwareCostSurface"},
+        ("system.v2.api", "system.layer2.backends.measured"): {"BoundedDM", "LocalDM"},
+        ("system.v2.api", "system.layer2.backends.replay"): {"ReplayBackend"},
+        ("system.v2.api", "system.layer2.backends.wave_replay"): {
+            "DEFAULT_BATCHES_CSV",
+            "WaveSurfaceReplayBackend",
+            "load_empirical_residual_multipliers",
+        },
+        ("system.v2.catalog_build", "system.layer2.acquisition.snapshot"): {"Snapshot"},
+        ("system.v2.data", "system.layer2.acquisition.snapshot"): {"Snapshot"},
+        ("system.v2.certify", "system.layer3.certification"): {"count_interval"},
     }
     for file in root.rglob("*.py"):
         module = "system." + ".".join(file.relative_to(root).with_suffix("").parts)
@@ -97,7 +102,7 @@ def test_dependency_direction():
                 assert name.split(".")[0] != "eval"
                 if (module, name) in shared_interfaces:
                     assert isinstance(node, ast.ImportFrom)
-                    assert [n.name for n in node.names] == [shared_interfaces[module, name]]
+                    assert {n.name for n in node.names} <= shared_interfaces[module, name]
                     continue
                 # Only the command-line entry may delegate to the layer 2 collector.
                 if module == "system.acquisition" and name == "system.layer2.acquisition.engine":

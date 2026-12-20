@@ -66,6 +66,7 @@ def build_catalog(
     tiers: Iterable[str] = TIER_ORDER,
     target_task: str | None = None,
     bucket_specs: Mapping[str, dict] | None = None,
+    source_bucket_specs: Mapping[str, Mapping[str, dict]] | None = None,
     features: Mapping[str, Mapping[str, float]] | None = None,
     gates: Mapping[str, float] | None = None,
     risk_cap_n: float = 20.0,
@@ -142,7 +143,9 @@ def build_catalog(
 
     # MAP prior: dispersion of per-stratum Platt offsets around the global map.
     map_prior: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    strata = _strata(Y, features, bucket_specs)
+    is_transfer = target_task is not None and target_task not in tasks
+    eff_bucket_specs = None if is_transfer else bucket_specs
+    strata = _strata(Y, features, eff_bucket_specs, source_bucket_specs=source_bucket_specs)
     for t, (a, b) in platt.items():
         deltas = []
         for members in strata.values():
@@ -187,25 +190,45 @@ def build_catalog(
         map_prior=map_prior,
         structures=structures,
         gates=gates,
-        bucket_specs=dict(bucket_specs or {}),
+        bucket_specs=dict(eff_bucket_specs or {}),
         sources=tuple(f"{snap.version[:12]}:{t}:{split}" for t in tasks),
         notes=notes,
     )
 
 
-def _strata(Y, features, bucket_specs) -> dict[str, list[str]]:
-    """Strata for the MAP dispersion prior: frozen lexical buckets if available, else folds."""
-    out: dict[str, list[str]] = defaultdict(list)
-    spec = None
-    for s in (bucket_specs or {}).values():
+def _first_lexical_spec(specs: Mapping[str, dict] | None) -> dict | None:
+    for s in (specs or {}).values():
         if s.get("feature") in ("bm25", "keyword_overlap"):
-            spec = s
-            break
+            return s
+    return None
+
+
+def _strata(Y, features, bucket_specs, *, source_bucket_specs=None) -> dict[str, list[str]]:
+    """Strata for the MAP dispersion prior: per-source lexical buckets if available, else folds."""
+    out: dict[str, list[str]] = defaultdict(list)
+    if features and source_bucket_specs:
+        spec_by_task = {t: _first_lexical_spec(sp) for t, sp in source_bucket_specs.items()}
+        for u in Y:
+            t_u, cid = u.split("::", 1)
+            spec = spec_by_task.get(t_u)
+            if spec is None:
+                continue
+            fmap = features.get(u) if u in features else features.get(cid, {})
+            x = fmap.get(spec["feature"])
+            if x is None or not isfinite(x):
+                continue
+            idx = int(np.searchsorted(spec["edges"], x, side="right"))
+            out[f"{t_u}::{spec['feature']}::{idx}"].append(u)
+        if len(out) >= 2:
+            return out
+        out.clear()
+    spec = _first_lexical_spec(bucket_specs)
     if features and spec:
         edges = spec["edges"]
         for u in Y:
             cid = u.split("::", 1)[1]
-            x = features.get(cid, {}).get(spec["feature"])
+            fmap = features.get(u) if u in features else features.get(cid, {})
+            x = fmap.get(spec["feature"])
             if x is None or not isfinite(x):
                 continue
             out[str(int(np.searchsorted(edges, x, side="right")))].append(u)
