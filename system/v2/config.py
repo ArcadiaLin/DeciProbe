@@ -40,6 +40,10 @@ class Mechanisms:
     probe_alpha: float = 0.05  # cumulative extra-probe cap as a share of B_exec; 0 disables
     struct_exit: bool = True
     exploration: bool = True
+    fractional_dispatch: bool = False
+    cross_plan_retry: bool = False
+    local_replan: bool = False
+    refill: bool = False
 
 
 @dataclass(frozen=True)

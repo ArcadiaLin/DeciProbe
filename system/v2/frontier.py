@@ -4,7 +4,7 @@ Each selection unit (a bucket's remaining work, or one independently schedulable
 contributes its non-dominated (cost, gain) plans plus the zero "defer" plan. The fractional
 relaxation is solved by taking each unit's upper concave hull and spending budget along hull
 increments in decreasing slope; λ is the first positive slope that cannot be fully paid (0 if
-every positive increment is affordable). Under LIMIT K the gains of scan increments are
+every positive increment is affordable). Under LIMIT K the gains of all increments are
 re-evaluated jointly with a pseudo top-K multiset so that shared slots are not counted twice
 (lazy greedy). In utility-floor mode the same greedy stops when the required gain is reached.
 """
@@ -12,11 +12,13 @@ re-evaluated jointly with a pseudo top-K multiset so that shared slots are not c
 from __future__ import annotations
 
 import heapq
+from collections import Counter
 from dataclasses import dataclass, field
 from math import inf
 
 import numpy as np
 
+from .quota import MassIndex, independent_topk
 from .utility import topk_sum_with_pseudo
 
 
@@ -29,8 +31,9 @@ class PlanPoint:
     tier: str | None = None
     structure: str = "S0"
     admits: tuple[tuple[float, float], ...] = ()  # expected new eligible gains (value, count)
-    G_other: float = 0.0  # additive gain outside the slot competition (upgrades, loss terms)
+    G_other: float = 0.0  # losses outside the slot competition, or exhaustive-only bonus
     detail: dict = field(default_factory=dict, compare=False, hash=False)
+    replaces: float | None = None  # old gain removed by an independent re-check
 
 
 DEFER = "defer"
@@ -83,6 +86,8 @@ def allocate(
     existing: np.ndarray | None = None,
     need: float | None = None,
     eps: float = 1e-12,
+    independent: bool = False,
+    incremental: bool = False,
 ) -> Allocation:
     """Fractional-knapsack allocation along hull increments; returns λ and the allocation.
 
@@ -92,23 +97,37 @@ def allocate(
     E_cum = np.cumsum(E) if len(E) else np.zeros(0)
     joint = K != inf
     cur = {u: 0 for u in hulls}
-    base_v = topk_sum_with_pseudo(E, E_cum, [], K) if joint else 0.0
+    selected: dict[str, PlanPoint] = {}
+    before = topk_sum_with_pseudo(E, E_cum, [], K) if joint else 0.0
 
-    def pseudo(override: tuple[str, int] | None = None):
-        out = []
-        for u, j in cur.items():
-            if override and override[0] == u:
-                j = override[1]
-            out.extend(hulls[u][j].admits)
-        return out
+    index = MassIndex(E, hulls, K) if joint and incremental and not independent else None
+
+    def joint_value(u: str, point: PlanPoint) -> float:
+        # Override the previous plan of this unit. Each re-check removes one
+        # occurrence of its old gain, including ties outside the current top K.
+        if index is not None:
+            return index.swap(hulls[u][cur[u]], point)
+        plans = selected | {u: point}
+        if independent:
+            return independent_topk(E, plans.values(), int(K))
+        removed = Counter(p.replaces for p in plans.values() if p.replaces is not None and p.replaces >= 0)
+        admits = [a for p in plans.values() for a in p.admits]
+        if not removed:
+            return topk_sum_with_pseudo(E, E_cum, admits, K)
+        # At most one additional substitute per removed item is needed.
+        kept = []
+        for v in E[:int(K) + sum(removed.values())]:
+            if removed[v]:
+                removed[v] -= 1
+            else:
+                kept.append(v)
+        return topk_sum_with_pseudo(np.asarray(kept), np.cumsum(kept), admits, K)
 
     def inc_gain(u: str, j: int) -> float:
         h = hulls[u]
-        if not joint or (not h[j].admits and not h[j - 1].admits):
+        if not joint:
             return h[j].G - h[j - 1].G
-        before = topk_sum_with_pseudo(E, E_cum, pseudo(), K)
-        after = topk_sum_with_pseudo(E, E_cum, pseudo((u, j)), K)
-        # gains outside the slot competition (cascade upgrades, loss terms) stay additive
+        after = joint_value(u, h[j])
         return (after - before) + (h[j].G_other - h[j - 1].G_other)
 
     heap: list[tuple[float, str, int]] = []
@@ -116,7 +135,7 @@ def allocate(
         if len(h) > 1:
             s = (h[1].G - h[0].G) / (h[1].C - h[0].C)
             if s > eps:
-                heapq.heappush(heap, (-s, u, 1))
+                heapq.heappush(heap, (-round(s, 12), u, 1))
     remaining = D
     value = spent = 0.0
     got = 0.0
@@ -131,8 +150,9 @@ def allocate(
         s = dG / dC if dC > 0 else inf
         if s <= eps:
             continue  # no longer positive after joint re-evaluation
-        if heap and s < -heap[0][0] - 1e-12:
-            heapq.heappush(heap, (-s, u, j))  # lazy re-insertion
+        rkey = (-round(s, 12) if s != inf else -inf, u, j)
+        if heap and rkey > heap[0]:
+            heapq.heappush(heap, rkey)  # lazy re-insertion with 12-decimal tie order
             continue
         n_inc += 1
         if need is not None and got + dG >= need - eps:
@@ -147,6 +167,11 @@ def allocate(
             return Allocation(lam, value, spent, dict(cur), partial, True, n_inc)
         if dC <= remaining + eps:
             cur[u] = j
+            if index is not None:
+                before = index.swap(h[j - 1], h[j], commit=True)
+            elif joint:
+                selected[u] = h[j]
+                before += dG - (h[j].G_other - h[j - 1].G_other)
             remaining -= dC
             spent += dC
             got += dG
@@ -155,7 +180,7 @@ def allocate(
                 nG = inc_gain(u, j + 1)
                 ns = nG / (h[j + 1].C - h[j].C)
                 if ns > eps:
-                    heapq.heappush(heap, (-ns, u, j + 1))
+                    heapq.heappush(heap, (-round(ns, 12), u, j + 1))
             continue
         frac = max(0.0, remaining) / dC
         lam = s
@@ -164,7 +189,6 @@ def allocate(
         spent += max(0.0, remaining)
         break
     feasible = need is None or got >= need - eps
-    del base_v
     return Allocation(lam, value, spent, dict(cur), partial, feasible, n_inc)
 
 

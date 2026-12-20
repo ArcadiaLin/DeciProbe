@@ -87,6 +87,8 @@ def test_catalog_maintenance_beta_and_gaussian_update():
     m, cov = new.map_prior[LO]
     assert m == pytest.approx([0.2, -0.3]) and cov == pytest.approx(np.linalg.inv(np.array(H)))
     assert new.parent == cat.version and new.version != cat.version
+    duplicate = maintain(cat, [r, r], source_ids=["q1", "q1"])
+    assert duplicate.version == new.version
     # the same evidence is never applied twice
     again = maintain(new, [_Run(new.version, r.stats["structs"], {}, [])], source_ids=["q1"])
     assert again.structures["S1", LO, 4].risk_alpha == st1.risk_alpha

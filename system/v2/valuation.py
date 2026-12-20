@@ -10,7 +10,7 @@ observations and online counts.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import inf, sqrt
 
 from .catalog import Catalog, StructureStats
@@ -28,6 +28,14 @@ class ValuationParams:
     rho_max: float = 1.0
     risk_factor_bounds: tuple[float, float] = (0.25, 4.0)
     lost_upgrade: bool = True
+    quota_mode: str = "mass"  # mass | independent | auto (only with slot contention)
+    dp_max_items: int = 32
+    incremental_quota: bool = False
+    multi_branch: bool = False
+
+    def __post_init__(self):
+        if self.quota_mode not in ("mass", "independent", "auto") or self.dp_max_items < 1:
+            raise ValueError("invalid quota_mode or dp_max_items")
 
 
 def signal_branches(pi: float, tier: str, mu: float, cat: Catalog, A: float, F: float):
@@ -66,7 +74,22 @@ def _bin_masses(cat: Catalog, tier: str, pi: float):
     return out
 
 
-def cascade_bins(cat, lo, hi_tiers, pi, mu, A, F, hi_costs, lam_hint=0.0):
+def _upgrade_outcomes(cat, lo, hi, p0, p, mu, A, F, a1, a0, multi_branch):
+    """Final gains per trial. The binary control retains only its accepted branch."""
+    outcomes = (_admission(p * a1, (1 - p) * a0, A, F),)
+    if multi_branch and hi != cat.ref_tier:
+        h, f = cat.transition_masses(lo, hi, p0, TRANSITION_EDGES)
+        if min(sum(h), sum(f)) >= 1 - 1e-9:
+            branches = [(_admission(p * x, (1 - p) * y, A, F), x, y)
+                        for x, y in zip(h, f, strict=True) if x or y]
+            outcomes = tuple(pair for pair, _, _ in branches if pair[1] > 0)
+            a1 = sum(x for (v, _), x, _ in branches if v >= mu)
+            a0 = sum(y for (v, _), _, y in branches if v >= mu)
+    dp, dm = transition_deltas(p, p >= tau_K(mu, A, F), a1, a0)
+    return outcomes, G_up(dp, dm, mu, A, F), dp, dm
+
+
+def cascade_bins(cat, lo, hi_tiers, pi, mu, A, F, hi_costs, lam_hint=0.0, *, multi_branch=False):
     """Per low-score bin: best upgrade target and its (mass, gain, cost) per item."""
     tau = tau_K(mu, A, F)
     masses = _bin_masses(cat, lo, pi)
@@ -74,20 +97,48 @@ def cascade_bins(cat, lo, hi_tiers, pi, mu, A, F, hi_costs, lam_hint=0.0):
     acc = {hi: cat.hi_accept_bins(lo, hi, tau, centers) for hi in hi_tiers}
     bins = []
     for idx, (j, center, pb, pY) in enumerate(masses):
-        # the branch decision follows the same posterior as Ĝ_first (admit iff P(Y=1|bin) >= τ)
-        low_acc = pY >= tau
         best = None
         for hi in hi_tiers:
             a1, a0 = acc[hi][0][idx], acc[hi][1][idx]
-            dp, dm = transition_deltas(pY, low_acc, a1, a0)
-            gu = G_up(dp, dm, mu, A, F)
+            outcomes, gu, _, _ = _upgrade_outcomes(cat, lo, hi, center, pY, mu, A, F, a1, a0, multi_branch)
             c = hi_costs[hi]
             if gu > 0 and c > 0 and (best is None or gu - lam_hint * c > best[1] - lam_hint * best[2]):
-                best = (hi, gu, c)
+                best = (hi, gu, c, outcomes)
         if best:
-            bins.append({"bin": j, "center": center, "mass": pb, "pY": pY, "hi": best[0], "gain": best[1], "cost": best[2]})
+            hi, gain, cost, outcomes = best
+            bins.append({"bin": j, "center": center, "mass": pb, "pY": pY, "hi": hi,
+                         "gain": gain, "cost": cost, "outcomes": outcomes})
     bins.sort(key=lambda b: -b["gain"] / b["cost"])
     return bins
+
+
+def _admission(tp, fp, A, F):
+    """Expected gain and count of a branch, given its joint class masses."""
+    mass = tp + fp
+    return (g(tp / mass, A, F), mass) if mass > 0 else (0.0, 0.0)
+
+
+def _cascade_admits(cat, lo, pi, tau, selected, n, A, F):
+    # Subtract upgraded bins from BOTH binary scan branches. A bin may
+    # straddle tau, so split it using the frozen class-conditional scores.
+    h, f = cat.h1f1(lo, tau)
+    high = [pi * h, (1 - pi) * f]
+    low = [pi * (1 - h), (1 - pi) * (1 - f)]
+    above = cat.bin_masses(lo, tuple(max(tau, edge) for edge in TRANSITION_EDGES))
+    admits = []
+    for b in selected:
+        tp = pi * above[0][b["bin"]]
+        fp = (1 - pi) * above[1][b["bin"]]
+        pos = b["mass"] * b["pY"]
+        neg = b["mass"] - pos
+        high[0] -= tp
+        high[1] -= fp
+        low[0] -= pos - tp
+        low[1] -= neg - fp
+        admits.extend((v, b["mass"] * q) for v, q in b["outcomes"])
+    for pos, neg in (high, low):
+        admits.append(_admission(max(0.0, pos), max(0.0, neg), A, F))
+    return tuple((v, n * mass) for v, mass in admits if v >= 0 and mass > 0)
 
 
 def cascade_points(unit, lo, n, cost_lo, pi, mu, cat, A, F, K, existing, hi_costs, max_points=4, *, bins=None, tag="", detail=None):
@@ -107,12 +158,15 @@ def cascade_points(unit, lo, n, cost_lo, pi, mu, cat, A, F, K, existing, hi_cost
             d = {"upgrade_bins": list(used), "upgrade_cost": acc_c, "upgrade_gain": acc_g}
             if detail:
                 d.update(detail)
-            pts.append(
-                scan_point(
-                    unit, lo, n, cost_lo + acc_c, pi, mu, cat, A, F, K, existing,
-                    name=f"cascade:{lo}:{len(used)}{tag}", G_other=acc_g, detail=d,
-                )
+            pt = scan_point(
+                unit, lo, n, cost_lo + acc_c, pi, mu, cat, A, F, K, existing,
+                name=f"cascade:{lo}:{len(used)}{tag}", G_other=acc_g if K == inf else 0.0, detail=d,
             )
+            if K != inf:
+                admits = _cascade_admits(cat, lo, pi, pt.detail["tau"], bins[:idx + 1], n, A, F)
+                gain = standalone_gain(admits, 0.0, K, existing)
+                pt = replace(pt, G=gain, admits=admits, detail=pt.detail | {"upgrade_gain": gain - pt.G})
+            pts.append(pt)
     return pts
 
 
@@ -266,21 +320,22 @@ def upgrade_unit_points(
     cat: Catalog,
     A: float,
     F: float,
+    *,
+    multi_branch: bool = False,
 ) -> list[PlanPoint]:
     """Cross-tier re-check options of one judged candidate (§3.1): Ĝ_up at τ_K(μ_{-i})."""
     tau = tau_K(mu, A, F)
-    low_acc = p >= tau
     pts = []
     for hi, c in hi_costs.items():
         a1 = cat.hi_accept(lo, hi, p0, 1, tau)
         a0 = cat.hi_accept(lo, hi, p0, 0, tau)
-        dp, dm = transition_deltas(p, low_acc, a1, a0)
-        gu = G_up(dp, dm, mu, A, F)
+        outcomes, gu, dp, dm = _upgrade_outcomes(cat, lo, hi, p0, p, mu, A, F, a1, a0, multi_branch)
         if gu > 0 and c > 0:
             pts.append(
                 PlanPoint(
-                    f"up:{cid}", f"upgrade:{lo}->{hi}", gu, c, hi, "S0", (), gu,
+                    f"up:{cid}", f"upgrade:{lo}->{hi}", gu, c, hi, "S0", outcomes, 0.0,
                     {"cid": cid, "lo": lo, "p": p, "mu": mu, "tau": tau, "d_plus": dp, "d_minus": dm},
+                    replaces=g(p, A, F),
                 )
             )
     return pts

@@ -23,16 +23,15 @@ from .catalog import Catalog
 def maintain(catalog: Catalog, results, *, source_ids=None, apply_map: bool = True) -> Catalog:
     new = deepcopy(catalog)
     seen = set(new.notes.get("maintenance_sources", []))
-    used = []
     ratios = []
     precisions: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
     for i, r in enumerate(results):
         sid = (source_ids[i] if source_ids else None) or r.digest()
         if sid in seen:
             continue
-        used.append(sid)
         if r.provenance.get("catalog_version") != catalog.version:
             raise ValueError("maintenance must use runs bound to the parent catalog version")
+        seen.add(sid)
         for key, s in r.stats.get("structs", {}).items():
             _b, kind, tier, k = key.split("|")
             st = new.structures.get((kind, tier, int(k)))
@@ -68,7 +67,7 @@ def maintain(catalog: Catalog, results, *, source_ids=None, apply_map: bool = Tr
         new.cost_ratio_prior = (float(np.mean(ratios)), float(np.std(ratios, ddof=1)))
     new.parent = catalog.version
     new.notes = dict(new.notes)
-    new.notes["maintenance_sources"] = sorted(seen | set(used))
+    new.notes["maintenance_sources"] = sorted(seen)
     new.notes["maintained_from"] = catalog.version
     new.version = ""
     new.version = new.digest()

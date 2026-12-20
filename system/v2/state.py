@@ -1,7 +1,7 @@
 """Layer-3 evidence store: candidate states, calibrated probabilities and eligibility (§1.3, §5.2).
 
 Only paid observations enter this store. Each candidate keeps its first valid S0 judgment per
-(tier, protocol); the highest tier defines p_i. A valid reference-tier judgment fixes p_i = Y_i.
+(tier, protocol). A valid reference decision fixes p_i = Y_i regardless of model size.
 Group verdicts never make a candidate eligible and never overwrite pointwise evidence.
 """
 
@@ -35,7 +35,8 @@ class Item:
 
 class EvidenceStore:
     def __init__(self, cids, tiers, catalog: Catalog, contract: QueryContract):
-        self.tiers = tuple(tiers)
+        # Evidence priority, also used by the upgrade and residual planners (§1.1).
+        self.tiers = tuple(sorted(tiers, key=lambda t: t == contract.reference.tier))
         self.rank = {t: i for i, t in enumerate(self.tiers)}
         self.catalog = catalog
         self.contract = contract

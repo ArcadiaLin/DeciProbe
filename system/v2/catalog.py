@@ -266,6 +266,24 @@ class Catalog:
             memo[key] = v
         return v
 
+    def transition_masses(self, lo, hi, p0, edges, min_n=5):
+        """Conditional high-score histogram, pooling sparse low bins per class."""
+        table = self.transitions.get((lo, hi))
+        if table is None:
+            return self.bin_masses(hi, edges)
+        j = table.bin(p0)
+        memo = self.__dict__.setdefault("_memo_transition", {})
+        key = lo, hi, j, tuple(edges), min_n
+        if key not in memo:
+            rows = []
+            for y in (1, 0):
+                scores = table.hi[j].get(y, ())
+                if len(scores) < min_n:
+                    scores = table.pooled.get(y, ())
+                rows.append(np.diff(np.searchsorted(scores, edges)) / max(1, len(scores)))
+            memo[key] = tuple(rows)
+        return memo[key]
+
     def hi_accept(self, lo: str, hi: str, p_lo_frozen: float, y: int, tau: float) -> float:
         if hi == self.ref_tier:
             return float(y)

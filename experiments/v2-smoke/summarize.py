@@ -54,8 +54,12 @@ def main(path):
                     extra.append(f"{k[0]}={f(r[k], 2)}")
             if r["certificate"]:
                 extra.append(r["certificate"][:5])
-            if r["floor_met"]:
-                extra.append(f"floor={r['floor_met'][0]}")
+            predicted = r.get("predicted_floor_met", r.get("floor_met"))
+            if predicted:
+                realized = r.get("realized_floor_met") or "?"
+                extra.append(f"预测达标={predicted[0]} 实际达标={realized[0]}")
+            if int(r.get("reference_missing") or 0):
+                extra.append(f"参考缺失={r['reference_missing']}")
             cells.append(f"{f(r['u_ref'], 0)}/{f(r['u_gold'], 0)} {' '.join(extra)}")
         print(f"| {v} | " + " | ".join(cells) + " |")
     print("\n### CPU 调度（优化器类运行）\n")
@@ -77,7 +81,7 @@ def main(path):
         if r["variant"] != "optimizer":
             continue
         b = next((x for x in ok if x["task"] == r["task"] and x["variant"] == "fixed_0p8b" and x["budget_mult"] == r["budget_mult"] and x["limit"] == r["limit"]), None)
-        if b:
+        if b and r["u_ref"] and b["u_ref"]:
             d = float(r["u_ref"]) - float(b["u_ref"])
             wins += d > 0
             losses += d < 0

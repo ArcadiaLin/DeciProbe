@@ -13,7 +13,9 @@ from math import inf
 from pathlib import Path
 
 from system.layer2.acquisition.snapshot import Snapshot
+from system.v2.data import guard_sealed
 from system.v2.trace import settled_by_unit
+from system.v2.utility import paired_difference
 
 from .loaders import ROOT, manifest
 
@@ -28,12 +30,16 @@ def reference_labels(
     snapshot=None,
     tie_rule: str = "ge",
 ) -> dict[str, int]:
-    snap = Snapshot(snapshot or SNAP[split])
+    path = snapshot or SNAP[split]
+    guard_sealed(path)
+    snap = Snapshot(path)
     decide = (lambda p: int(p >= threshold)) if tie_rule == "ge" else (lambda p: int(p > threshold))
     out = {}
     for r in snap.rows(task, [tier]):
         if r["structure"] == "S0" and r["split"] == split and r.get("prob_true") is not None:
-            out[r["candidate_id"]] = decide(float(r["prob_true"]))
+            p = float(r["prob_true"])
+            if 0 <= p <= 1:
+                out.setdefault(r["candidate_id"], decide(p))
     return out
 
 
@@ -93,20 +99,42 @@ def evaluate_result(result, task: str, split: str = "test", *, ref_labels=None, 
     ref_tier = q["reference"]["tier"]
     thr = q["reference"]["threshold"]
     tie_rule = q["reference"].get("tie_rule", "ge")
-    ref_labels = ref_labels if ref_labels is not None else reference_labels(task, split, ref_tier, thr, tie_rule=tie_rule)
+    if ref_labels is None:
+        snapshot = doc.get("provenance", {}).get("snapshot_dir")
+        ref_labels = reference_labels(task, split, ref_tier, thr, snapshot=snapshot, tie_rule=tie_rule)
     gold = gold if gold is not None else gold_labels(task, split)
+    domain = doc["decisions"]
+    ref_labels = {c: ref_labels[c] for c in domain if ref_labels.get(c) in (0, 1)}
+    gold = {c: gold[c] for c in domain if gold.get(c) in (0, 1)}
+    complete = len(ref_labels) == len(domain)
     w = (q["r_tp"], q["l_fp"], q["l_fn"])
     returned = doc["returned"]
     costs = settled_by_unit(doc["ledger"], q["budgets"])
     ref_vs_gold = None
     ref_exh_vs_gold = None
-    if gold:
+    reference = score(returned, ref_labels, K, *w)
+    paired = gap = None
+    if complete:
         ref_ret = _reference_returned(ref_labels, K, q["l_fp"])
+        paired = paired_difference(returned, ref_ret, ref_labels, w[0] + w[2], w[1])
+        if q["utility_floor"] is not None:
+            gap = q["utility_floor"] - reference["utility"]
+        elif q["epsilon_ref"] is not None:
+            gap = -q["epsilon_ref"] - paired
+    if gold and complete:
         ref_vs_gold = score(ref_ret, gold, K, *w)
         ref_all = _reference_returned(ref_labels, inf, max(q["l_fp"], 1e-12))
         ref_exh_vs_gold = score(ref_all, gold, inf, *w)
     out = {
-        "reference": score(returned, ref_labels, K, *w),
+        "reference": reference,
+        "reference_coverage": len(ref_labels) / len(domain) if domain else 1.0,
+        "reference_missing": len(domain) - len(ref_labels),
+        "predicted_floor_met": doc["predicted"].get("floor_met"),
+        "predicted_floor_gap": doc["predicted"].get("floor_gap"),
+        "realized_utility": reference["utility"] if complete else None,
+        "realized_paired_vs_reference": paired,
+        "realized_floor_gap": gap,
+        "realized_floor_met": None if gap is None else gap <= 0,
         "gold": score(returned, gold, K, *w) if gold else None,
         "reference_vs_gold": ref_vs_gold,
         "reference_exhaustive_vs_gold": ref_exh_vs_gold,

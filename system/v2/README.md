@@ -83,10 +83,11 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 | `layer1.py` | 第一层 | m0、分区方案、方向识别、选择率收缩与剩余区域估计、结构在线统计 |
 | `gates.py`、`layer2.py` | 第二层 | 存在性与唯一见证门控、无状态执行器 |
 | `state.py` | 第三层 | 证据库、校准概率、资格与返回集索引 |
-| `valuation.py`、`frontier.py` | 第三层 | 计划估值（直扫、级联、约简、复核单元）、上凸包、λ 与定额联合分配 |
+| `valuation.py`、`frontier.py` | 第三层 | 计划估值（直扫、级联、约简、复核单元、可选多分支转移）、上凸包、确定性并列斜率前沿与 λ 分配 |
+| `quota.py` | 第三层 | 有限定额联合估值：`MassIndex` 增量线段树、`independent_topk` 截断动态规划、`quota_method` 与 `screen_units` 两阶段筛除 |
 | `calibration.py`、`batching.py` | 第三层 | MAP 与锚点选择、自适应批量与尾波护栏 |
-| `controller.py` | 第三层 | 波次引擎：核验义务、预留、派发、结算、门控、证据更新、停止与冻结 |
-| `optimizer.py` | 第三层 | 正式版优化器策略：探索与初始选档、分区选择、逐波计划前沿、结构试探 |
+| `controller.py` | 第三层 | 波次引擎：核验义务锁定与跨用途隔离、预留（含可选局部重求解、单遍补充与跨计划竞争）、派发、结算、门控、证据更新、停止与冻结 |
+| `optimizer.py` | 第三层 | 正式版优化器策略：探索与初始选档、分区选择与不可行回退、逐波计划前沿、分数切点兑现、结构试探 |
 | `policies.py` | 对照 | 固定单档/词法排序、置信带级联、交错级联，`fit_band` |
 | `trace.py`、`audit.py` | 观测 | 运行记录与独立轨迹审计 |
 | `certify.py`、`maintenance.py`、`extensions.py` | 扩展 | 冻结后发证、查询间目录维护、实体评分约简与注册契约、外部计费校准适配 |
@@ -106,7 +107,12 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 | `interleaved_cascade` | 低档扫描与带内升级在同一波交错 |
 | `probe_then_freeze` | 优化器在前 N 个执行波（默认 3）后冻结每桶计划与 λ，不再重估 |
 
-消融开关（`mechanisms`/`params`）：`partition`、`groups`、`upgrades`、`cascade_plans`、`mu`、`rewave`、`adaptive_init_tier`/`init_tier`、`direction`、`calibration`、`probe_alpha`、`struct_exit`、`exploration`、`params.batch.adaptive`、`params.tail_guard`、`params.reservation`。`config.static_pointwise(tier)` 给出一组关闭全部可选机制的设置，测试证明它与 `fixed_tier` 的输出逐项一致，并等于冻结 S0 的逐项录取结果。
+消融开关（`mechanisms`/`params`）：
+- 核心机制开关：`partition`、`groups`、`upgrades`、`cascade_plans`、`mu`、`rewave`、`adaptive_init_tier`/`init_tier`、`direction`、`calibration`、`reuse_exec_pairs`、`probe_alpha`、`struct_exit`、`exploration`、`params.batch.adaptive`、`params.tail_guard`、`params.reservation`。
+- 有限定额估值开关（`params.valuation`，默认保持期望数量基线）：`quota_mode`（`"mass"` | `"independent"` | `"auto"`，默认 `"mass"`）、`dp_max_items`（默认 `32`）、`incremental_quota`（`MassIndex` 增量试算，默认 `False`）、`multi_branch`（基于 `cal` 冻结 12 区间转移统计的多分支有噪复核估值，默认 `False`）。
+- 离散派发开关（`mechanisms`，默认全部 `False` 以保持冻结基线对照，启用多项时按下列固定顺序生效，冻结策略与 `rewave=False` 下绝不触发）：`fractional_dispatch` → `local_replan` → `refill` → `cross_plan_retry`。
+
+`config.static_pointwise(tier)` 给出一组关闭全部可选机制的设置，测试证明它与 `fixed_tier` 的输出逐项一致，并等于冻结 S0 的逐项录取结果。
 
 ## 5. 公式与实现对照
 
@@ -115,41 +121,43 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 | 系统描述 | 公式 / 机制 | 位置 | 状态 |
 |---|---|---|---|
 | §1.1 | U(R,Y;K)、g(p)、A、F；配对差只算对称差 | `utility.utility/g/paired_difference` | 已实现 |
-| §1.1 | 统一参考：Y_i = 1[q_ref ≥ 阈值]，取得参考判决时 p_i = Y_i | `contract.ReferenceProtocol`、`state._calibrate` | 已实现（阈值默认 0.5，可配置） |
+| §1.1 | 统一参考，取得有效参考判决时 p_i = Y_i | `contract.ReferenceProtocol`、`state.EvidenceStore` | 已实现。参考判决的优先级高于其他所有档位，阈值和并列规则可配置 |
 | §1.1 | 绝对下限需 E[min(K,M*)]；相对参照差 E[D] = V_K − A·E[min(K,M*)]（参照为参考协议逐项计划） | `utility.expected_min_K_M`、`controller.predicted_utility/floor_gap` | 近似：拆出已确认参考档阳性 M_det 后对随机余量做正态近似，并施加样本路径下界 max_{\|S\|≤K} Σ p̂_i 与 Jensen 上界 min(K, E[M*])，保证配对差恒 ≤ 0 |
 | §1.2 | 四项预算、S/I/P/N、同单位池、只给总额时的预留份额、按锚点条数限额、异构单位不相加 | `budget.Ledger`、`contract.Budgets/Pool/from_total`、`controller._can_buy_anchors` | 已实现，自动预留的调优余额可单向退回执行；支持 `tune` 按 `anchors` 条数计费并保持 `TailGuard` 单位隔离 |
 | §1.2 | 预算 / 效用下限 / 双约束三种口径 | `contract.mode`、`frontier.allocate(need=)`、`optimizer._select_scheme/_allocate` | 已实现：纯下限模式优先达标并最小化期望成本（探索或执行达标即停）；双约束模式在预算内最大化期望效用、同效用选低成本并记录达标可行性 |
 | §1.3 | 正收益录取、零收益可录、同分按标识；μ_{-i}、τ*_K | `utility.AdmissionIndex`、`tau_K` | 已实现（增量有序结构，不做每波全表排序） |
+| §1.4 | 动作冲突与去重、锁定核验成员跨用途隔离、确定性 12 位小数斜率并列规则、局部缓存失效 | `controller._plan_wave/_can_append_normal`、`frontier.allocate`、`optimizer._upgrade_units/_group_window`、`audit.audit_result` | 已实现。待兑现核验成员 `locked_cids` 严禁被同波扫描、复核、分组、试探或锚点占用；重叠冻结组不截断锁定见证成员；部分承诺最便宜子集保留原成员顺序 |
 | §2.1 | 冻结 Catalog、版本摘要、跨任务留一隔离、目录与查询内证据分离 | `catalog.Catalog`、`catalog_build`、`api.catalog_for` | 已实现；统计全部以 9B 参考判决为目标，`leave_task_out` 仅使用源任务特征与桶边界 |
 | §2.1 | 参考判决复用与协议隔离 | `state.EvidenceStore`（每档首个有效判决）、`api`/`Engine` 协议一致性检查 | 已实现于查询作用域内；跨运行不共享已付费状态 |
 | §2.1 | Ĉ(W) = Σ_D Σ_a ĉ(L_a,|D|)，超窗不可派发 | `costs.CostModel.wave` | 已实现（子批键默认按档，与 `WaveSurfaceReplayBackend` 一致） |
 | §2.2 | m0 = min{N',64,max(16,⌊0.02N'⌋)}，固定种子均匀无放回，缺失覆盖记录 | `layer1.m0_size`、`optimizer._explore/_select_scheme` | 已实现；超窗或全档读出失败的样本项记入 `sample_coverage` 并向目录先验保守收缩 |
 | §2.2 | 初始选档 argmax Ĝ_init − λ_0 Ĉ_init，λ_0 来自全域单桶前沿；无可行档位时缩批 | `optimizer._explore` | 已实现；定额下 Ĝ_init 用联合 top-K |
 | §2.2 | π̂_b = (κ p̄ + Σ p̂)/(κ + |S_b|) | `controller.refresh_bucket_stats` | 已实现（p̄ 为样本均值；`params.pbar_prior_weight` 可选地向目录先验收缩，默认 0） |
-| §2.2 | 单桶/BM25/关键词分区，按相同余额或下限目标比较方案 | `optimizer._select_scheme` | 已实现；按候选方案各自桶分布估计下限缺口，兼容预算、纯下限与双约束三种口径 |
+| §2.2 | 单桶/BM25/关键词分区，按相同余额或下限目标比较方案；不可行回退 | `optimizer._select_scheme`、`controller._mask_tier_cost/_return_to_pool` | 已实现；`part` 全量物化不可支付或选定方案不可行时回退单桶；读出失败档位从桶可用成本剔除，无有效证据项退池并回卷扫描指针 |
 | §2.2 | 方向识别，负相关证据充分时反转 | `layer1.direction` | 近似：Spearman ρ，z = ρ√(n−1) < −1.2816 时反转；桶内样本 ≥ 8 时用桶内估计 |
 | §2.2 | 局部选择率：近期窗口估计下一段，随机样本估计剩余区域 | `layer1.Bucket.remainder_pi/local_pi`、`controller._on_p_change` | 近似：剩余正例 E[(T−F)_+] / n_rem（F 含样本、已判非样本与关组后验之和），仅非筛选定向 `scan` 进入近期窗口 `recent`（排除 `verify`/`probe_pair`/关组重开） |
 | §2.2 | 结构在线统计（关组/单核验/全展开频率、实际核验费用） | `layer1.StructOnline`、`controller._apply_group/_finish_obligation` | 已实现（按已完成核验的完整组对齐累计组调用与全部成员核验实耗及逐项等价成本） |
 | §2.2 | BGE-M3：先付样本费只解锁样本值，采用后补差额 | `controller.pay_feature_sample/full` | 已实现（扩展，默认关闭；物化事件记入统计供独立审计核验） |
-| §2.3 | 逐项、存在性约简、唯一见证约简及门控 | `gates.existence/witness_gate`、`layer2.Executor`、`state.needs_tier` | 已实现；组结论不覆盖逐项判决，已有同档或更高档判决及已失败读出均不重派 |
+| §2.3 | 逐项、存在性约简、唯一见证约简、关组后验 `p_closed` 与 `b\|closed` 重开 | `gates.existence/witness_gate`、`controller._apply_group`、`optimizer._execute` | 已实现；组结论不覆盖逐项判决，关组成员以 `p_closed` 留在 `b\|closed` 单元独立重开且不计入阳性返回集，已有同档/高档判决及已失败读出均不重派 |
 | §2.3 | 已有同档阳性触发开组时省去 S1 | `controller.group_known_positive` | 已实现 |
-| §3.1 | Δ_K 一步增益与共享名额共同取前 K | `frontier.allocate`（伪录取多重集）、`utility.topk_sum_with_pseudo` | 近似：期望录取数作为分数计数的联合 top-K |
+| §3.1 / §3.4 | Δ_K 一步增益、共享名额联合 top-K、独立结果截断 DP 与两阶段自动触发 | `frontier.allocate`、`quota.MassIndex/independent_topk/quota_method/screen_units`、`optimizer._allocate` | 已实现：`quota_mode="mass"` 保留期望数量近似（可选 `MassIndex` 线段树增量维护，调度轨迹逐波等价）；`"independent"` 与 `"auto"` 对纯 `S0` 独立试验执行截断泊松二项 DP（`replaces` 精确撤回旧录取项），`"auto"` 在超限时先用 `mass` 与 `1.25` 斜率带（含 `λ=0` 早饱和竞争集）筛除，遇 `S1/S2` 或筛后超 `dp_max_items` 回退并记录 `mass:shared` / `mass:limit` / `mass:slack` |
 | §3.1 | Ĝ_first（二元信号，各分支取正部） | `utility.G_first`、`valuation.signal_branches` | 已实现；信号阈值取 τ_K(μ)，h/f 来自 cal 上校准分数分布 |
 | §3.1 | r_K 乐观界 | `utility.r_K` | 已实现（参考档复核时 Ĝ_up 与 r_K 相等，有测试） |
-| §3.1 | d±、Ĝ_up = (A−μ)d₊ + (F+μ)d₋，同分母 | `utility.transition_deltas/G_up`、`valuation.upgrade_unit_points` | 近似：P(高档判决 | Y, 低档分数区间) 取自 cal 配对样本，再乘当前 p_i 构成四个转移频率 |
+| §3.1.1 | d±、Ĝ_up = (A−μ)d₊ + (F+μ)d₋ 与可选多分支有噪复核估值 | `utility.transition_deltas/G_up`、`valuation._upgrade_outcomes/upgrade_unit_points` | 已实现：默认二元折叠对照；`multi_branch=True` 时对中间档复核用 `cal` 冻结 Platt 12 区间条件转移频率与当前 `p̂_i` 合成互斥结果分支，不将在线高档 MAP 偏移混入转移表 |
 | §3.2 | Ĉ_s(G) = c_s(G) + Σ P(i∈D_G) c_dir,i；ρ_phys 物理预筛 | `valuation.reduced_point`、`optimizer._eval_reduced` | 已实现；回退概率由目录条件统计（按组内参考阳性数 0/1/≥2）在桶选择率下混合，并与在线计数按伪计数融合，取保守上界 |
 | §3.2 | σ、ρ_phys = 1 − σ(1 − 1/k)、两种省算条件 | `utility.shared_cost_fraction/rho_phys_affine/saving_condition_*` | 已实现（在线诊断记录隐含 σ） |
 | §3.2 | U_s − U_d = F N_FP − A N_TP，期望 k[F(1−p)r₀ − A p r₁] | `utility.skip_utility_delta/expected_skip_delta`、`valuation.reduced_point` | 已实现；定额时以 (A−μ)、(F+μ) 代入，双信号分支均纳入联合 top-K 伪录取 |
 | §3.2 | 失去个体证据后放弃的跨档复核机会 | `valuation.cascade_bonus_net` | 近似：跳过概率 × 级联复核在当前 λ 下的净值 |
 | §3.3 | 分区非支配计划、上凸包、按斜率分配、λ | `frontier.upper_hull/allocate` | 已实现；直扫计划按最便宜优先的覆盖层级给出多点 |
-| §3.3 | 级联计划：以概率 q 升级的条件收益与成本 | `valuation.cascade_points/cascade_bins` | 已实现 |
+| §3.3 | 级联计划：以概率 q 升级的条件收益与成本 | `valuation.cascade_points/cascade_bins` | 近似。定额下从首扫两条信号分支中扣除升级区间，再按高档录取的条件概率和收益参与联合前 K 项计算 |
 | §3.3 | Δ_b(s;d) > 0 才与其他档位竞争 | `optimizer._eval_reduced` | 已实现；若最终无桶选中约简，λ 与调度回退为不含约简的结果（保证“无分组派发不改变公共调度”） |
 | §3.3 | 入选计划下一步按 Ĝ/Ĉ 竞争波位；冻结执行与动态退出 | `optimizer._next_steps/_execute_frozen`、`controller._check_exit` | 已实现（冻结路径保留分组计划、级联附加费与自适应批量；实耗/逐项等价 ≥ `exit_ratio` 停发新组并回退同档直扫，已有核验义务保留） |
 | §4.1 | w* = argmax η_K / (ĉ_lead(w)[1 + β_H(w−1)])，n_fill、η_K | `batching.choose_wave_size`、`utility.eta_K` | 已实现；β_H 的上调规则为原型超参数 |
 | §4.2 | S+I+P/N ≤ B；组至少锁定 min c_dir；关组释放、开组补足；见证不可支付保持未判 | `budget`、`controller._reserve/_apply_group` | 已实现；同组多成员共享承诺按剩余余额逐条抵扣；`reservation` 支持 lock_min / cover_max / cover_all |
 | §4.2 | γ_H(Ĉ(W_new) + P_new) ≤ D_free | `batching.TailGuard`、`controller._reserve` | 已实现；余额不足时优先裁剪额外试探及其孤立配对，再裁正常执行；超支如实记录 |
-| §4.3 | 义务优先、重估、装波、更新、停止条件、乐观停止保护 | `controller.run`、`optimizer._optimistic` | 已实现 |
-| §5.1 | 配对试探、额外成本集合、C_extra ≤ α_probe B_exec（不预扣）、摊销准入 n_rem[Δ^opt]_+ > λ Ĉ_extra | `optimizer._probes`、`controller._resolve_probes`、`budget.extra_used` | 已实现；同波共用配对只计一次，`n_rem` 同时受剩余候选组数与 `LIMIT K` 名额限制，且扣减当前更优计划的净优势 |
+| §4.3 / §4.3.1 | 义务优先、重估、装波、更新、停止条件、乐观停止保护与分数切点兑现 | `controller.run`、`optimizer._optimistic/_fractional_steps` | 已实现。默认 `prefer_higher`；`fractional_dispatch=True` 时对 `S0` 切点按实际预算额度做 Bresenham 交错或增量装填，对整组 `S1/S2` 不拆组整组装填，对单候选复核不可分切点回退该单元下端点 |
+| §4.4 | 条件局部前沿重求解、裁剪后单遍受限补充、不可支付时合批跨计划竞争 | `optimizer._replan_execute_wave/_cross_plan_pool`、`controller._reserve` | 已实现（独立开关 `local_replan` / `refill` / `cross_plan_retry`）：`local_replan` 在单元无可行步、有效预算缩水 ≥ 20% 或整波裁空时每波至多在 `D_eff` 上局部重算凸包与 `λ'` 一次；`refill` 保留可支付义务并按 `CostModel.wave` 单遍试装与回滚；`cross_plan_retry` 按合批真实增量成本与有限 `K` 联合 `ΔV_K` 贪心补齐且绝不降档锁定核验义务 |
+| §5.1 | 配对试探、额外成本集合、C_extra ≤ α_probe B_exec（不预扣）、摊销准入 n_rem[Δ^opt]_+ > λ Ĉ_extra | `optimizer._probes`、`controller._resolve_probes`、`budget.extra_used` | 已实现。先固定正常执行与核验请求，再对试探新增的调用计费。组或成员读出失败时保留费用并记入 `probe_unresolved`，仅完整有效配对更新误关风险 |
 | §5.2 | 冻结 Platt、锚点四段分层、桶间轮询、每批 ≤ 4、MAP（1+Δa > 0）、后验刷新 | `calibration.map_fit/AnchorSelector`、`controller._refresh_map` | 已实现；Σ₀ 由 cal 上词法分层的偏移离散度给出（下限 0.05、上限 1.0） |
 | §5.2 | 外部按金额计费的校准服务 | `extensions.PricedExternalOracle` | 接口：未验证映射时拒绝替代 Y_i；金额单位时本地锚点自动关闭 |
 | §5.3 | 冻结后发证 A(K−|R|) + (A+F)U_n^FP ≤ ε | `certify.certify` | 已实现：超几何上界，检查点风险 6δ/(π²j²)；先前参考档读出失败项按误报保守计入，不重复派发 |
@@ -177,6 +185,8 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 | CPU 调度 | `test_cpu_scheduling_scales_without_full_table_work`、`test_cost_capped_plan_does_not_starve_scan_order` |
 | 审计能发现篡改 | `test_audit_detects_tampering`、`test_v2_audit_fixes.py::test_audit_catches_part_tampering_unpaid_group_and_gate_tampering` |
 | 在线配对复用、自动份额释放与审计回归专项 | `test_v2_online_calibration.py`、`test_v2_audit_fixes.py`（覆盖选择率隔离、跨档/失败读出防护、`utility/dual` 选型、`paired_vs_reference ≤ 0`、冻结分组与退出、承诺抵扣与试探裁剪、留一目录隔离、多桶 MAP 维护、锚点条数限额、超窗探索覆盖与实机后端接口） |
+| 八类运行语义与跨波冲突审计回归 | `test_v2_evidence_contract.py`（覆盖重叠组锁定核验跨波防重派、部分承诺保留原成员顺序、失败读出剔除与退池回卷指针、`part` 不可支付回退单桶、12 位小数确定性斜率并列、未查询组窗口失效与独立审计违规捕获） |
+| 分布精算、增量索引与四项离散派发专项 | `test_v2_planning.py`（覆盖 `independent_topk` 与小规模枚举等价、替补替换 `replaces`、`multi_branch`、`MassIndex` 全轨迹等价、`quota_mode="auto"` 两阶段早饱和筛除、`fractional_dispatch` 同构/异构/整组不可分切点、`local_replan` / `refill` / `cross_plan_retry` 及冻结策略隔离） |
 
 ## 6. 运行记录与审计
 
@@ -186,25 +196,32 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 
 `audit.audit_result` 独立核对：派发唯一且与动作目录一致、逐项与分组（`S0/S1/S2`）原生观测与门控输出未被篡改、付费视图组仅在全量物化后派发、四科目（`part/exec/tune/audit`）实耗与账本一致且冻结时无在途/承诺、超支均已报告、试探费用上限、每个已判候选的证据依赖与概率可由观测和记录的校准参数重算、返回集等于按记录概率重新录取的前 K 项、逐波增删可复现最终返回集、核验义务已兑现或已报告、见证与关组成员不能无逐项证据返回、停止原因存在。离线评测 `eval/v2_eval.py` 按 `reference.tie_rule` 重建参考判决，并同时报告参考档对人工标注的质量（`reference_vs_gold`）、全域阳性数 `M`、可满足名额 `satisfiable_quota`、实际返回数与缺额 `shortfall`。
 
+审计按波次开始时的有效证据、失败读出和成员状态重建核验范围，逐项核对承诺、核验档位、波次及未兑现记录。更高优先级的独立有效判决可以消除对应的核验义务。原有低档判决不能代替所需的高档核验。
+
+离线评测在冻结候选域上分别报告 `predicted_floor_met` 与 `realized_floor_met`。绝对下限的实际缺口为下限减实际效用，参照容限的实际缺口为负容限减返回集配对差 `realized_paired_vs_reference`。缺口为正表示未达标。`reference_coverage` 和 `reference_missing` 分别记录覆盖比例和缺失数。参考判决不完整时，`reference` 仅描述已覆盖子集，全域 `realized_*` 字段留空。
+
 ## 7. 假设与原型参数（集中暴露于 `config.Params`）
 
-- 参考协议阈值 0.5（`ReferenceProtocol.threshold`），同档“直扫阳性”在结构统计中取冻结校准分数 ≥ 0.5。
+- 参考协议默认阈值 0.5（`ReferenceProtocol.threshold`）。结构统计中参考档按协议硬判决，其他档位按冻结校准分数 ≥ 0.5 判阳。自动构建目录使用新缓存键，历史复现可通过 `catalog.path` 指定原目录。
 - κ = 8（选择率收缩），κ_local = 16（近期窗口），初始乐观停止 z = 1.645，方向检验 z = 1.2816。
 - 结构统计伪计数 4、保守 z = 1、风险因子界 [0.25, 4]、物理预筛 ρ_max = 1、结构退出比 1.0（≥ 3 组后）、目录风险有效样本上限 20。
 - 门控阈值 θ_open = 0.5、θ₀ = 0.9、θ₁ = 0.95（沿用开发阶段设置）。
-- 计划估价的参照批大小 32；直扫覆盖层级 {0.25, 0.5, 0.75, 1}；批量 β₀ = 0.005，三类不确定情形各乘 2；尾波护栏窗口 8、z = 1，起始先验来自 Catalog。
+- 计划估价的参照批大小 32；直扫覆盖层级 {0.25, 0.5, 0.75, 1}；批量 β₀ = 0.005，三类不确定情形各乘 2；尾波护栏窗口 8、z = 1（`TailGuard` 类默认先验 `(1.0, 0.05)`，运行时由 `Engine` 以 `Catalog.cost_ratio_prior` 覆盖，未注入实测比率时为 `(1.0, 0.0)`）。分组核验预留 `Params.reservation` 默认 `"lock_min"`（与 `configs/optimizer.yaml` 一致，另支持 `"cover_max"`、`"cover_all"`）。
 - 每波最多 2 个试探、配对满 3 组后不再试探；复核单元上限 5000（仅 CPU 保护，超过时按比值保留）。
+- 有限定额精算上限 `dp_max_items = 32`，`"auto"` 模式两阶段筛除斜率带宽 `1.25`，前沿斜率按 12 位小数确定性舍入；`local_replan` 有效预算缩水触发阈值为 `20%`；所有新增估值与离散派发开关在 `config.py` 与 `configs/*.yaml` 中默认关闭（或取 `"mass"`），不改变既有冻结实验默认行为。
 
 ## 8. 已知边界
 
 - 初始样本小（N = 500 时 m0 = 16）时，桶选择率可能被严重低估。例如 enron_entity 的一个种子中，正例集中的 BM25 高分桶在样本中 4 项全阴，优化器之后不再访问该桶，结果显著差于固定词法排序。系统描述不估算探索的信息价值，因此这是设计内的失败模式，冒烟结果如实保留。
 - Ĝ_first 的二元信号近似按桶先验判断分支是否录取，而派发后的录取使用逐项校准概率；两者在桶先验与目录先验差异较大时会不一致。
-- 定额联合 top-K 使用期望录取数，忽略方差；跨分区名额竞争只在分配贪心中近似处理。
+- 定额联合 top-K 默认（`quota_mode="mass"`）使用期望录取数，忽略二项方差，在多候选低概率共享小 K 时可能提早饱和；启用 `quota_mode="auto"`（或 `"independent"`）可在纯 `S0` 活跃竞争规模 ≤ `dp_max_items` 时改用精确泊松二项截断 DP（配合 `multi_branch=True` 保留中间档 12 区间结果分布）。含 `S1/S2` 共享组证据时，因组门控诱导组内相关性且组计划为桶级外推聚合点，系统显式回退至 `mass:shared` 并在轨迹中记录原因。
+- 默认 `fractional_dispatch=False` 时分数切点采用偏高档上取整（`θ > 0` 取上端点），且默认关闭局部重求解与跨计划补位时仅在整波裁空且无待兑现义务时触发单请求 `w = 1` 兜底（`policy.fallback`）。启用 `fractional_dispatch`、`local_replan`、`refill`、`cross_plan_retry` 可消除尾波头阻塞与跨档预算断层，但仍受每波局部候选池上界约束，不做跨波非近视动态规划，也不改变冻结对照策略。
+- Python 配置中的后端实例和回调以类名或函数的限定名记录，编码请求只保存数量与内容摘要。导出记录不包含实例内部状态或闭包，重放时须重新提供这些运行时对象。
 - 静态重放后端费用不随批大小变化，自适应批量按公式会选 w = 1，波次数显著增加。
 - 实机硬预算、动态合批和在途取消须另行实机验证；本阶段只做 CPU 重放。
 
 ## 9. CPU 调度性能
 
 - 返回集与 μ 使用增量有序索引，不做每波全表排序；复核单元的凸包按候选缓存，只在新证据、校准、派发或名额边界值变化时重算。
-- 分桶成本采用可用性掩码上的向量化排序；计划估值只依赖桶级统计；约简评估只看每桶接下来最多 128 个冻结组并外推；分配器为懒惰贪心堆。
+- 分桶成本采用可用性掩码上的向量化排序。约简评估按分桶、结构、档位和组大小分别查看接下来的冻结组并外推，每个窗口默认最多 32 组（`Params.group_window`）。分配器使用惰性贪心堆，开启 `params.valuation.incremental_quota=True` 时以 `MassIndex` 线段树增量维护联合试算与回退（在 64 至 2500 个活跃复核单元规模下，`allocate()` 提速约 4.3× 至 15.0× 且轨迹逐波严格一致；在仅数波即满额停止的小定额查询上，端到端耗时由探索与分桶初始化主导，提速约 0.98× 至 1.16×）。
 - fever_supports（6666 项，1.0 倍预算，327 波）单次运行 CPU 约 11 秒，主要花在逐波计划重建、复核单元分配和下一步候选筛选。冒烟结果中的逐波毫秒数见 `experiments/v2-smoke/README.md`。

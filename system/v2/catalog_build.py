@@ -92,9 +92,9 @@ def build_catalog(
             if r["split"] != split:
                 continue
             if r["structure"] == "S0":
-                if r.get("prob_true") is None:
+                if r.get("prob_true") is None or not 0 <= float(r["prob_true"]) <= 1:
                     continue
-                q[r["tier"]][f"{task}::{r['candidate_id']}"] = float(r["prob_true"])
+                q[r["tier"]].setdefault(f"{task}::{r['candidate_id']}", float(r["prob_true"]))
             elif r["structure"] in ("S1", "S2"):
                 group_rows.append((task, r))
     ref_q = q[reference.tier]
@@ -163,7 +163,9 @@ def build_catalog(
         var = np.clip(var, map_floor, map_cap)
         map_prior[t] = (np.zeros(2), np.diag(var))
 
-    structures = _structures(group_rows, q, cal_p, Y, gates, risk_cap_n)
+    # Same-tier skips and closed positives at the reference tier use the hard
+    # protocol decision, including its threshold and tie rule (§1.1).
+    structures = _structures(group_rows, q, {**cal_p, reference.tier: Y}, Y, gates, risk_cap_n)
     notes = {
         "split": split,
         "n_reference": len(Y),

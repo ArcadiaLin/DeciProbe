@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import heapq
 import time
-from collections import defaultdict
-from dataclasses import dataclass, field
+from collections import Counter, defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from math import fsum, inf, isfinite, sqrt
 
 import numpy as np
@@ -33,9 +34,25 @@ from .layer1 import Bucket, Scheme, StructOnline, seeded_permutation
 from .layer2 import Executor, Request, Result
 from .state import EvidenceStore
 from .trace import RunResult
-from .utility import expected_min_K_M, logit, platt
+from .utility import expected_min_K_M, logit, platt, topk_sum_with_pseudo
 
 ANCHOR_COUNT_UNITS = ("anchors", "calls", "count")
+
+
+def _joint_step_vk(existing: np.ndarray, admits: list[tuple[float, float]], removed: list[float], K: float) -> float:
+    if not removed:
+        kept = existing
+    else:
+        rem = Counter(v for v in removed if v is not None and v >= 0)
+        kept_l = []
+        for v in existing[: int(K) + sum(rem.values())]:
+            if rem[v]:
+                rem[v] -= 1
+            else:
+                kept_l.append(v)
+        kept = np.asarray(kept_l, float)
+    cum = np.cumsum(kept) if len(kept) else np.zeros(0)
+    return topk_sum_with_pseudo(kept, cum, admits, K)
 
 
 @dataclass
@@ -44,6 +61,14 @@ class Proposal:
     w: int = 32
     stop: str | None = None
     diag: dict = field(default_factory=dict)
+    fallback: Callable[[], Request | None] | None = None
+    d_plan: float = 0.0
+    unit_of: dict[str, str] = field(default_factory=dict)
+    chosen_units: dict[str, str] = field(default_factory=dict)
+    empty_units: dict[str, str] = field(default_factory=dict)
+    replan: Callable[[float, set[str], set[str], bool], Proposal | None] | None = None
+    retry_candidates: Callable[[set[str]], list[tuple[Request, tuple, float | None, float]]] | None = None
+    step_meta: dict[str, tuple[tuple, float | None, float]] = field(default_factory=dict)
 
 
 class Engine:
@@ -83,7 +108,8 @@ class Engine:
                 self.point[a.tier, a.members[0]] = a
         avail_tiers = {t for t, _ in self.point}
         allowed = self.m.tiers or catalog.tiers
-        self.tiers = tuple(t for t in catalog.tiers if t in avail_tiers and t in allowed)
+        self.store = EvidenceStore(self.cands, catalog.tiers, catalog, contract)
+        self.tiers = tuple(t for t in self.store.tiers if t in avail_tiers and t in allowed)
         if not self.tiers:
             raise ValueError("no executable tier")
         self.ref = contract.reference
@@ -100,12 +126,12 @@ class Engine:
         self.groups_all = [
             a for a in bundle.actions if a.kind in ("S1", "S2") and len(a.members) >= 2
         ]
-        self.store = EvidenceStore(self.cands, catalog.tiers, catalog, contract)
         self.ledger = Ledger(contract.budgets)
         self.executor = Executor(backend, catalog.gates)
         self.tail = TailGuard(enabled=self.P.tail_guard, z=self.P.tail_z, prior=tuple(catalog.cost_ratio_prior))
         self._cdir: dict[tuple[str, str], float] = {}
         self.obligations: dict[str, dict] = {}
+        self.locked_cids: set[str] = set()
         self.group_inflight: set[str] = set()
         self.used_groups: set[str] = set()
         self.buckets: dict[str, Bucket] = {}
@@ -159,9 +185,23 @@ class Engine:
         a = self.point.get((tier, cid))
         return inf if a is None or not self.costs.dispatchable(a) else self.costs.call(a, w)
 
+    def item_cost(self, tier: str, cid: str, w: int | None = None) -> float:
+        if tier in self.store.items[cid].failed:
+            return inf
+        return self.c_dir(tier, cid, w)
+
+    def _sync_locked(self) -> None:
+        self.locked_cids = {c for ob in self.obligations.values() for c in ob["members"]}
+
     def scan_available(self, cid: str) -> bool:
         it = self.store.items[cid]
-        return it.status == "unjudged" and not it.inflight and cid not in self.group_inflight and not it.witness_of
+        return (
+            it.status == "unjudged"
+            and not it.inflight
+            and cid not in self.group_inflight
+            and cid not in self.locked_cids
+            and not it.witness_of
+        )
 
     def group_unlocked(self, a: ActionSpec) -> bool:
         reqs = group_required_paid_features(a.bucket, self.paid_feats)
@@ -173,19 +213,22 @@ class Engine:
             it = self.store.items[c]
             if not self.store.needs_tier(c, tier) or c in self.group_inflight:
                 continue
-            if it.status == "closed" or it.witness_of:
+            if it.status == "closed":
                 continue
             out.append(j)
         return tuple(out)
 
+    def _direct_positive(self, tier: str, cid: str) -> bool:
+        ev = self.store.items[cid].ev.get(tier)
+        if ev is None:
+            return False
+        if tier == self.ref.tier:
+            return bool(self.ref.decide(ev[0]))
+        return platt(ev[0], *self.catalog.platt_ab(tier)) >= 0.5
+
     def group_known_positive(self, g: ActionSpec, tier: str) -> bool:
         """A same-tier pointwise positive already satisfies the existence gate (skip the S1 call)."""
-        a, b = self.catalog.platt_ab(tier)
-        for c in g.members:
-            ev = self.store.items[c].ev.get(tier)
-            if ev is not None and platt(ev[0], a, b) >= 0.5:
-                return True
-        return False
+        return any(self._direct_positive(tier, c) for c in g.members)
 
     # ------------------------------------------------------------------ partitions
     def set_partition(self, scheme: Scheme, assignment: dict[str, list[str]], directions=None) -> None:
@@ -201,12 +244,13 @@ class Engine:
             d = (directions or {}).get(b, (1, 0.0))
             B.direction, B.rho = d
             B.order = self._scan_order(scheme, ids, B.direction)
+            B.order_pos = {c: i for i, c in enumerate(B.order)}
             B.random_order = not self._directed(scheme)
             B.kappa = self.P.kappa
             for t in self.tiers:
                 B.cost_sum[t] = 0.0
             B.pos = {c: i for i, c in enumerate(B.members)}
-            B.costs = {t: np.array([self.c_dir(t, c) for c in B.members], dtype=float) for t in self.tiers}
+            B.costs = {t: np.array([self.item_cost(t, c) for c in B.members], dtype=float) for t in self.tiers}
             B.avail = np.array([self.store.items[c].status == "unjudged" for c in B.members], dtype=bool)
             for c in ids:
                 self.store.assign_bucket(c, b)
@@ -225,7 +269,7 @@ class Engine:
                 if it.status == "unjudged":
                     B.n_rem += 1
                     for t in self.tiers:
-                        B.cost_sum[t] += self._finite(self.c_dir(t, c))
+                        B.cost_sum[t] += self._finite(self.item_cost(t, c))
             self.buckets[b] = B
         if self._pairs:
             repaired: dict[tuple[str, str], dict[str, tuple[float, int, str]]] = defaultdict(dict)
@@ -282,7 +326,7 @@ class Engine:
         B.avail[pos] = False
         B.n_rem = max(0, B.n_rem - 1)
         for t in self.tiers:
-            B.cost_sum[t] = max(0.0, B.cost_sum[t] - self._finite(self.c_dir(t, cid)))
+            B.cost_sum[t] = max(0.0, B.cost_sum[t] - self._finite(B.costs[t][pos]))
 
     def sorted_costs(self, bucket: str, tier: str) -> np.ndarray:
         """Cheapest-first per-call costs (reference batch) of the bucket's available items."""
@@ -318,7 +362,9 @@ class Engine:
     def _may_return(self, cid: str) -> bool:
         """An item skipped at the pointer may become scannable again (in flight / pending)."""
         it = self.store.items[cid]
-        return it.status == "unjudged" and (bool(it.inflight) or cid in self.group_inflight or bool(it.witness_of))
+        return it.status == "unjudged" and (
+            bool(it.inflight) or cid in self.group_inflight or cid in self.locked_cids or bool(it.witness_of)
+        )
 
     def closed_available(self, bucket: str) -> list[str]:
         B = self.buckets[bucket]
@@ -466,6 +512,12 @@ class Engine:
                     rec["policy"] = prop.diag
                     self.waves.append(rec)
                     continue  # replan once with the released execution balance
+                if not finished and not self.obligations and prop.fallback and self.ledger.available("exec") > 0:
+                    retry = prop.fallback()
+                    if retry:
+                        prop.diag["fallback"] = retry.action.key
+                        dispatched = self._reserve([], Proposal([retry], 1), [], rec)
+            if not dispatched:
                 pending = [k for k in self.obligations]
                 self.stop_reason = prop.stop or ("unaffordable_obligations" if pending else "no_affordable_action")
                 rec["stop"] = self.stop_reason
@@ -487,11 +539,18 @@ class Engine:
             kept = []
             for cid in ob["members"]:
                 if not self.store.needs_tier(cid, ob["tier"]):
-                    self.store.items[cid].witness_of = ""
+                    if self.store.items[cid].witness_of:
+                        self.store.items[cid].witness_of = ""
+                        self.dirty.add(cid)
                     continue
                 a = self.point.get((ob["tier"], cid))
                 if a is None or not self.costs.dispatchable(a) or a.key in self.dispatched:
-                    self.store.items[cid].witness_of = ""
+                    it = self.store.items[cid]
+                    it.witness_of = ""
+                    self.dirty.add(cid)
+                    self._mask_tier_cost(cid, ob["tier"])
+                    if it.status == "unjudged" and not it.ev:
+                        self._return_to_pool(cid)
                     self.unverified.setdefault(cid, f"verification_unavailable:{ob['group']}")
                     self.unfulfilled.append({"group": ob["group"], "cid": cid, "reason": "verification_unavailable", "wave": self.wave})
                     continue
@@ -500,6 +559,7 @@ class Engine:
             ob["members"] = kept
             if not kept:
                 self._finish_obligation(ck)
+        self._sync_locked()
         return out
 
     # ------------------------------------------------------------------ tuning anchors
@@ -625,23 +685,107 @@ class Engine:
             return max(cs)
         return min(cs)
 
-    def _reserve(self, obligations, prop: Proposal, anchors, rec) -> list[Request]:
-        seen = {r.action.key for r in obligations} | self.dispatched
-        new = []
-        for r in prop.requests:  # one request per action; never re-dispatch a paid action
-            if r.action.key in seen:
+    def _check_wave_budget(self, obligations, new, anchors, gamma: float, alpha_cap: float, count_tune: bool):
+        acts = [r.action for r in obligations + new + anchors]
+        pred = self.costs.wave(acts)
+        rem_commit = {
+            ck: (self.ledger.entries[ck].amount if ck in self.ledger.entries else 0.0)
+            for ck in {r.commit_key for r in obligations if r.commit_key}
+        }
+        short = 0.0
+        for r in obligations:
+            have = rem_commit.get(r.commit_key, 0.0)
+            take = min(have, pred[r.action.key])
+            if r.commit_key in rem_commit:
+                rem_commit[r.commit_key] = have - take
+            short += pred[r.action.key] - take
+        follow = fsum(self._followup_amount(r.action, r.fresh) for r in new if r.action.kind in ("S1", "S2") and not r.extra)
+        new_cost = fsum(pred[r.action.key] for r in new)
+        extra_new = fsum(pred[r.action.key] for r in new if r.extra)
+        exec_need = gamma * (new_cost + follow) + short
+        ok_exec = exec_need <= self.ledger.available("exec") + 1e-12
+        ok_probe = self.ledger.extra_used() + extra_new <= alpha_cap + 1e-12 or extra_new == 0
+        tune_cost = float(len(anchors)) if count_tune else fsum(pred[r.action.key] for r in anchors)
+        ok_tune = tune_cost <= self.ledger.available("tune") + 1e-12
+        ok_pools = True
+        for pool in self.ledger.budgets.pools:
+            room = pool.cap - fsum(self.ledger.used(a) for a in pool.accounts)
+            need_pool = (exec_need if "exec" in pool.accounts else 0.0) + (tune_cost if "tune" in pool.accounts else 0.0)
+            if need_pool > room + 1e-12:
+                ok_pools = False
+                break
+        return (ok_exec, ok_probe, ok_tune, ok_pools), pred, new_cost + follow, short
+
+    def _plan_wave(self, obligations, prop: Proposal, anchors, gamma: float, alpha_cap: float, count_tune: bool):
+        obl = list(obligations)
+        anc = list(anchors)
+        seen = {r.action.key for r in obl} | self.dispatched
+        rejected: list[tuple[str, str]] = []
+        locked = {c for ob in self.obligations.values() for c in ob["members"]}
+        grouped: dict[str, str] = {}
+        direct: set[tuple[str, str]] = set()
+        # Fix the normal wave before computing the incremental probe set (§5.1).
+        # A request beyond the wave cap does not count as scheduled.
+        normal: list[Request] = []
+        overflow_normal: list[Request] = []
+        for r in prop.requests:
+            if r.extra or r.action.key in seen:
+                continue
+            if len(normal) >= prop.w:
+                overflow_normal.append(r)
+                continue
+            a = r.action
+            if a.kind in ("S1", "S2"):
+                fresh = self.fresh_positions(a, a.tier)
+                if not fresh or fresh != r.fresh:
+                    rejected.append((a.key, "stale_members"))
+                    continue
+                ids = {a.members[j] for j in fresh}
+                if any(c in locked or c in grouped or (a.tier, c) in direct for c in ids):
+                    rejected.append((a.key, "member_conflict"))
+                    continue
+                grouped.update(dict.fromkeys(ids, a.tier))
+            elif a.kind == "S0":
+                cid = a.members[0]
+                if cid in locked or grouped.get(cid) == a.tier:
+                    rejected.append((a.key, "member_conflict"))
+                    continue
+                direct.add((a.tier, cid))
+            seen.add(r.action.key)
+            normal.append(r)
+        initial_normal = list(normal)
+
+        def paired_members(groups):
+            return {
+                (r.action.tier, c) for r in groups if r.purpose == "probe_group"
+                for c in r.action.members
+            }
+
+        blocked_probes = {
+            r.action.key for r in prop.requests if r.purpose == "probe_group"
+            and any(grouped.get(c) == r.action.tier or c in locked for c in r.action.members)
+        }
+        needed = paired_members(
+            r for r in prop.requests if r.extra and r.action.key not in seen and r.action.key not in blocked_probes
+        )
+        probes: list[Request] = []
+        for r in prop.requests:
+            if not r.extra or r.action.key in seen:
+                continue
+            if r.action.key in blocked_probes:
+                rejected.append((r.action.key, "member_conflict"))
+                continue
+            if r.purpose == "probe_pair" and (r.action.tier, r.action.members[0]) not in needed:
                 continue
             seen.add(r.action.key)
-            new.append(r)
-        anchors = [r for r in anchors if r.action.key not in seen]
-        cap_new = max(0, int(prop.w))
-        probes = [r for r in new if r.extra]
-        normal = [r for r in new if not r.extra][:cap_new]
+            probes.append(r)
+        anc = [
+            r for r in anc if r.action.key not in seen and r.action.members[0] not in locked
+            and grouped.get(r.action.members[0]) != r.action.tier
+        ]
         new = probes + normal
-        gamma = self.tail.gamma()
-        rejected: list[tuple[str, str]] = []
-        alpha_cap = self.m.probe_alpha * self.contract.budgets.exec
-        count_tune = self._tune_is_count()
+        trimmed_normal: list[Request] = []
+        _, _, _, short_init = self._check_wave_budget(obl, [], [], gamma, alpha_cap, count_tune)
 
         def drop_last_probe(reason_tag: str) -> None:
             p_groups = [r for r in probes if r.purpose == "probe_group"]
@@ -650,12 +794,7 @@ class Engine:
                 probes.remove(victim)
                 new.remove(victim)
                 rejected.append((victim.action.key, reason_tag))
-                still_needed = {
-                    (g.action.tier, c)
-                    for g in probes
-                    if g.purpose == "probe_group"
-                    for c in g.action.members
-                }
+                still_needed = paired_members(probes)
                 for op in [
                     r for r in probes
                     if r.purpose == "probe_pair" and (r.action.tier, r.action.members[0]) not in still_needed
@@ -669,38 +808,13 @@ class Engine:
                 rejected.append((r.action.key, reason_tag))
 
         while True:
-            acts = [r.action for r in obligations + new + anchors]
-            pred = self.costs.wave(acts)
-            rem_commit = {
-                ck: (self.ledger.entries[ck].amount if ck in self.ledger.entries else 0.0)
-                for ck in {r.commit_key for r in obligations if r.commit_key}
-            }
-            short = 0.0
-            for r in obligations:
-                have = rem_commit.get(r.commit_key, 0.0)
-                take = min(have, pred[r.action.key])
-                if r.commit_key in rem_commit:
-                    rem_commit[r.commit_key] = have - take
-                short += pred[r.action.key] - take
-            follow = fsum(self._followup_amount(r.action, r.fresh) for r in new if r.action.kind in ("S1", "S2") and not r.extra)
-            new_cost = fsum(pred[r.action.key] for r in new)
-            extra_new = fsum(pred[r.action.key] for r in new if r.extra)
-            exec_need = gamma * (new_cost + follow) + short
-            ok_exec = exec_need <= self.ledger.available("exec") + 1e-12
-            ok_probe = self.ledger.extra_used() + extra_new <= alpha_cap + 1e-12 or extra_new == 0
-            tune_cost = float(len(anchors)) if count_tune else fsum(pred[r.action.key] for r in anchors)
-            ok_tune = tune_cost <= self.ledger.available("tune") + 1e-12
-            ok_pools = True
-            for pool in self.ledger.budgets.pools:
-                room = pool.cap - fsum(self.ledger.used(a) for a in pool.accounts)
-                need_pool = (exec_need if "exec" in pool.accounts else 0.0) + (tune_cost if "tune" in pool.accounts else 0.0)
-                if need_pool > room + 1e-12:
-                    ok_pools = False
-                    break
+            (ok_exec, ok_probe, ok_tune, ok_pools), pred, raw_exec, short = self._check_wave_budget(
+                obl, new, anc, gamma, alpha_cap, count_tune
+            )
             if ok_exec and ok_probe and ok_tune and ok_pools:
                 break
-            if (not ok_tune or not ok_pools) and anchors:
-                rejected.append((anchors.pop().action.key, "tune_budget" if not ok_tune else "pool_budget"))
+            if not ok_tune and anc:
+                rejected.append((anc.pop().action.key, "tune_budget"))
                 continue
             if not ok_probe and probes:
                 drop_last_probe("probe_cap")
@@ -708,18 +822,252 @@ class Engine:
             if (not ok_exec or not ok_pools) and probes:
                 drop_last_probe("tail_guard" if gamma > 1 else "exec_budget")
                 continue
+            if not ok_pools and anc:
+                rejected.append((anc.pop().action.key, "pool_budget"))
+                continue
             if new:
                 r = new.pop()
+                if not r.extra:
+                    trimmed_normal.append(r)
                 rejected.append((r.action.key, "tail_guard" if gamma > 1 else "exec_budget"))
                 continue
-            if obligations:
+            if obl:
                 # obligations exceed what is affordable: keep the commitments, dispatch what fits
-                r = obligations.pop()
+                r = obl.pop()
                 rejected.append((r.action.key, "obligation_unaffordable"))
                 continue
             break
+        kept_normal = [r for r in new if not r.extra]
+        kept_set = {r.action.key for r in kept_normal}
+        undispatched = [r for r in initial_normal if r.action.key not in kept_set] + overflow_normal
+        trimmed_normal.reverse()
+        return {
+            "obl": obl,
+            "probes": list(probes),
+            "initial_normal": initial_normal,
+            "normal": kept_normal,
+            "anchors": anc,
+            "pred": pred,
+            "raw_exec": raw_exec,
+            "short": short,
+            "short_init": short_init,
+            "rejected": rejected,
+            "trimmed_normal": trimmed_normal,
+            "undispatched": undispatched,
+            "locked": locked,
+        }
+
+    def _can_append_normal(self, r: Request, cur_keys: set[str], locked: set[str], grouped: dict[str, str],
+                           direct: set[tuple[str, str]], normal_s0_cids: set[str],
+                           probe_groups: list[Request], anchor_cids: set[str]) -> bool:
+        a = r.action
+        if r.extra or a.key in cur_keys or a.key in self.dispatched or not self.costs.dispatchable(a):
+            return False
+        if a.kind in ("S1", "S2"):
+            fresh = self.fresh_positions(a, a.tier)
+            if not fresh or fresh != r.fresh:
+                return False
+            ids = {a.members[j] for j in fresh}
+            if any(c in locked or c in grouped or (a.tier, c) in direct or c in normal_s0_cids for c in ids):
+                return False
+            if any(pg.action.tier == a.tier and (set(pg.action.members) & ids) for pg in probe_groups):
+                return False
+            return not (a.tier == self.ref.tier and (anchor_cids & ids))
+        if a.kind == "S0":
+            cid = a.members[0]
+            if a.tier in self.store.items[cid].failed:
+                return False
+            return not (cid in locked or grouped.get(cid) == a.tier or (a.tier, cid) in direct or cid in normal_s0_cids)
+        return False
+
+    def _reserve(self, obligations, prop: Proposal, anchors, rec) -> list[Request]:
+        gamma = self.tail.gamma()
+        alpha_cap = self.m.probe_alpha * self.contract.budgets.exec
+        count_tune = self._tune_is_count()
+        live_opt = (
+            getattr(self.policy, "name", "") == "optimizer"
+            and self.m.rewave
+            and getattr(self.policy, "frozen", None) is None
+            and rec.get("phase") != "explore"
+        )
+        plan = self._plan_wave(obligations, prop, anchors, gamma, alpha_cap, count_tune)
+        d_free = self.ledger.available("exec")
+        d_eff = max(0.0, (d_free - plan["short_init"]) / max(gamma, 1.0))
+
+        # 1. Conditional local frontier re-solve (§4.4.3, at most once per wave).
+        if live_opt and self.m.local_replan and prop.replan is not None:
+            initial_units = {prop.unit_of.get(r.action.key) for r in plan["initial_normal"]}
+            surviving_units = {prop.unit_of.get(r.action.key) for r in plan["normal"]}
+            failed_units = set(prop.empty_units) | {
+                u for u in initial_units if u and u not in surviving_units
+            }
+            d_plan = prop.d_plan
+            shrink = d_plan > 1e-12 and (d_plan - d_eff) / d_plan >= 0.20 - 1e-12 and bool(plan["trimmed_normal"])
+            wave_empty = not plan["normal"] and d_eff > 1e-12 and bool(prop.chosen_units or plan["trimmed_normal"])
+            reasons = []
+            if failed_units:
+                reasons.append("unit_no_feasible_step")
+            if shrink:
+                reasons.append("effective_budget_shrink")
+            if wave_empty:
+                reasons.append("wave_empty")
+            if reasons:
+                rej_keys = {r.action.key for r in plan["trimmed_normal"]}
+                replanned = prop.replan(d_eff, failed_units, rej_keys, not plan["normal"])
+                if replanned is not None:
+                    replanned.diag["local_replan"]["reasons"] = reasons
+                    replanned.diag["local_replan"]["initial_rejected"] = list(plan["rejected"])
+                    prop.requests = replanned.requests
+                    prop.w = replanned.w
+                    prop.stop = replanned.stop
+                    prop.diag = replanned.diag
+                    prop.fallback = replanned.fallback
+                    prop.unit_of = replanned.unit_of
+                    prop.chosen_units = replanned.chosen_units
+                    prop.empty_units = replanned.empty_units
+                    prop.retry_candidates = replanned.retry_candidates
+                    prop.step_meta = replanned.step_meta
+                    prop.replan = None
+                    plan = self._plan_wave(obligations, prop, anchors, gamma, alpha_cap, count_tune)
+
+        obl = plan["obl"]
+        probes = plan["probes"]
+        normal = plan["normal"]
+        anc = plan["anchors"]
+        pred = plan["pred"]
+        base_raw = plan["raw_exec"]
+        rejected = plan["rejected"]
+        locked = plan["locked"]
+
+        def build_conflict_sets():
+            cur_keys = {r.action.key for r in obl + probes + normal + anc}
+            grp: dict[str, str] = {}
+            dir_s0: set[tuple[str, str]] = {(r.action.tier, r.action.members[0]) for r in obl + probes + anc if r.action.kind == "S0"}
+            norm_s0: set[str] = set()
+            for r in normal:
+                if r.action.kind in ("S1", "S2"):
+                    for j in r.fresh:
+                        grp[r.action.members[j]] = r.action.tier
+                elif r.action.kind == "S0":
+                    cid = r.action.members[0]
+                    dir_s0.add((r.action.tier, cid))
+                    norm_s0.add(cid)
+            p_groups = [r for r in probes if r.purpose == "probe_group"]
+            a_cids = {r.action.members[0] for r in anc}
+            return cur_keys, grp, dir_s0, norm_s0, p_groups, a_cids
+
+        # 2. Single-pass bounded refill with actual sub-batch repricing & rollback (§4.4.4).
+        if live_opt and self.m.refill and plan["trimmed_normal"] and len(normal) < prop.w and plan["undispatched"]:
+            cur_keys, grp, dir_s0, norm_s0, p_groups, a_cids = build_conflict_sets()
+            refilled = []
+            tried = 0
+            for cand in plan["undispatched"]:
+                if len(normal) >= prop.w:
+                    break
+                if not self._can_append_normal(cand, cur_keys, locked, grp, dir_s0, norm_s0, p_groups, a_cids):
+                    continue
+                tried += 1
+                flags, c_pred, c_raw, _ = self._check_wave_budget(
+                    obl, probes + normal + [cand], anc, gamma, alpha_cap, count_tune
+                )
+                if all(flags):
+                    normal.append(cand)
+                    pred, base_raw = c_pred, c_raw
+                    cur_keys.add(cand.action.key)
+                    if cand.action.kind in ("S1", "S2"):
+                        for j in cand.fresh:
+                            grp[cand.action.members[j]] = cand.action.tier
+                    elif cand.action.kind == "S0":
+                        cid = cand.action.members[0]
+                        dir_s0.add((cand.action.tier, cid))
+                        norm_s0.add(cid)
+                    refilled.append(cand.action.key)
+            prop.diag["refill"] = {"tried": tried, "added": refilled}
+
+        # 3. Co-batched cross-plan marginal competition when higher-tier steps are unaffordable (§4.4.2).
+        if (
+            live_opt
+            and self.m.cross_plan_retry
+            and prop.retry_candidates is not None
+            and (plan["trimmed_normal"] or (not normal and prop.empty_units))
+            and len(normal) < prop.w
+            and self.ledger.available("exec") > 1e-12
+        ):
+            cur_keys, grp, dir_s0, norm_s0, p_groups, a_cids = build_conflict_sets()
+            pool = prop.retry_candidates({r.action.key for r in plan["trimmed_normal"]})
+            K = self.contract.K
+            existing = self.store.index.positives_desc() if K != inf else None
+            cur_admits: list[tuple[float, float]] = []
+            cur_removed: list[float] = []
+            cur_other = 0.0
+            cur_vk = 0.0
+            if K != inf and existing is not None:
+                for r in normal:
+                    ad, rep, oth = prop.step_meta.get(r.action.key, ((), None, 0.0))
+                    cur_admits.extend(ad)
+                    if rep is not None:
+                        cur_removed.append(rep)
+                    cur_other += oth
+                cur_vk = _joint_step_vk(existing, cur_admits, cur_removed, K) + cur_other
+            retry_added = []
+            while len(normal) < prop.w:
+                best = None
+                for cand_req, c_admits, c_rep, c_other in pool:
+                    if not self._can_append_normal(cand_req, cur_keys, locked, grp, dir_s0, norm_s0, p_groups, a_cids):
+                        continue
+                    flags, c_pred, c_raw, _ = self._check_wave_budget(
+                        obl, probes + normal + [cand_req], anc, gamma, alpha_cap, count_tune
+                    )
+                    if not all(flags):
+                        continue
+                    dc_raw = max(0.0, c_raw - base_raw)
+                    if K == inf or existing is None:
+                        dg = cand_req.gain
+                    else:
+                        n_vk = (
+                            _joint_step_vk(
+                                existing,
+                                cur_admits + list(c_admits),
+                                cur_removed + ([c_rep] if c_rep is not None else []),
+                                K,
+                            )
+                            + cur_other
+                            + c_other
+                        )
+                        dg = n_vk - cur_vk
+                    if dg <= 1e-12:
+                        continue
+                    score_key = (-round(dg / max(dc_raw, 1e-15), 12), round(dc_raw, 12), cand_req.action.key)
+                    if best is None or score_key < best[0]:
+                        best = (score_key, cand_req, c_pred, c_raw, dg, c_admits, c_rep, c_other)
+                if best is None:
+                    break
+                _, chosen, c_pred, c_raw, dg, c_admits, c_rep, c_other = best
+                chosen_req = replace(chosen, gain=dg)
+                normal.append(chosen_req)
+                pred, base_raw = c_pred, c_raw
+                cur_keys.add(chosen_req.action.key)
+                if chosen_req.action.kind in ("S1", "S2"):
+                    for j in chosen_req.fresh:
+                        grp[chosen_req.action.members[j]] = chosen_req.action.tier
+                elif chosen_req.action.kind == "S0":
+                    cid = chosen_req.action.members[0]
+                    dir_s0.add((chosen_req.action.tier, cid))
+                    norm_s0.add(cid)
+                if K != inf:
+                    cur_admits.extend(c_admits)
+                    if c_rep is not None:
+                        cur_removed.append(c_rep)
+                    cur_other += c_other
+                    cur_vk += dg
+                retry_added.append(chosen_req.action.key)
+            prop.diag["cross_plan_retry"] = {"candidates": len(pool), "added": retry_added}
+            if normal and prop.stop in ("no_positive_gain", "budget_exhausted"):
+                prop.stop = None
+
+        new = probes + normal
         out = []
-        for r in obligations:
+        for r in obl:
             p = pred[r.action.key]
             if self.ledger.draw_commitment(r.commit_key, r.action.key, p, purpose="verify"):
                 out.append(Request(r.action, r.purpose, "exec", p, r.fresh, r.extra, r.gain, r.reason, r.commit_key))
@@ -734,14 +1082,14 @@ class Engine:
                 out.append(Request(r.action, r.purpose, "exec", p, r.fresh, r.extra, r.gain, r.reason, probe_id=r.probe_id))
             else:
                 rejected.append((r.action.key, "reservation_failed"))
-        for r in anchors:
+        for r in anc:
             p = 1.0 if count_tune else pred[r.action.key]
             if self.ledger.reserve(r.action.key, "tune", p, purpose="anchor"):
                 out.append(Request(r.action, "anchor", "tune", p, reason=r.reason))
             else:
                 rejected.append((r.action.key, "tune_budget"))
         rec["gamma"] = gamma
-        rec["rejected"] = rejected
+        rec.setdefault("rejected", []).extend(rejected)
         rec["ledger_reserved"] = self.ledger.snapshot()
         return out
 
@@ -790,6 +1138,7 @@ class Engine:
                 before, after = self.store.record_s0(cid, a.tier, res.q, a.key, self.wave)
                 if res.q is None:
                     self.unverified[cid] = f"invalid_readout:{a.key}"
+                    self._mask_tier_cost(cid, a.tier)
                     it = self.store.items[cid]
                     if it.status == "unjudged" and not it.ev:
                         self._return_to_pool(cid)
@@ -799,6 +1148,10 @@ class Engine:
                 self._on_p_change(cid, before, after, purpose=r.purpose, was_closed=was_closed)
                 if r.purpose == "verify" and r.commit_key in self.obligations:
                     ob = self.obligations[r.commit_key]
+                    if res.q is None:
+                        self.unfulfilled.append({
+                            "group": ob["group"], "cid": cid, "reason": "invalid_readout", "wave": self.wave,
+                        })
                     ob["verify_charge"] = ob.get("verify_charge", 0.0) + charge
                     ob["members"] = [
                         c
@@ -811,12 +1164,13 @@ class Engine:
                 self.entity_scores[a.tier, a.entity_key] = res.probs
             elif a.kind in ("S1", "S2"):
                 if r.extra:
-                    self.pending_probes.append({"group": a, "probs": res.probs, "q": res.q, "bucket": self.store.items[a.members[0]].bucket, "charge": res.charge, "wave": self.wave})
+                    self.pending_probes.append({"group": a, "probs": res.probs, "q": res.q, "bucket": self.store.items[a.members[0]].bucket, "valid": res.valid})
                 else:
                     c_, o_ = self._apply_group(res, rec)
                     closed += c_
                     new_obl += o_
         self.tail.observe(pred_total, act_total)
+        self._sync_locked()
         self._resolve_probes(rec)
         if touched_map:
             self._refresh_map(touched_map, rec)
@@ -866,15 +1220,27 @@ class Engine:
         rec["V"] = self.store.index.V()
         rec["mu_K"] = self.store.index.mu_K()
 
+    def _mask_tier_cost(self, cid: str, tier: str) -> None:
+        if tier not in self.tiers:
+            return
+        B = self.buckets[self.store.items[cid].bucket]
+        pos = B.pos[cid]
+        old = B.costs[tier][pos]
+        B.costs[tier][pos] = inf
+        if B.avail[pos] and isfinite(old):
+            B.cost_sum[tier] = max(0.0, B.cost_sum[tier] - old)
+
     def _return_to_pool(self, cid: str) -> None:
         B = self.buckets[self.store.items[cid].bucket]
         pos = B.pos[cid]
-        if B.avail[pos]:
-            return
-        B.avail[pos] = True
-        B.n_rem += 1
-        for t in self.tiers:
-            B.cost_sum[t] += self._finite(self.c_dir(t, cid))
+        if not B.avail[pos]:
+            B.avail[pos] = True
+            B.n_rem += 1
+            for t in self.tiers:
+                B.cost_sum[t] += self._finite(B.costs[t][pos])
+        order_pos = getattr(B, "order_pos", None)
+        if order_pos is not None and cid in order_pos:
+            B.ptr = min(B.ptr, order_pos[cid])
 
     def _on_p_change(self, cid, before, after, purpose: str = "", *, was_closed: bool = False) -> None:
         self.dirty.add(cid)
@@ -969,13 +1335,14 @@ class Engine:
             kept = members
             if not ok:
                 # commit the affordable cheapest subset; S2 witness stays unjudged if unaffordable
-                kept = []
+                picked = set()
                 budget = self.ledger.available("exec") + (self.ledger.entries[fkey].amount if fkey in self.ledger.entries else 0.0)
                 acc = 0.0
                 for x, c in sorted(need):
                     if acc + x <= budget + 1e-12:
-                        kept.append(c)
+                        picked.add(c)
                         acc += x
+                kept = [c for c in members if c in picked]
                 if kept:
                     if fkey in self.ledger.entries:
                         self.ledger.adjust_commitment(fkey, acc)
@@ -1043,7 +1410,13 @@ class Engine:
         for pr in self.pending_probes:
             a: ActionSpec = pr["group"]
             its = [self.store.items[c] for c in a.members]
-            if any(a.tier not in it.ev and a.tier not in it.failed for it in its):
+            failed = [it.cid for it in its if a.tier in it.failed]
+            if failed or not pr["valid"]:
+                rec.setdefault("probe_unresolved", []).append({
+                    "group": a.key, "failed_members": failed, "group_valid": pr["valid"],
+                })
+                continue
+            if any(a.tier not in it.ev for it in its):
                 keep.append(pr)
                 continue
             fresh = tuple(range(len(a.members)))
@@ -1051,8 +1424,7 @@ class Engine:
                 gate = existence(pr["q"], fresh, self.catalog.gates["theta_open"])
             else:
                 gate = witness_gate(pr["probs"], fresh, self.catalog.gates["theta0"], self.catalog.gates["theta1"])
-            ab = self.catalog.platt_ab(a.tier)
-            pos = [j for j, it in enumerate(its) if a.tier in it.ev and platt(it.ev[a.tier][0], *ab) >= 0.5]
+            pos = [j for j, c in enumerate(a.members) if self._direct_positive(a.tier, c)]
             so = self._struct_online(pr["bucket"], (a.kind, a.tier, a.k))
             so.paired_n += 1
             so.branches[gate.branch] += 1
@@ -1081,8 +1453,11 @@ class Engine:
             so.realized_cost += ob.get("group_charge", 0.0) + ob.get("verify_charge", 0.0)
             so.direct_equiv += ob.get("direct_equiv", 0.0)
             for c in ob["members"]:
+                if self.store.items[c].witness_of:
+                    self.store.items[c].witness_of = ""
                 self.unverified.setdefault(c, f"obligation_unfulfilled:{ob['group']}")
                 self.unfulfilled.append({"group": ob["group"], "cid": c, "reason": "stopped_before_verification", "wave": self.wave})
+        self._sync_locked()
         for k, e in list(self.ledger.entries.items()):
             if e.state == "committed":
                 self.ledger.release(k)

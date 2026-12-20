@@ -62,7 +62,17 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
     per_purpose = defaultdict(float)
     extra_charge = 0.0
     s0_seen: dict[str, tuple[int, float | None]] = {}
-    results_by_key = {}
+    # Replay eligibility at wave boundaries. A reference can be bought as an
+    # anchor even when it is outside the policy's execution tiers.
+    rank = {t: i for i, t in enumerate(cfg["tiers"])}
+    rank[ref["tier"]] = len(rank)
+    direct = defaultdict(dict)  # cid -> tier -> wave of valid S0
+    failed = set()
+    closed = set()
+    required = {}  # (group, cid) -> (gate wave, tier, branch)
+    declared = {}
+    locked = {}  # candidate -> (owning group, tier), until discharged
+    reports = {(u["group"], u["cid"]): u for u in doc["unfulfilled"]}
     mats = doc.get("stats", {}).get("materializations")
     paid_feats: set[str] = (
         set(cfg.get("paid_features", ()))
@@ -86,6 +96,11 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
         full_wave = {pf: 0 for pf in paid_feats if doc["ledger"]["part"]["settled"] > 0}
     for w in doc["waves"]:
         res = {r["key"]: r for r in w.get("results", [])}
+        wave = w["wave"]
+        settled = []
+        newly_closed = set()
+        claimed = {}
+        point_calls = set()
         for rq in w.get("requests", []):
             k = rq["key"]
             if k in seen:
@@ -95,13 +110,15 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
             if a is None:
                 fails.append(f"unknown action {k}")
                 continue
+            if a.tier not in rank:
+                fails.append(f"action outside configured tiers {k}")
+                continue
             if a.kind != rq["kind"] or a.tier != rq["tier"] or list(a.members) != rq["members"]:
                 fails.append(f"altered action {k}")
             r = res.get(k)
             if r is None:
                 fails.append(f"missing result {k}")
                 continue
-            results_by_key[k] = (w["wave"], r)
             ch = r["charge"]
             if ch is None or ch < 0:
                 fails.append(f"invalid charge {k}")
@@ -110,16 +127,40 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
             per_purpose[rq["purpose"]] += ch
             if rq["extra"]:
                 extra_charge += ch
+            if rq["extra"] != (rq["purpose"] in ("probe_group", "probe_pair")):
+                fails.append(f"probe charge flag mismatch {k}")
             o = obs.get(k)
+            if o is not None and r["valid"] != (bool(o.probabilities) and not o.invalid):
+                fails.append(f"observation validity mismatch {k}")
             if a.kind == "S0":
                 if o is not None and r["valid"] and o.probabilities and not isclose(o.probabilities[1], r["q"], abs_tol=1e-12):
                     fails.append(f"observation mismatch {k}")
                 s0_seen[k] = (w["wave"], r["q"] if r["valid"] else None)
+                cid = a.members[0]
+                point_calls.add((a.tier, cid))
+                if claimed.get(cid) == a.tier:
+                    fails.append(f"direct/group member conflict {cid} in wave {wave}")
+                if cid in locked and rq["purpose"] != "verify":
+                    fails.append(f"locked obligation member conflict {cid} in wave {wave}")
+                settled.append((cid, a.tier, r["valid"]))
+                if rq["purpose"] == "verify":
+                    pair = (rq["reason"].removeprefix("obligation:"), cid)
+                    obligation = required.get(pair)
+                    if not obligation or wave <= obligation[0] or a.tier != obligation[1]:
+                        fails.append(f"verification without prior matching obligation {k}")
             elif a.kind in ("S1", "S2"):
                 for pf in group_required_paid_features(a.bucket, paid_feats):
                     if pf not in full_wave or full_wave[pf] > w["wave"]:
                         fails.append(f"paid-view group {k} dispatched before full materialization of {pf}")
-                fresh = tuple(rq.get("fresh", ()))
+                fresh = tuple(
+                    j for j, c in enumerate(a.members)
+                    if rq["extra"] or (
+                        c not in closed and (c, a.tier) not in failed
+                        and not any(rank[t] >= rank[a.tier] for t in direct.get(c, ()))
+                    )
+                )
+                if tuple(rq.get("fresh", ())) != fresh:
+                    fails.append(f"fresh member mismatch {k}")
                 gt = r.get("gate")
                 if a.kind == "S1":
                     if o is not None and r["valid"] and o.probabilities and not isclose(o.probabilities[1], r["q"], abs_tol=1e-12):
@@ -143,8 +184,43 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
                         or gt.get("witness") != g_exp.witness
                     ):
                         fails.append(f"S2 gate mismatch {k}")
+                if not rq["extra"]:
+                    for j in fresh:
+                        c = a.members[j]
+                        if c in claimed or c in locked or (a.tier, c) in point_calls:
+                            fails.append(f"group member conflict {c} in wave {wave}")
+                        claimed[c] = a.tier
+                        if j in g_exp.verify:
+                            required[k, c] = (wave, a.tier, g_exp.branch)
+                        elif not direct.get(c):
+                            newly_closed.add(c)
             if rq["account"] == "tune" and (a.kind != "S0" or a.tier != ref["tier"]):
                 fails.append(f"tuning charge on non-reference action {k}")
+        for ob in w.get("obligations_new", []):
+            group = ob["commit"].removeprefix("commit:")
+            for c in ob["members"]:
+                pair = (group, c)
+                if pair in declared:
+                    fails.append(f"duplicate obligation {group}:{c}")
+                declared[pair] = (wave, ob["branch"])
+                if pair in required:
+                    if c in locked:
+                        fails.append(f"overlapping verification commitments for {c}")
+                    locked[c] = (group, required[pair][1])
+        closed.update(newly_closed)
+        for cid, tier, valid in settled:
+            if cid in locked:
+                _, target = locked[cid]
+                if tier == target or (valid and rank[tier] > rank[target]):
+                    del locked[cid]
+            if valid:
+                direct[cid][tier] = wave
+                closed.discard(cid)
+            else:
+                failed.add((cid, tier))
+        for cid, (group, _) in list(locked.items()):
+            if reports.get((group, cid), {}).get("wave") == wave:
+                del locked[cid]
     cert = doc.get("certificate") or {}
     for d in cert.get("draws", []):  # post-freeze audit draws are charged to B_audit only
         per_account["audit"] += d["charge"]
@@ -189,6 +265,8 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
     b_exec = _num(budgets["exec"])
     cap = alpha * b_exec
     checks["extra_charge"] = extra_charge
+    if not isclose(extra_charge, doc["extra_used"], abs_tol=1e-9):
+        fails.append("extra charge total mismatch")
     if extra_charge > cap + 1e-9:
         if alpha == 0:
             fails.append("probe charges with probe_alpha=0")
@@ -201,6 +279,10 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
         fails.append("decisions do not cover the candidate domain exactly")
     n_bad_p = 0
     for cid, d in decisions.items():
+        evidence = direct.get(cid, {})
+        if evidence and (d["status"] != "judged" or d["best"] != max(evidence, key=rank.get)):
+            fails.append(f"valid highest-priority S0 ignored for {cid}")
+            continue
         if d["status"] not in ("judged", "unjudged", "closed"):
             fails.append(f"bad status {cid}")
         if d["status"] != "judged":
@@ -257,29 +339,27 @@ def audit_result(doc: dict, bundle, *, tol: float = 1e-6) -> AuditReport:
     if doc["waves"] and any("returned_size" in w for w in doc["waves"]) and cur != set(doc["returned"]):
         fails.append("per-wave return diffs do not reproduce the frozen set")
 
-    # 7. witness rule and obligations -----------------------------------------------------------------
-    verified_later = defaultdict(set)
-    for w in doc["waves"]:
-        for rq in w.get("requests", []):
-            if rq["purpose"] == "verify":
-                verified_later[rq["reason"].split("obligation:", 1)[-1]].add(rq["members"][0])
-    unfulfilled = {(u["group"], u["cid"]) for u in doc["unfulfilled"]}
-    for w in doc["waves"]:
-        for ob in w.get("obligations_new", []):
-            grp = ob["commit"].split("commit:", 1)[-1]
-            for c in ob["members"]:
-                if c not in verified_later[grp] and (grp, c) not in unfulfilled and decisions[c]["status"] != "judged":
-                    fails.append(f"obligation {grp}:{c} neither verified nor reported")
-        for r in w.get("results", []):
-            gate = r.get("gate")
-            if gate and gate["branch"] == "one" and gate["witness"] is not None:
-                spec = specs[r["key"]]
-                wc = spec.members[gate["witness"]]
-                if wc in doc["returned"] and not decisions[wc]["deps"]:
-                    fails.append(f"witness {wc} returned without its own S0")
-    for c in doc["returned"]:
-        if decisions[c]["closed_by"] and not decisions[c]["deps"]:
-            fails.append(f"closed member {c} returned")
+    # 7. Gate-derived obligations, including members refused at commitment time.
+    checks["required_verifications"] = len(required)
+    for pair in sorted((declared.keys() | reports.keys()) - required.keys()):
+        fails.append(f"unexpected obligation {pair}")
+    for pair, (wave, tier, branch) in required.items():
+        group, cid = pair
+        report = reports.get(pair)
+        immediate = report and report["wave"] == wave and report["reason"] in (
+            "witness_unaffordable", "verification_unaffordable"
+        )
+        if not immediate and declared.get(pair) != (wave, branch):
+            fails.append(f"missing or altered obligation {group}:{cid}")
+        if report and report["wave"] < wave:
+            fails.append(f"premature obligation report {group}:{cid}")
+        # A concurrent direct judgment or an independently acquired stronger
+        # judgment can discharge a residual without a second paid request.
+        resolved = any(
+            when >= wave and rank[t] >= rank[tier] for t, when in direct.get(cid, {}).items()
+        )
+        if not resolved and not report:
+            fails.append(f"obligation {group}:{cid} neither verified nor reported")
 
     # 8. stop record --------------------------------------------------------------------------------
     if not doc.get("stop_reason"):

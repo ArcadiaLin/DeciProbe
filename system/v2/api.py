@@ -62,7 +62,7 @@ def catalog_for(
     else:
         srcs = sources or [task]
     is_transfer = leave_task_out or (task not in srcs)
-    key_payload = [task, sorted(srcs), split, str(snapshot), reference.key, gates or {}]
+    key_payload = [task, sorted(srcs), split, str(snapshot), reference.key, gates or {}, "hard_ref_groups_v1"]
     if is_transfer or len(srcs) > 1:
         key_payload.append("multi_v2")
     key = hashlib.sha256(json.dumps(key_payload, sort_keys=True).encode()).hexdigest()[:16]
@@ -295,6 +295,25 @@ def load_yaml(path) -> dict:
     return yaml.safe_load(Path(path).read_text())
 
 
+def _source_config(cfg: dict) -> dict:
+    """Snapshot runtime bindings without serializing backend state or request payloads."""
+    source = dict(cfg)
+    if "backend" in source:
+        backend = source["backend"] = dict(source["backend"])
+        for key in ("instance", "execute_bounded", "post", "clock"):
+            if key in backend:
+                obj = backend[key]
+                target = obj if hasattr(obj, "__qualname__") else type(obj)
+                backend[key] = {"runtime": f"{target.__module__}.{target.__qualname__}"}
+        if "requests" in backend:
+            requests = backend["requests"]
+            digest = hashlib.sha256()
+            for key in sorted(requests):
+                digest.update(json.dumps([key, to_dict(requests[key])], sort_keys=True).encode())
+            backend["requests"] = {"count": len(requests), "sha256": digest.hexdigest()}
+    return json.loads(json.dumps(to_dict(source), default=str))
+
+
 def run_config(cfg, *, out_dir=None, data: TaskData | None = None, catalog: Catalog | None = None) -> RunResult:
     """Run one configured query. ``cfg`` is a dict or a YAML path."""
     if not isinstance(cfg, dict):
@@ -332,6 +351,7 @@ def run_config(cfg, *, out_dir=None, data: TaskData | None = None, catalog: Cata
     strat = cfg.get("strategy", {"name": "optimizer"})
     if isinstance(strat, str):
         strat = {"name": strat}
+    source = _source_config(cfg)
     res = run_query(
         contract,
         catalog,
@@ -342,9 +362,9 @@ def run_config(cfg, *, out_dir=None, data: TaskData | None = None, catalog: Cata
         params=params_from(cfg.get("params")),
         backend=backend,
         certification=cfg.get("certification"),
-        provenance=git_state() | {"config_sha256": hashlib.sha256(json.dumps(cfg, sort_keys=True, default=str).encode()).hexdigest()},
+        provenance=git_state() | {"config_sha256": hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()},
     )
-    res.config["source_config"] = cfg
+    res.config["source_config"] = source
     if out_dir:
         export(res, Path(out_dir) / "result.json.gz")
     return res
