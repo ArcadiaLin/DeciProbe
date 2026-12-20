@@ -15,9 +15,13 @@
 % 草稿期标记：refs.bib 里还没有的文献。发布前全部换成 \cite。
 \newcommand{\citeneeded}[1]{\textcolor{red}{[cite: #1]}}
 
+% 常用排版包：booktabs（三线表）与 amsmath 已由 acmart 自动加载。
+\usepackage{array} % 支持表格列里的 >{\raggedright\arraybackslash} 左对齐自动换行
+
 \begin{document}
 
-\title{Title Goes Here}
+% 工作标题（可随时修改）
+\title{Beyond Per-Item Judgments: Adaptive Physical Optimization under Semantic Uncertainty and Resource Constraints}
 
 \author{Author One}
 \affiliation{%
@@ -28,21 +32,304 @@
 
 \renewcommand{\shortauthors}{Author One}
 
+% ============================================================================
+% 摘要（五段式结构示例：痛点 -> 现有缺口 -> 本文方案 -> 为什么不能只换模型 -> 评测占位）
+% ============================================================================
 \begin{abstract}
-Abstract goes here.
+Semantic filters and semantic joins evaluate natural-language predicates over
+unstructured text, where exhaustive pair-level evaluation scales poorly in both
+compute and latency. Recent non-generative decision models (DMs) execute three
+typed judgment primitives in a single forward pass at a fraction of generative
+LLM cost: binary decisions (\texttt{Noul}), categorical choices
+(\texttt{Choice}), and ordinal scoring (\texttt{Score}). Rather than serving
+only fixed one-to-one operator mappings, these primitives can be composed into
+alternative physical execution strategies for the same Boolean predicate,
+forming a much richer algorithmic plan space. While existing semantic query
+engines largely bind filters and joins to a fixed per-item binary granularity
+and optimize fixed cascades or exhaustive scans in isolation, this space
+enables joint optimization of judgment granularity, model tier, access order,
+and result quotas within a single operator.
+
+We study physical optimization of semantic filters and joins over a fixed
+candidate domain for both exhaustive and \texttt{LIMIT~$K$} queries under
+explicit resource budgets. Because grouped reductions save compute only when
+intra-request text sharing outweighs fallback verification and false-negative
+risk, and because finite~$K$ introduces admission displacement and slot
+competition across shared observations, our optimizer combines three
+mechanisms: (1) a physical plan space spanning multi-tier direct judgments and
+same-tier existence or unique-witness reductions (with reusable entity scoring
+as an optional extension); (2) a unified marginal-value formulation of expected
+final-result utility covering first-time evidence, noisy upgrades, and
+\texttt{LIMIT~$K$} replacement; and (3) a wave-by-wave adaptive controller that
+estimates budget shadow prices across full-coverage partitions using only paid
+observations.
+% TODO: 冻结正式实验结果后，在此补入 1–2 句实测结论（含相对参考协议的保真度、
+% 外部人工标注质量，以及各机制获益与失效的边界条件）。
 \end{abstract}
 
 \maketitle
 
+% ============================================================================
+% §1 引言（按 UniBays 的漏斗节奏组织，内容对应 paper/introduction-draft.md）
+% ============================================================================
 \section{Introduction}
 \label{sec:intro}
 
-% 这条引用是活的：它让 `make` 从第一天起就把 references/refs.bib →
-% strip-notes.py → bibtex → 参考文献表这条链路整个验一遍。写正文时替换掉即可。
-Body text~\cite{2025-LOTUS}.
+% [第 1 段：背景与具体任务切入 + 建立数据库算子语境]
+Semantic queries allow users to express analytical conditions over unstructured
+data in natural language. For example, an analyst may filter a product catalog
+for items whose descriptions explicitly state usage restrictions (a
+\emph{semantic filter}), or join a table of search queries with products to find
+pairs that fully satisfy the search intent (a \emph{semantic join}). Although
+each query evaluates a single semantic predicate, their execution scales differ
+sharply: filtering $n$ products requires $n$ item judgments, whereas joining
+$m$ queries against $n$ products may expose $mn$ candidate pairs in which the
+same query text and product descriptions are repeatedly re-encoded. Recent
+semantic database systems---such as LOTUS~\cite{2025-LOTUS},
+Abacus~\cite{2026-Abacus}, Stretto~\cite{2026-Stretto}, and
+CADENZA~\cite{2026-CADENZA}---treat these operations as first-class operators
+with multiple physical implementations and optimize execution under accuracy or
+cost constraints.
+
+% [第 2 段：引入决策模型（DM）底座 + 多原语组合空间与已有系统的差距]
+A promising execution substrate for such operators is the emergence of compact,
+non-generative \emph{decision models} (DMs)~\cite{2026-JEVDB}, \citeneeded{UniBays, T-Decision-1}.
+Because semantic filters and joins ultimately answer discrete questions rather
+than generating free-form prose, a DM natively emits a probability distribution
+over binary propositions (\texttt{Noul}), mutually exclusive options
+(\texttt{Choice}), or ordinal ratings (\texttt{Score}) in a single forward
+pass. Prior systems accelerate semantic queries via model
+cascades~\cite{2025-LOTUS,2026-ACTIS}, feature-based pair
+decomposition~\cite{2026-FDJ}, and cross-operator global planning over Boolean
+lineage~\cite{2026-CostAccuracy}, \citeneeded{UniBays}. Yet even DM-based
+engines~\cite{2026-JEVDB}, \citeneeded{UniBays} map logical operators
+one-to-one onto fixed primitives---binding filters and joins to per-item binary
+judgments---leaving the intra-operator multi-primitive plan space unexplored
+and decoupling model selection from access order and result quotas.
+
+% [第 3 段：核心观察——固定谓词和候选域后，多原语可改变判别单位（粒度）]
+In this paper, we focus on the physical plan space \emph{within} a single
+semantic filter or join operator. Even when the budget is too tight for the
+cheapest model to scan the entire candidate domain, an optimizer still controls
+three coupled choices: which candidates to inspect first, how many candidates
+to judge per model call, and which model tier to invoke. In the query--product
+join above, candidates sharing the same search query can be grouped into a
+single \texttt{Noul} call that first tests whether \emph{at least one} product
+matches (existence reduction), discarding an empty group in one step.
+Alternatively, a \texttt{Choice} call can distinguish among ``no match,''
+``only item~$i$ matches,'' and ``multiple matches'' (unique-witness reduction),
+reducing many non-empty groups to a single targeted confirmation. Across $N$
+candidates, judging $g$ groups and directly verifying $d$ items changes the
+call count from $N$ to $g + d$.
+
+% [第 4 段：关键转折（Yet ... alone does not solve it）——为什么分组和多档不会自动赢]
+Yet neither multi-tier DMs nor grouped reductions automatically improve query
+utility; three fundamental trade-offs govern whether a plan succeeds.
+\emph{First, intra-request text sharing and fallback behavior couple structure
+with model tier.} Under bidirectional-attention DMs~\citeneeded{T-Decision-1},
+grouping pairs that share a long anchor (e.g., one long clinical abstract
+joined against short reaction terms) amortizes encoding of the shared text
+within a single forward pass, whereas filtering long independent emails still
+requires reading every document in full. Moreover, a small model that performs
+well on direct judgments may frequently trigger false-positive group flags,
+paying the group-test overhead only to fall back to item-level checks; a larger
+tier costs more per call yet can avoid cascading fallbacks, while false group
+closures miss multiple matches at once.
+\emph{Second, result quotas (\textup{\texttt{LIMIT}}~$K$) change both action
+value and candidate competition.} An exhaustive query ($K = \infty$) weighs skipping a
+sparse region against missed matches, whereas a \texttt{LIMIT~$K$} query needs
+at most $K$ matches: once the result set fills, the value of checking a new
+candidate or upgrading a noisy item depends on whether it can displace the
+current $K$-th item, and a group containing multiple matches can fill at most
+the remaining slots.
+\emph{Third, selectivity and proxy orientation are unknown before execution.}
+The same lexical similarity feature can correlate positively with one predicate
+(e.g., supporting evidence) and negatively with its opposite (e.g., refuting
+evidence), so scan direction and per-partition plans must adapt from paid
+query-local observations rather than fixed priors alone.
+% TODO: 确认正式数据集与可公开数字后，可在此补一句实测锚点（例如反向选择率示例）。
+
+% [第 5 段：贡献列表——每条严格对应后文一节]
+We formulate execution against a query-specified direct reference protocol
+(defaulting to the largest local DM tier) and maximize expected final-result
+utility under explicit resource caps, while evaluating fidelity to the
+reference and external human-label quality separately per task. Specifically,
+we make the following contributions:
+\begin{itemize}
+  \item \textbf{Joint Tier--Structure Plans (\S\ref{sec:plans}).}
+    We formalize same-tier existence and unique-witness reductions alongside
+    direct judgments, derive the cost break-even condition governed by
+    shared-text ratio and fallback probability, and characterize when grouped
+    execution helps or hurts across filter and join workloads.
+  \item \textbf{Unified Exhaustive and \texttt{LIMIT~$K$} Valuation (\S\ref{sec:formulation}).}
+    We derive admission and displacement thresholds directly from expected
+    final-result utility, unifying first-time evidence acquisition, noisy
+    cross-tier verification (accounting for both error correction and error
+    introduction), and slot competition under shared group observations.
+  \item \textbf{Adaptive Partition Optimization (\S\ref{sec:optimizer}).}
+    Using full-coverage partitions and only paid observations, we estimate
+    budget shadow prices from per-partition cost--utility frontiers to jointly
+    select scan order, judgment granularity, and model tier under separated
+    resource accounts.
+  \item \textbf{Decomposed Evaluation and Boundaries (\S\ref{sec:eval}).}
+    We separate static plan headroom, per-partition headroom, and net online
+    gains against deployable baselines (fixed tiers, cascades, and
+    probe-then-freeze), reporting both positive gains and negative/no-gain
+    regimes.
+    % TODO: 冻结正式实验后补入代表性定量结论。
+\end{itemize}
+
+% ============================================================================
+% §2 系统总览（示范：架构说明 + 运行示例 + 三线表）
+% ============================================================================
+\section{System Overview}
+\label{sec:overview}
+
+% TODO: 在此处插入 Figure 1（三层执行框架图：Catalog + Query Contract -> Layer 1/2/3 -> Result & Ledger）。
+
+Our optimizer separates physical execution into three layers. \textbf{Layer~1}
+exposes evidence views and full-coverage partitions over the candidate domain
+without dropping candidates based on proxy scores; paid features remain hidden
+for unsampled items until their materialization balance is paid.
+\textbf{Layer~2} executes stateless DM requests across permitted model tiers
+and judgment structures, returning calibrated probability distributions,
+dependency metadata, and actual usage. \textbf{Layer~3} translates each
+candidate action's effect on all touched items into expected marginal gain in
+the final result set, reserves budget before dispatch, updates local statistics
+and calibration mappings wave by wave, and stops once verification obligations
+are settled and no affordable action yields positive net value.
+
+Table~\ref{tab:primitives} summarizes the three execution granularities
+available within a single operator. Throughout Sections~\ref{sec:formulation}
+and~\ref{sec:plans}, we contrast a \emph{long-shared-side join} (matching one
+long document against multiple short candidates) with a \emph{long-document
+filter} (scanning independent long texts) under both exhaustive and
+\texttt{LIMIT~$K$} contracts to illustrate how structure, tier, and quota
+choices shift across workloads.
+
+\begin{table}[t]
+  \centering
+  \small
+  \caption{Execution granularities for evaluating $N$ candidates within a single semantic filter or join operator.}
+  \label{tab:primitives}
+  \begin{tabular}{@{} >{\raggedright\arraybackslash}p{2.3cm} c >{\raggedright\arraybackslash}p{4.3cm} @{}}
+    \toprule
+    \textbf{Granularity} & \textbf{Calls} & \textbf{Primary Trade-off} \\
+    \midrule
+    Direct (\texttt{Noul}, S0) & $N$ & Independent tiering and upgrades; also serves as fallback verification. \\
+    Grouped (\texttt{Noul}/\texttt{Choice}, S1/S2) & $g + d$ & Amortizes shared text across $g$ groups; loses if fallback $d$ or false closures are high. \\
+    Entity scoring (\texttt{Score}, S4, opt.) & $e + r$ & Reuses $e$ per-entity scores across pairs; only $r$ ambiguous pairs inspect raw text. \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% ============================================================================
+% §3 问题定义与动作估值（示范：如何写「公式 -> 物理含义 -> 直觉举例」）
+% ============================================================================
+\section{Problem Formulation and Action Valuation}
+\label{sec:formulation}
+
+\paragraph{Reference Protocol and Utility Objective.}
+Each query fixes a direct reference judgment protocol (defaulting to the
+largest local DM tier, e.g., 9B) with fixed prompt, readout, and decision
+threshold. Let $Y_i \in \{0, 1\}$ denote the reference judgment on candidate
+$i$, and let $H$ denote the paid observation history visible to the optimizer.
+Every probability $p_i$ used for ranking or admission estimates
+$\Pr(Y_i = 1 \mid H)$ under this common reference. Given true-positive reward
+$R_{\mathrm{TP}}$, false-negative loss $L_{\mathrm{FN}}$, and false-positive
+loss $L_{\mathrm{FP}}$, define $A = R_{\mathrm{TP}} + L_{\mathrm{FN}}$,
+$F = L_{\mathrm{FP}}$, $M^* = \sum_i Y_i$, and the per-item expected gain
+$g(p) = A p - F(1 - p)$. For a returned set $R$ with $|R| \le K$ (taking
+$K = +\infty$ for exhaustive queries), the result-set utility is
+\begin{equation}
+  \label{eq:utility}
+  U(R, Y; K) = \sum_{i \in R} g(Y_i) - L_{\mathrm{FN}} \min(K, M^*).
+\end{equation}
+The optimizer chooses a policy $\pi$ to maximize $\mathbb{E}[U(R_\pi, Y; K)]$
+subject to explicit caps on materialization ($B_{\mathrm{part}}$), execution
+($B_{\mathrm{exec}}$), tuning ($B_{\mathrm{tune}}$), and optional post-freeze
+audit ($B_{\mathrm{audit}}$). Notice that when comparing two result sets on the
+same query, the unknown-supply term $L_{\mathrm{FN}} \min(K, M^*)$ cancels out
+exactly, allowing paired realized utility differences to be computed without
+knowing $M^*$.
+
+\paragraph{Admission, Displacement, and One-Step Action Value.}
+Among candidates that have obtained valid individual evidence (or a
+deterministic decision), the Bayes-optimal return set under current history $H$
+admits up to $K$ candidates with positive expected gain $g(p_i) > 0$ in
+descending order. Let $V_K(H)$ denote the sum of their expected gains, and let
+$\mu_{-i}$ be the $K$-th largest positive expected gain excluding candidate~$i$
+(with $\mu_{-i} = 0$ if fewer than $K$ positive candidates exist or when
+$K = +\infty$). Admitting $i$ then contributes marginal value
+$[g(p_i) - \mu_{-i}]_+$. Accordingly, the one-step value of an action~$a$ that
+produces observation $Z_a$ is
+\begin{equation}
+  \label{eq:voi}
+  \Delta_K(a \mid H) = \mathbb{E}\big[V_K(H, Z_a) \mid H, a\big] - V_K(H).
+\end{equation}
+Equation~\eqref{eq:voi} unifies three distinct operations. First, an initial
+judgment grants a candidate admission eligibility. Second, upgrading an already
+judged candidate to a higher tier accounts for both error correction and
+potential error introduction via cross-tier transition probabilities. Third,
+for a grouped observation covering multiple candidates, re-selecting the top~$K$
+jointly prevents double-counting a single remaining slot when $K$ is small.
+% TODO: 在此补一个带具体数字的小算例（仿照 UniBays §5.4），例如 K=1 时
+% 满额前后同一复核动作和同一分组动作的 \Delta_K 对比。
+
+% ============================================================================
+% 以下为后续章节占位骨架，可按 paper/method-narrative-draft.md 逐步填充
+% ============================================================================
+\section{Physical Plan Space and Grouping Trade-offs}
+\label{sec:plans}
+% TODO: 写直接判别 (S0)、存在性约简 (S1)、唯一见证约简 (S2) 的协议、
+% 共享文本占比与回退率的成本盈亏公式（仿 UniBays Eq. 6），以及可选实体评分 (S4)。
+
+\section{Wave-by-Wave Adaptive Optimizer}
+\label{sec:optimizer}
+% TODO: 写 Layer 1 全覆盖分区、单桶初始探索与代理方向判断、
+% 分区前沿与影子价格 \lambda、在线 MAP 校准复用、预留-派发-结算与停止条件。
+
+\section{Evaluation}
+\label{sec:eval}
+% TODO: 按四段式（Workloads / Systems & Configurations / Protocol & Metrics / Environment & Cost Model）
+% 写实验配置，再分小节报告：
+%   - 物理计划空间与 U_0 / U_S / U_P 拆解（C1）
+%   - 全额 vs. LIMIT K 动作估值消融（C2）
+%   - 在线优化器 vs. 可部署基线与 U_A 净收益（C3）
+%   - 校准、成本曲面、实机尾波保护与负收益边界分析
+
+% ============================================================================
+% §7 相关工作（示范一段「主题归类 + In contrast 划界」写法）
+% ============================================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Semantic Query Engines and Model Cascades.}
+Recent semantic database engines optimize expensive model inference through
+batched execution and proxy filtering in LOTUS~\cite{2025-LOTUS},
+cost-based Pareto plan search in Abacus~\cite{2026-Abacus}, end-to-end
+uncertainty bounds in Stretto~\cite{2026-Stretto}, intent-dependent DAG
+routing in CADENZA~\cite{2026-CADENZA}, and adaptive two-threshold cascade
+tuning with statistical guarantees in ACTIS~\cite{2026-ACTIS}. For semantic
+joins specifically, FDJ~\cite{2026-FDJ} extracts structured features to prune
+candidate pairs, JoinML~\cite{2026-JoinML} applies budgeted sampling for
+analytical joins, SemStats~\cite{2026-SemStats} estimates semantic
+cardinalities, and JEVDB~\cite{2026-JEVDB} / UniBays~\citeneeded{UniBays}
+combine non-generative decision models with relational reduction, reusable
+proposition indexes, and global lineage optimization~\cite{2026-CostAccuracy}.
+In contrast, our work holds the logical predicate and candidate domain fixed
+and studies the orthogonal \emph{intra-operator} physical plan space: jointly
+choosing multi-tier local DMs, intra-request grouped or witness reductions, and
+partition-level scan orders under hard resource budgets and unified
+exhaustive/\texttt{LIMIT~$K$} utility.
+
+% TODO: 后续可再补 2 段：
+%   - Group Testing & Multi-Item Screening（与经典等成本分组检测的对比）
+%   - Online Calibration & Selective Verification（与 PPI \cite{2023-PPI}、ACTIS 等的对比）
 
 \section{Conclusion}
 \label{sec:conclusion}
+% TODO: 保留一段（4–5 句）收束全文：核心问题 -> 三层/三机制方法 -> 关键实验边界结论。
 
 % 正文页数锚点：`make check` 从 .aux 里读这个 label 所在页码，
 % 便于顺手跟踪正文篇幅（参考文献与附录不计入）。
@@ -54,9 +341,5 @@ Body text~\cite{2025-LOTUS}.
 
 \bibliographystyle{ACM-Reference-Format}
 \bibliography{refs}
-
-% 如需附录，放在参考文献之后即可：
-% \appendix
-% \section{Additional Details}
 
 \end{document}
