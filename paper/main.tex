@@ -53,20 +53,19 @@ and optimize fixed cascades or exhaustive scans in isolation, this space
 enables joint optimization of judgment granularity, model tier, access order,
 and result quotas within a single operator.
 
-We present \sys{}, an adaptive physical optimizer for semantic filters and
-joins over a fixed candidate domain, supporting both exhaustive and
-\texttt{LIMIT~$K$} queries under explicit resource budgets. \sys{} coordinates
-three core designs: (1) a multi-tier, multi-primitive plan space combining
-direct judgments with same-tier existence and unique-witness reductions (plus
-optional entity scoring) to amortize shared text while accounting for fallback
-verification and false-closure risk; (2) a unified marginal-value formulation
-of expected final-result utility that evaluates first-time evidence, noisy
-upgrades, and \texttt{LIMIT~$K$} slot displacement on a common scale; and (3) a
-wave-by-wave partition controller that updates local selectivity, calibration,
-and budget shadow prices strictly from paid observations to jointly adapt scan
-order, judgment granularity, and model tier.
-% TODO: 冻结正式实验结果后，在此补入 1–2 句实测结论（含相对参考协议的保真度、
-% 外部人工标注质量，以及各机制获益与失效的边界条件）。
+We present \sys{}, an adaptive physical optimizer for single-operator semantic
+filters and joins under explicit resource budgets. By combining (1) a
+cost-gated, multi-tier plan space over direct judgments, cascades, and
+same-tier existence or unique-witness reductions, (2) a unified
+marginal-utility formulation that prices scans, group tests, and noisy upgrades
+against final result-set value, and (3) a wave-by-wave partition controller
+driven by paid observations, local MAP calibration, and global budget shadow
+prices, \sys{} achieves stronger cost--utility trade-offs on exhaustive queries
+and slot-aware, higher-utility execution on quota-bounded (\texttt{LIMIT~$K$})
+queries. Evaluated across 27 filter and join predicates from 12 external
+sources against deployable fixed-tier, lexical, cascade, and probe-then-freeze
+baselines, \sys{} achieves
+\textcolor{red}{[TODO: quantitative gains, reference fidelity, external-label quality, and boundary conditions]}.
 \end{abstract}
 
 \maketitle
