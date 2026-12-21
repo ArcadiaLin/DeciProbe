@@ -1,5 +1,5 @@
-Title: Beyond Per-Item Judgments: Adaptive Physical Optimization under Semantic Uncertainty and Resource Constraints
-System: Fulcrum (provisional)
+Title: DeciProbe: Adaptive Physical Optimization under Semantic Uncertainty and Resource Constraints
+System: DeciProbe
 Target: arXiv preprint (`paper/main.tex`, ACM `sigconf,nonacm`)
 Sync Note: 本文档是 `paper/main.tex` 的 Markdown 写作工作稿，结构参照 `references/papers/2026-UniBays/source.md`。可直接在这里起草和修改正文（中英文笔记可用 `> ...` 引用块标出），确认后再同步回 `paper/main.tex` 编译 PDF。已有引用记为 `[citekey]`（对应 `references/refs.bib`），待补文献记为 `[cite: ...]`。
 
@@ -31,46 +31,81 @@ Sync Note: 本文档是 `paper/main.tex` 的 Markdown 写作工作稿，结构�
 
 ## Abstract
 
-Semantic filters and joins evaluate natural-language predicates over unstructured text, where exhaustive pair-level evaluation scales poorly in both compute and latency. Recent non-generative decision models (DMs) execute three typed judgment primitives in a single forward pass at a fraction of generative LLM cost: binary decisions (`Noul`), categorical choices (`Choice`), and ordinal scoring (`Score`). Rather than serving only fixed one-to-one operator mappings, these primitives can be composed into alternative physical execution strategies for the same Boolean predicate, forming a much richer algorithmic plan space. While existing semantic query engines largely bind filters and joins to a fixed per-item binary granularity and optimize fixed cascades or exhaustive scans in isolation, this space enables joint optimization of judgment granularity, model tier, access order, and result quotas within a single operator.
+> **【段意与写作参考｜摘要三段式（问题本质 → 三大机制与成效 → 评测范围与结果占位）】**
+> - **第 1 段（纯立问题，不提 DM）**：直扣标题的 **Semantic Uncertainty** 与 **Resource Constraints**——概率判别的精度与代价随模型、判别粒度与数据分区变化；有限预算下产生「粒度 × 模型档位 × 访问顺序」的算子内联合优化空间；`LIMIT K` 进一步通过有限输出槽位竞争耦合这些决策。
+> - **第 2 段（提出 DeciProbe + 三项核心机制 + 统一成效）**：提出 **DeciProbe**，用三句短促清晰的独立句分别交代：(1) 基于非生成式 DM 原语的可组合计划空间（直判、级联、分组约简）；(2) 面向最终返回集效用与执行成本的统一边际效用估值（覆盖扫描、判组与有噪复核）；(3) 协同逐波探测、在线校准与全局预算影子价格的自适应分区控制器；末尾一句收束到全额与定额查询的效用感知执行。
+> - **第 3 段（评测与结果占位）**：锚定 Main 4 冻结负载（12 来源 27 谓词），预留实测提升、参考保真度、外部人工标注质量与适用边界占位。
 
-We present Fulcrum, an adaptive physical optimizer for single-operator semantic filters and joins under explicit resource budgets. By combining (1) a cost-gated, multi-tier plan space over direct judgments, cascades, and same-tier existence or unique-witness reductions, (2) a unified marginal-utility formulation that prices scans, group tests, and noisy upgrades against final result-set value, and (3) a wave-by-wave partition controller driven by paid observations, local MAP calibration, and global budget shadow prices, Fulcrum achieves stronger cost–utility trade-offs on exhaustive queries and slot-aware, higher-utility execution on quota-bounded (`LIMIT K`) queries. Evaluated across 27 filter and join predicates from 12 external sources against deployable fixed-tier, lexical, cascade, and probe-then-freeze baselines, Fulcrum achieves **[TODO: 冻结正式实验后填入代表性定量提升、相对参考协议保真度、外部人工标注质量与适用边界]**.
+Semantic filters and joins rely on probabilistic judgments whose accuracy and cost vary across models, judgment granularities, and data partitions. Under limited computational budgets, semantic uncertainty creates opportunities for jointly optimizing judgment granularity, model tier, and data access order within individual operators. Result quotas (`LIMIT K`) further couple these decisions through competition among candidates for limited output slots.
+
+We present **DeciProbe**, an adaptive physical optimizer for semantic filters and joins. DeciProbe integrates three key mechanisms. (1) A composable physical plan space leverages the judgment primitives of non-generative decision models (`Noul`, `Choice`, and `Score`) to support multi-tier direct judgments, cascades, and grouped reductions. (2) A unified marginal-utility formulation weighs the expected contributions of scans, group tests, and noisy judgment upgrades to final result-set utility against their execution costs. (3) An adaptive partition controller coordinates wave-based probing, online calibration, and global budget shadow pricing to allocate resources across partitions. Together, these mechanisms enable utility-aware execution for both exhaustive and quota-bounded queries.
+
+Across 27 filter and join predicates from 12 external sources, DeciProbe **[TODO: quantitative results, reference fidelity, external-label quality, and applicability boundaries]**.
 
 ## 1. Introduction
 
-Semantic queries allow users to express analytical conditions over unstructured data in natural language. For example, an analyst may filter a product catalog for items whose descriptions explicitly state usage restrictions (a *semantic filter*), or join a table of search queries with products to find pairs that fully satisfy the search intent (a *semantic join*). Although each query evaluates a single semantic predicate, their execution scales differ sharply: filtering $n$ products requires $n$ item judgments, whereas joining $m$ queries against $n$ products may expose $mn$ candidate pairs in which the same query text and product descriptions are repeatedly re-encoded. Recent semantic database systems—such as LOTUS ([2025-LOTUS]), Abacus ([2026-Abacus]), Stretto ([2026-Stretto]), and CADENZA ([2026-CADENZA])—treat these operations as first-class operators with multiple physical implementations and optimize execution under accuracy or cost constraints.
+> **【写作定位｜从单算子物理执行层切入，逐步围绕 Semantic Uncertainty 与 Resource Constraints 展开】**
+> 我们在语义数据库四层栈中的位置非常聚焦（等价于关系数据库里的 Hash Join / Adaptive Index Scan / Morsel-Driven Execution）：
+> ```
+> [应用/程序层]     Palimpzest / LOTUS / DocETL（声明式多算子流水线）
+>        │
+> [跨算子规划层]    Abacus（编译期跨算子预算分配）、UniBays（关系骨架约简、跨查询索引、全局布尔溯源）
+>        ▼
+> [单算子物理执行层] ◀── DeciProbe 的位置（给定单个谓词 P 与候选域 Ω，把算子内部执行做到极致）
+>        ▼
+> [模型推理层]      T-Decision-1 (0.8B / 2B / 4B / 9B) + GPU 批处理后端
+> ```
+> 当前先重点打磨 **第 1 段起手式**，再逐段往后推；**贡献列表暂不锁死**，等引言主线围绕 **Semantic Uncertainty（语义不确定性）** 与 **Resource Constraints（资源约束）** 写透后再提炼定稿。
 
-A promising execution substrate for such operators is the emergence of compact, non-generative *decision models* (DMs) ([2026-JEVDB]; [cite: UniBays, T-Decision-1]). Because semantic filters and joins ultimately answer discrete questions rather than generating free-form prose, a DM natively emits a probability distribution over binary propositions (`Noul`), mutually exclusive options (`Choice`), or ordinal ratings (`Score`) in a single forward pass. In a controlled premise check across six external human-labeled filter and join tasks (20,046 candidates; Appendix A)—holding candidates, rendered fields, and predicate semantics fixed while matching single-step probability readout, frozen domain-agnostic prompt protocols per model family, and identical-split calibration—uncached `T-Decision-1` models (0.8B–9B) form a stronger cost–utility Pareto frontier than `Qwen4-35B-A3B` under both single-step readout and thinking modes, even with RadixCache prefix caching and speculative decoding enabled for the LLM. Both 4B and 9B outperform the single-step LLM on six-task macro mean with or without Platt calibration, and calibrated 9B wins significantly on 3/6 tasks, ties on 3/6, and loses on none (0/6) at $0.70\times$ the cost of single-step and $0.21\times$ that of high-thinking LLM execution. This premise check is scoped to these six external tasks and `Qwen4-35B-A3B`; we do not extrapolate it as a universal hardware advantage over same-parameter causal LLMs or long shared-prefix workloads. Prior systems accelerate semantic queries via model cascades ([2025-LOTUS]; [2026-ACTIS]), feature-based pair decomposition ([2026-FDJ]), and cross-operator global planning over Boolean lineage ([2026-CostAccuracy]; [cite: UniBays]). Yet even DM-based engines ([2026-JEVDB]; [cite: UniBays]) map logical operators one-to-one onto fixed primitives—binding filters and joins to per-item binary judgments—leaving the intra-operator multi-primitive plan space unexplored and decoupling model selection from access order and result quotas.
+Semantic operators introduce a new class of computation into database systems, where predicate evaluation relies on probabilistic decisions from language models rather than deterministic relational operations. Recent semantic database stacks have advanced rapidly at the upper layers: declarative frameworks such as LOTUS ([2025-LOTUS]), Palimpzest ([cite: Palimpzest]), DocETL ([cite: DocETL]), and SEMA ([cite: SEMA]) expose semantic filters ($\sigma_{\text{sem}}$) and joins ($\bowtie_{\text{sem}}$) inside analytical pipelines, while cross-operator planners such as Abacus ([2026-Abacus]), Stretto ([2026-Stretto]), CADENZA ([2026-CADENZA]), and UniBays ([cite: UniBays]) coordinate relational candidate reduction, cross-query semantic indexes, and global budget or quality allocation across multi-operator queries ([2026-CostAccuracy]). Yet much as classical relational performance rests not only on join ordering but also on carefully engineered physical operators (e.g., hash joins and adaptive index scans), once an upstream planner fixes a single semantic predicate $P$ and its candidate domain $\Omega$, the *intra-operator physical execution layer* remains largely tied to fixed, per-item model-inference strategies.
 
-In this paper, we focus on the physical plan space *within* a single semantic filter or join operator. Even when the budget is too tight for the cheapest model to scan the entire candidate domain, an optimizer still controls three coupled choices: which candidates to inspect first, how many candidates to judge per model call, and which model tier to invoke. In the query–product join above, candidates sharing the same search query can be grouped into a single `Noul` call that first tests whether *at least one* product matches (existence reduction), discarding an empty group in one step. Alternatively, a `Choice` call can distinguish among "no match," "only item $i$ matches," and "multiple matches" (unique-witness reduction), reducing many non-empty groups to a single targeted confirmation. Across $N$ candidates, judging $g$ groups and directly verifying $d$ items changes the call count from $N$ to $g + d$.
+> **【段意与写作参考｜第 1 段：开篇即立“概率语义算子 + 四层栈定位”】**
+> - 直接采用你写的开篇句（去掉泛泛的“LLM 浪潮”），2 句话完成上两层（声明式流水线 + 跨算子规划）的定位，再用关系数据库物理算子类比切入**单算子物理执行层**。
+> - 这一段同时把 DeciProbe 与 LOTUS/Abacus/UniBays 放进正交互补的层次里，避免审稿人误以为我们在重复造跨算子规划器。
 
-Yet neither multi-tier DMs nor grouped reductions automatically improve query utility; three fundamental trade-offs govern whether a plan succeeds. *First, intra-request text sharing and fallback behavior couple structure with model tier.* Under bidirectional-attention DMs ([cite: T-Decision-1]), grouping pairs that share a long anchor (e.g., one long clinical abstract joined against short reaction terms) amortizes encoding of the shared text within a single forward pass, whereas filtering long independent emails still requires reading every document in full. Moreover, a small model that performs well on direct judgments may frequently trigger false-positive group flags, paying the group-test overhead only to fall back to item-level checks; a larger tier costs more per call yet can avoid cascading fallbacks, while false group closures miss multiple matches at once. *Second, result quotas (`LIMIT K`) change both action value and candidate competition.* An exhaustive query ($K = \infty$) weighs skipping a sparse region against missed matches, whereas a `LIMIT K` query needs at most $K$ matches: once the result set fills, the value of checking a new candidate or upgrading a noisy item depends on whether it can displace the current $K$-th item, and a group containing multiple matches can fill at most the remaining slots. *Third, selectivity and proxy orientation are unknown before execution.* The same lexical similarity feature can correlate positively with one predicate (e.g., supporting evidence) and negatively with its opposite (e.g., refuting evidence), so scan direction and per-partition plans must adapt from paid query-local observations rather than fixed priors alone.
+Within a single semantic filter or join, however, physical execution faces an acute compute and budget wall. Filtering $n$ product descriptions for stated usage restrictions requires $n$ judgments, whereas joining $m$ search queries with $n$ products exposes up to $mn$ candidate pairs in which the same query or document text is repeatedly re-encoded—often exceeding an explicit compute budget before even the cheapest full scan can complete. Prior single-operator accelerations explore concurrent serving batching ([2025-LOTUS]; [cite: vLLM]), fixed two-threshold model cascades ([2025-LOTUS]; [2026-Abacus]; [2026-ACTIS]), structured feature decomposition and cardinality estimation ([2026-FDJ]; [2026-SemStats]), and budgeted analytical sampling ([2026-JoinML]). Yet these methods either assume generative LLMs whose per-call compute and miscalibration limit throughput, assume enough budget to pre-score the entire domain with a cheap proxy before escalating, or bind filters and joins rigidly to per-item binary evaluation—decoupling model selection from data access order, hard compute caps, and finite result quotas (`LIMIT K`).
 
-> **TODO（引言锚点）**：确认正式数据集与可公开数字后，可在第 4 段末尾补一句实测锚点（例如反向选择率示例）。
+> **【段意与写作参考｜第 2 段：单算子内的成本/预算墙 + 已有单算子方法归类 + Yet 收口】**
+> - 把问题牢牢聚焦在单个 Filter ($n$) 与 Join ($mn$) 的执行规模和显式资源上限上；一句话归类已有单算子方法，用 `Yet` 点出它们对全表可扫、固定逐项二元粒度与无名额约束的隐含假设。
 
-In this paper, we present Fulcrum, which formulates execution against a query-specified direct reference protocol (defaulting to the largest local DM tier) and maximizes expected final-result utility under explicit resource caps, while evaluating fidelity to the reference and external human-label quality separately per task. Specifically, we make the following contributions:
+A promising foundation for rethinking this physical execution layer is the emergence of compact, non-generative *decision models* (DMs) ([2026-JEVDB]; [cite: UniBays, T-Decision-1]). Replacing autoregressive decoding with single-pass typed inference, a DM natively emits probability distributions over three judgment primitives—binary decisions (`Noul`), categorical choices (`Choice`), and ordinal scoring (`Score`)—zero-shot without per-predicate proxy training. In a controlled premise check across six external human-labeled filter and join tasks (20,046 candidates; Appendix A)—holding candidates, rendered fields, and predicate semantics fixed while matching single-step probability readout, frozen domain-agnostic prompt protocols per model family, and identical-split calibration—uncached `T-Decision-1` models (0.8B–9B) form a stronger cost–utility Pareto frontier than `Qwen4-35B-A3B` under both single-step readout and thinking modes, even with RadixCache prefix caching and speculative decoding enabled for the LLM. Both 4B and 9B outperform the single-step LLM on six-task macro mean with or without Platt calibration, and calibrated 9B wins significantly on 3/6 tasks, ties on 3/6, and loses on none (0/6) at $0.70\times$ the cost of single-step and $0.21\times$ that of high-thinking LLM execution. This premise check is scoped to these six external tasks and `Qwen4-35B-A3B`; we do not extrapolate it as a universal hardware advantage over same-parameter causal LLMs or long shared-prefix workloads. Crucially, even existing DM-based systems ([2026-JEVDB]; [cite: UniBays]) treat `Noul`, `Choice`, and `Score` as fixed one-to-one mappings from logical operators (binding filters and joins strictly to per-item `Noul`). Instead, exposing these primitives as composable physical building blocks for the same Boolean predicate unlocks a richer execution space: in the query–product join above, candidates sharing one query can be tested together via a `Noul` existence check (discarding an empty group in one call) or a `Choice` unique-witness check ("none," "only item $i$," or "multiple," reducing many non-empty groups to one targeted confirmation), turning $N$ direct calls into $g + d$ group and verification calls, while `Score` optionally enables reusable per-entity ratings for shared-scale joins.
 
-- **Joint Tier–Structure Plans (§4):** We formalize same-tier existence and unique-witness reductions alongside direct judgments, derive the cost break-even condition governed by shared-text ratio and fallback probability, and characterize when grouped execution helps or hurts across filter and join workloads.
-- **Unified Exhaustive and `LIMIT K` Valuation (§3):** We derive admission and displacement thresholds directly from expected final-result utility, unifying first-time evidence acquisition, noisy cross-tier verification (accounting for both error correction and error introduction), and slot competition under shared group observations.
-- **Adaptive Partition Optimization (§5):** Using full-coverage partitions and only paid observations, we estimate budget shadow prices from per-partition cost–utility frontiers to jointly select scan order, judgment granularity, and model tier under separated resource accounts.
-- **Decomposed Evaluation and Boundaries (§6):** We separate static plan headroom, per-partition headroom, and net online gains against deployable baselines (fixed tiers, cascades, and probe-then-freeze), reporting both positive gains and negative/no-gain regimes. *(TODO: 冻结正式实验后补入代表性定量结论。)*
+> **【段意与写作参考｜第 3 段：引入 DM 底座 + 外部前提验证 + 多原语组合空间】**
+> - 先用 Appendix A 实证稳住本地多档 DM 底座（严守范围边界），再用 `Crucially, even existing DM-based systems...` 翻开核心观察：同一布尔谓词不必锁死在逐项 `Noul` 上，可以用 `Noul`/`Choice` 改变判别单位（$N \to g+d$）。
+
+Yet richer primitives and multiple DM tiers alone do not guarantee higher query utility; physical execution must jointly navigate **semantic uncertainty** and **resource constraints** across three coupled trade-offs. *First, intra-request text sharing and uncertain fallback behavior couple decision granularity with model tier.* Under bidirectional-attention DMs ([cite: T-Decision-1]), cross-request KV prefix caching does not apply, so grouping pairs that share a long anchor (e.g., one long clinical abstract joined against short reaction terms) amortizes encoding of the shared text within a single forward pass, whereas filtering long independent emails still encodes every document in full. Moreover, a small tier that performs well on direct judgments may frequently trigger false-positive group flags—paying group-test overhead only to fall back to item-level checks—while a false group closure misses multiple matches at once. *Second, resource caps and result quotas (`LIMIT K`) reshape marginal action value and candidate competition.* An exhaustive query ($K = \infty$) balances skipping sparse regions against missed matches under a fixed budget, whereas a `LIMIT K` query returns at most $K$ items: once full, inspecting a new candidate or upgrading a noisy judgment pays off only if it can displace the current $K$-th item, and a group with multiple matches can claim at most the remaining slots. *Third, per-partition selectivity, proxy orientation, and probability calibration are uncertain prior to execution.* The same lexical similarity feature can correlate positively with one predicate (e.g., supporting evidence) and negatively with its complement (e.g., refuting evidence), and pooled offline calibrators can suffer threshold drift on unseen queries. Realizing net gains therefore requires adapting scan order, granularity, model tier, and calibration online strictly from paid observations.
+
+> **【段意与写作参考｜第 4 段：核心挑战转折——直扣 Semantic Uncertainty 与 Resource Constraints】**
+> - 把三条权衡直接拧紧到标题的两个核心词：**Semantic Uncertainty**（回退/误关不确定性、有噪跨档复核、未知分区选择率/代理反转/校准漂移）与 **Resource Constraints**（硬预算上限、双向注意力下共享文本成本、全额与 `LIMIT K` 名额竞争）。
+
+> **【待定｜第 5 段：提出 DeciProbe 与贡献列表】**
+> 暂不锁死贡献条目的切分方式；等第 1–4 段的逻辑、语气与重点磨合完毕，再紧扣 **Semantic Uncertainty** 与 **Resource Constraints** 的核心考量来提炼最终的 3–4 条贡献。
 
 ## 2. System Overview
 
-> **TODO（Figure 1）**：在此处插入三层执行框架图（Catalog 快照 + 查询契约 → Layer 1 视图与全覆盖分区 / Layer 2 无状态 DM 执行原语 / Layer 3 估值、选档、选结构、录取与停止 → 冻结返回集与资源账本 + 可选抽审）。
+> **【段意与写作参考｜§2 System Overview（半页到一页，架构图 + 运行示例 + Table 1）】**
+> - Figure 1 展示 DeciProbe 在单算子物理执行层的定位及内部三层（Layer 1 视图与全覆盖分区 / Layer 2 DM 多原语执行 / Layer 3 估值与在线调度）。
 
-Fulcrum separates physical execution into three layers. **Layer 1** exposes evidence views and full-coverage partitions over the candidate domain without dropping candidates based on proxy scores; paid features remain hidden for unsampled items until their materialization balance is paid. **Layer 2** executes stateless DM requests across permitted model tiers and judgment structures, returning calibrated probability distributions, dependency metadata, and actual usage. **Layer 3** translates each candidate action's effect on all touched items into expected marginal gain in the final result set, reserves budget before dispatch, updates local statistics and calibration mappings wave by wave, and stops once verification obligations are settled and no affordable action yields positive net value.
+> **TODO（Figure 1）**：在此处插入三层执行框架图（Catalog + 查询契约 → Layer 1 视图与全覆盖分区 / Layer 2 无状态多原语 DM 执行 / Layer 3 估值、选档、选结构、录取与停止 → 冻结返回集与资源账本 + 可选抽审）。
 
-Table 1 summarizes the three execution granularities available within a single operator. Throughout Sections 3 and 4, we contrast a *long-shared-side join* (matching one long document against multiple short candidates) with a *long-document filter* (scanning independent long texts) under both exhaustive and `LIMIT K` contracts to illustrate how structure, tier, and quota choices shift across workloads.
+DeciProbe sits at the single-operator physical execution layer: given a fixed semantic predicate $P$, candidate domain $\Omega$, explicit resource budgets, and an exhaustive or `LIMIT K` contract, it separates execution into three layers. **Layer 1** exposes evidence views and full-coverage partitions over $\Omega$ without discarding candidates by proxy scores; paid features remain hidden for unsampled items until their materialization balance is paid. **Layer 2** executes stateless DM requests across permitted model tiers and judgment primitives, returning probability distributions, dependency metadata, and actual usage. **Layer 3** translates each candidate action's effect on all touched items into expected marginal gain in the final result set, solves global budget shadow prices across per-partition frontiers, reserves budget and verification obligations before dispatch, updates local statistics and MAP calibration mappings wave by wave, and stops once obligations are settled and no affordable action yields positive net value.
 
-**Table 1. Execution granularities for evaluating $N$ candidates within a single semantic filter or join operator.**
+Table 1 summarizes the composable execution granularities within DeciProbe. Throughout Sections 3–5, we contrast a *long-shared-side join* (matching one long document against multiple short candidates) with a *long-document filter* (scanning independent long texts) under both exhaustive and `LIMIT K` contracts to illustrate how granularity, tier, and quota choices interact across workloads.
 
-| Granularity | Calls | Primary Trade-off |
-| --- | :---: | --- |
-| Direct (`Noul`, S0) | $N$ | Independent tiering and upgrades; also serves as fallback verification. |
-| Grouped (`Noul`/`Choice`, S1/S2) | $g + d$ | Amortizes shared text across $g$ groups; loses if fallback $d$ or false closures are high. |
-| Entity scoring (`Score`, S4, opt.) | $e + r$ | Reuses $e$ per-entity scores across pairs; only $r$ ambiguous pairs inspect raw text. |
+**Table 1. Composable execution granularities for evaluating $N$ candidates within a single semantic filter or join operator.**
+
+| Granularity | Primitive (Code) | Calls | Primary Trade-off |
+| --- | --- | :---: | --- |
+| Direct | `Noul` (S0) | $N$ | Independent tiering and upgrades; also serves as fallback verification. |
+| Existence reduction | `Noul` (S1) | $g + d$ | Discards empty groups in one call; falls back to direct checks when flagged positive. |
+| Unique-witness reduction | `Choice` (S2) | $g + d$ | Narrows single-match groups to one targeted confirmation; falls back on multi-match. |
+| Entity scoring (opt.) | `Score` (S4) | $e + r$ | Reuses $e$ per-entity scores across pairs; only $r$ ambiguous pairs inspect raw text. |
 
 ## 3. Problem Formulation and Action Valuation
+
+> **【段意与写作参考｜§3 怎么写好问题定义与核心公式（参照 UniBays §5.2–§5.4）】**
+> - **§3.1 先定参考语义与目标函数**：像 UniBays §5.2 `Current and reference results` 一样，先一句话把参考协议（9B 逐项 $Y_i$）与优化目标 Eq. (1) 钉死，再点出配对差消去未知供给 $M^*$ 的关键性质。
+> - **§3.2 用「公式 → 物理含义 → 具体算例」三步法**：Eq. (2) 后立刻分点解释首扫、有噪复核、分组共享三种动作如何被同一式统一；后续补一个 $K=1$ 的纯数字算例（就像 UniBays §5.4 的 `0.31 × 0.70 = 0.22`），读者立刻豁然开朗。
 
 ### 3.1. Reference Protocol and Utility Objective
 
@@ -98,7 +133,7 @@ Equation (2) unifies three distinct operations. First, an initial judgment grant
 
 > **TODO（§4 起草要点，对应 `paper/method-narrative-draft.md` 与 `paper/优化器系统描述.md`）**：
 > - **4.1 Multi-Tier Direct, Existence, and Unique-Witness Reductions**：写清 S0 (`Noul` 直接判别)、S1 (`Noul` 同档存在性约简)、S2 (`Choice` 唯一见证约简，含 `none / only_1..only_m / multi` 读出及“返回前必须同档直接确认”的规则，以及关组时保留已有成员直判)。
-> - **4.2 Intra-Request Sharing and Break-Even Cost Analysis**：写出双向注意力下共享侧长度占比、组大小 $m$、回退率与误关风险共同决定的成本权衡公式（仿照 UniBays Eq. 6），说明何时分组省算、何时小模型高频假阳性或长正文过滤会导致分组反亏。
+> - **4.2 Intra-Request Sharing and Break-Even Cost Analysis**：写出双向注意力下共享侧长度占比 $\sigma$、物理成本比 $\rho_{\mathrm{phys}}$、组大小 $k$、回退率与误关风险共同决定的成本权衡公式（仿照 UniBays Eq. 6），以及分组准入判据 $\Delta_b(s; d) > 0$。
 > - **4.3 Optional Extension: Entity Scoring**：简短说明可按共同标尺比较的连接如何用 `Score` (S4) 复用实体评分，并明确它与主路径的边界。
 
 ## 5. Wave-by-Wave Adaptive Optimizer
@@ -106,20 +141,20 @@ Equation (2) unifies three distinct operations. First, an initial judgment grant
 > **TODO（§5 起草要点，可仿照 UniBays §5 画带 `①–⑩` 圈号的流程示例图）**：
 > - **5.1 Evidence Views and Full-Coverage Partitions (Layer 1)**：不据代理分数删候选、保留单桶选项、付费特征对未采样候选的可见性隔离与 `B_part` 记账。
 > - **5.2 Initial Exploration, Proxy Orientation, and Partition Frontiers**：初始单桶在全域剩余工作量下选档采样、同时用于录取和判断代理方向/分区选择率、构造分区计划前沿。
-> - **5.3 Shadow-Priced Allocation, Local MAP Calibration, and Stopping**：分数松弛估计预算影子价格 $\lambda$、比较 $\widehat{G}_b(s) - \lambda \widehat{C}_b(s)$、预留-派发-结算、同档配对试探（受 `probe_alpha` 约束）、复用执行配对与跨分数段补采锚点的局部分桶 MAP 校准、核验义务结清与停止条件、可选冻结后抽审（`B_audit`）。
+> - **5.3 Shadow-Priced Allocation, Local MAP Calibration, and Stopping**：分数松弛估计预算影子价格 $\lambda$、比较 $\widehat{G}_b(s) - \lambda \widehat{C}_b(s)$、预留-派发-结算、同档配对试探（受 `probe_alpha` 约束）与运行时退出（`struct_exit`）、复用执行配对与跨分数段补采锚点的局部分桶 MAP 校准、尾波护栏、核验义务结清与停止条件、可选冻结后抽审（`B_audit`）。
 
 ## 6. Evaluation
 
 > **TODO（§6 起草要点，按 UniBays §7 的「四段式配置 + 逐条主张验证」展开）**：
-> - **6.1 Experimental Setup**：Workloads / Systems & Configurations / Protocol & Metrics（单独报告相对参考保真度与外部人工标注质量）/ Environment & Cost Model（四本账分账、区分静态重放 / 批成本曲面重放 / 实机 GPU 测量）。
-> - **6.2 Physical Plan Space & Headroom Decomposition**：先引出外部前提验证（摘要 + 指向 Appendix A），再汇报 $U_0 / U_S / U_P$ 空间拆解（$H_{\mathrm{query}}, H_{\mathrm{part}}$）与同档分组省算/回退边界（验证 C1）。
-> - **6.3 Exhaustive vs. `LIMIT K` Valuation Ablations**：改变 $K$ 与阳性供给，分别关闭替补估计、条件转移、共享名额竞争的消融（验证 C2）。
-> - **6.4 Online Adaptive Gains vs. Deployable Baselines**：$U_A$ 对比固定单档、词法排序、两阶段/交错置信带级联、试探后冻结，报告配对差、置信区间与负收益条件（验证 C3）。
-> - **6.5 Supporting Mechanisms & Live Serving**：MAP 校准复用与更新、成本曲面预测偏差、自适应批处理与实机 GPU/尾波保护。
+> - **6.1 Experimental Setup**：Workloads（12 来源 27 谓词主负载 A + 受控负载 B + 规模负载 C）/ Systems & Configurations（`main_optimizer` 默认冻结开关 + 14 个可部署对照臂）/ Protocol & Metrics（统一 9B 参考保真度与外部人工标注双口径、来源聚簇重采样 + BH 校正）/ Environment & Cost Model（四本账分账、波次成本曲面 / 漂移压测 / 实机 GPU 核验）。
+> - **6.2 Physical Plan Space & Headroom Decomposition**：先摘要引出外部前提验证（指向 Appendix A），再汇报 $U_0 / U_S / U_P$ 空间拆解（$H_{\mathrm{query}}, H_{\mathrm{part}}$）与同档分组省算/回退边界。
+> - **6.3 Exhaustive vs. `LIMIT K` Valuation Ablations**：改变 $K$ 与阳性供给，关闭 $\mu$、跨档升级、分组及开启截断 DP / 多分支复核的消融。
+> - **6.4 Online Adaptive Gains vs. Deployable Baselines ($U_A$)**：对比固定单档、词法排序、两阶段/交错置信带级联、试探后冻结，报告配对差、置信区间与负收益条件。
+> - **6.5 Supporting Mechanisms, Regimes, and Live Serving**：MAP 校准复用与更新、留一来源迁移目录、付费视图 BGE-M3、效用下限/双约束、冻结后发证、实机 GPU 尾波保护与负收益边界分析。
 
 ## 7. Related Work
 
-**Semantic Query Engines and Model Cascades.** Recent semantic database engines optimize expensive model inference through batched execution and proxy filtering in LOTUS ([2025-LOTUS]), cost-based Pareto plan search in Abacus ([2026-Abacus]), end-to-end uncertainty bounds in Stretto ([2026-Stretto]), intent-dependent DAG routing in CADENZA ([2026-CADENZA]), and adaptive two-threshold cascade tuning with statistical guarantees in ACTIS ([2026-ACTIS]). For semantic joins specifically, FDJ ([2026-FDJ]) extracts structured features to prune candidate pairs, JoinML ([2026-JoinML]) applies budgeted sampling for analytical joins, SemStats ([2026-SemStats]) estimates semantic cardinalities, and JEVDB ([2026-JEVDB]) / UniBays ([cite: UniBays]) combine non-generative decision models with relational reduction, reusable proposition indexes, and global lineage optimization ([2026-CostAccuracy]). In contrast, Fulcrum holds the logical predicate and candidate domain fixed and studies the orthogonal *intra-operator* physical plan space: jointly choosing multi-tier local DMs, intra-request grouped or witness reductions, and partition-level scan orders under hard resource budgets and unified exhaustive/`LIMIT K` utility.
+**Semantic Query Engines and Model Cascades.** Recent semantic database engines optimize expensive model inference through batched execution and proxy filtering in LOTUS ([2025-LOTUS]), cost-based Pareto plan search in Abacus ([2026-Abacus]), end-to-end uncertainty bounds in Stretto ([2026-Stretto]), intent-dependent DAG routing in CADENZA ([2026-CADENZA]), and adaptive two-threshold cascade tuning with statistical guarantees in ACTIS ([2026-ACTIS]). For semantic joins specifically, FDJ ([2026-FDJ]) extracts structured features to prune candidate pairs, JoinML ([2026-JoinML]) applies budgeted sampling for analytical joins, SemStats ([2026-SemStats]) estimates semantic cardinalities, and JEVDB ([2026-JEVDB]) / UniBays ([cite: UniBays]) combine non-generative decision models with relational reduction, reusable proposition indexes, and global lineage optimization ([2026-CostAccuracy]). In contrast, DeciProbe operates at the orthogonal *intra-operator physical execution layer*: holding the logical predicate and candidate domain fixed, it composes multi-tier DM primitives into direct, cascaded, and cost-gated grouped plans and dynamically controls access order, granularity, and tier under explicit budgets and unified exhaustive/`LIMIT K` utility.
 
 > **TODO（§7 其余主题段）**：
 > - **Group Testing and Multi-Item Screening**：对比经典等成本无噪分组检测与我们双向注意力下变成本+条件回退+有噪小模型的差异。
@@ -127,7 +162,7 @@ Equation (2) unifies three distinct operations. First, an initial judgment grant
 
 ## 8. Conclusion
 
-> **TODO（§8）**：一段（4–5 句）收束全文：核心问题 → 三项设计 → 关键实验与适用边界结论，不引入正文未出现的新主张或新数字。
+> **TODO（§8）**：一段（4–5 句）收束全文，不引入正文未出现的新主张或新数字。
 
 ---
 
@@ -178,4 +213,4 @@ To validate local decision models as the execution substrate for semantic filter
 - **[2026-JoinML]** Zhu et al. (2026). *Accelerating Approximate Analytical Join Queries over Unstructured Data with Statistical Guarantees*. arXiv:2603.16153.
 - **[2026-SemStats]** Xu et al. (2026). *Bridging the Gap: Cardinality Estimation for Semantic Queries on Unstructured Data*. PACMMOD 4(3), Art. 147.
 - **[2026-Stretto]** Sanmartino et al. (2026). *The Stretto Execution Engine for Semantic Data Systems*. arXiv:2602.04430.
-- *待补入 `references/refs.bib` 的占位引用*：`[cite: UniBays]`、`[cite: T-Decision-1]`。
+- *待补入 `references/refs.bib` 的占位引用*：`[cite: UniBays]`、`[cite: T-Decision-1]`、`[cite: Palimpzest]`、`[cite: DocETL]`、`[cite: SEMA]`、`[cite: vLLM]`。

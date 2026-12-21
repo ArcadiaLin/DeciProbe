@@ -158,8 +158,8 @@ the user has already explicitly authorized without asking for confirmation again
    records as incidental cleanup, which may conflict with the user's edits.
 3. **Focus on one clear task at a time.** Complete the authorized scope without
    expanding the research or starting the next phase on your own.
-4. **Work on `main`.** Commit only when asked. Do not create feature branches for
-   commits on your own.
+4. **Work on `main`.** Commit only when asked, and write all Git commit
+   messages in English. Do not create feature branches for commits on your own.
 
 ## Repository Layout
 
