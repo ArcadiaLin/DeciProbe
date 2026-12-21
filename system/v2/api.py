@@ -34,7 +34,17 @@ from .config import Mechanisms, Params, mechanisms_from, params_from, static_poi
 from .contract import ACCOUNTS, DEFAULT_TUNE_SHARE, Budgets, Pool, QueryContract, ReferenceProtocol
 from .controller import Engine
 from .costs import CostModel
-from .data import EXT8, TaskData, guard_sealed, load_bucket_specs, load_features, load_task
+from .data import (
+    E16_DIR,
+    EXT8,
+    TaskData,
+    guard_sealed,
+    load_bucket_specs,
+    load_features,
+    load_task,
+    resolve_features_dir,
+    task_source,
+)
 from .optimizer import OptimizerPolicy
 from .policies import BandCascadePolicy, FixedTierPolicy, fit_band
 from .trace import RunResult, export
@@ -52,21 +62,44 @@ def catalog_for(
     split: str = "cal",
     sources: list[str] | None = None,
     leave_task_out: bool = False,
+    leave_source_out: bool = False,
+    features_dir=None,
     cache_dir=CATALOG_CACHE,
     gates: dict | None = None,
 ) -> Catalog:
     """Build (or load from cache) the frozen Catalog for a task from the calibration split."""
+    if leave_task_out and leave_source_out:
+        raise ValueError("choose at most one of leave_task_out and leave_source_out")
     snap = calibration_snapshot(snapshot, split, reference)
-    if leave_task_out:
-        srcs = [t for t in EXT8 if t != task]
+    fdir = resolve_features_dir(task, snapshot_dir=snapshot, features_dir=features_dir, e16_dir=E16_DIR)
+    snap_tasks = [t for t in snap.meta["files"] if not t.startswith("semceb_")]
+    if leave_source_out:
+        target_src = task_source(task, fdir)
+        pool = list(sources) if sources is not None else snap_tasks
+        srcs = [t for t in pool if task_source(t, fdir) != target_src]
+        if not srcs:
+            raise ValueError(f"leave_source_out left no calibration sources for {task!r} (source={target_src!r})")
+    elif leave_task_out:
+        if sources is not None:
+            srcs = [t for t in sources if t != task]
+        elif snap.meta.get("source") == "e16_e17_development" and task in EXT8:
+            srcs = [t for t in EXT8 if t != task]
+        else:
+            srcs = [t for t in snap_tasks if t != task]
+        if not srcs:
+            raise ValueError(f"leave_task_out left no calibration sources for {task!r}")
     else:
         srcs = sources or [task]
-    is_transfer = leave_task_out or (task not in srcs)
+    is_transfer = leave_task_out or leave_source_out or (task not in srcs)
     if not task.startswith("semceb_") and any(t.startswith("semceb_") for t in srcs):
         raise ValueError("internal priors are excluded from external tasks")
     key_payload = [task, srcs, split, str(snapshot), snap.version, to_dict(reference), gates or {}, "hard_ref_groups_v2"]
     if is_transfer or len(srcs) > 1:
         key_payload.append("multi_v2")
+    if fdir != E16_DIR:
+        key_payload.append(f"features_dir:{fdir}")
+    if leave_source_out:
+        key_payload.append("leave_source_out")
     key = hashlib.sha256(json.dumps(key_payload, sort_keys=True).encode()).hexdigest()[:16]
     path = Path(cache_dir) / f"{task}-{key}.json"
     if path.exists():
@@ -80,11 +113,12 @@ def catalog_for(
     feats = {}
     src_specs = {}
     for t in srcs:
-        f, _ = load_features(t, split)
+        t_fdir = resolve_features_dir(t, snapshot_dir=snapshot, features_dir=features_dir, e16_dir=E16_DIR)
+        f, _ = load_features(t, split, t_fdir)
         for cid, fv in f.items():
             feats[f"{t}::{cid}"] = fv
-        src_specs[t] = load_bucket_specs(t)
-    target_specs = None if is_transfer else src_specs.get(task) or load_bucket_specs(task)
+        src_specs[t] = load_bucket_specs(t, t_fdir)
+    target_specs = None if is_transfer else src_specs.get(task) or load_bucket_specs(task, fdir)
     cat = build_catalog(
         snapshot,
         srcs,
@@ -340,6 +374,7 @@ def run_config(cfg, *, out_dir=None, data: TaskData | None = None, catalog: Cata
             task,
             split,
             snapshot_dir=dcfg.get("snapshot"),
+            features_dir=dcfg.get("features_dir"),
             surface=surface,
             pricing_w=int(backend.get("reference_w", 32)),
             paid_feature_fees=dcfg.get("paid_feature_fees"),
@@ -358,6 +393,8 @@ def run_config(cfg, *, out_dir=None, data: TaskData | None = None, catalog: Cata
             split=ccfg.get("split", "cal"),
             sources=ccfg.get("sources"),
             leave_task_out=ccfg.get("leave_task_out", False),
+            leave_source_out=ccfg.get("leave_source_out", False),
+            features_dir=ccfg.get("features_dir", dcfg.get("features_dir")),
             gates=ccfg.get("gates"),
         )
         if ccfg.get("path"):

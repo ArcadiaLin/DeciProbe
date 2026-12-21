@@ -35,7 +35,38 @@ EXT8 = (
     "enron_entity",
     "enron_pipeline",
 )
-JOIN_TASKS = frozenset({"biodex_reaction"})
+# Registered 27-predicate Main Workload A metadata (task_id -> {source, op}).
+# Label-free structural metadata only; custom tasks may also declare tasks_meta.json in features_dir.
+WORKLOAD_TASKS: dict[str, dict[str, str]] = {
+    "movie_positive": {"source": "movie", "op": "filter"},
+    "movie_negative": {"source": "movie", "op": "filter"},
+    "movie_same": {"source": "movie", "op": "join"},
+    "movie_opposite": {"source": "movie", "op": "join"},
+    "fever_supports": {"source": "fever", "op": "filter"},
+    "fever_refutes": {"source": "fever", "op": "filter"},
+    "enron_entity": {"source": "enron", "op": "filter"},
+    "enron_pipeline": {"source": "enron", "op": "filter"},
+    "esci_exact": {"source": "esci", "op": "join"},
+    "esci_substitute": {"source": "esci", "op": "join"},
+    "esci_complement": {"source": "esci", "op": "join"},
+    "esci_irrelevant": {"source": "esci", "op": "join"},
+    "biodex_reaction": {"source": "biodex", "op": "join"},
+    "ag_business": {"source": "ag_news", "op": "filter"},
+    "go_gratitude": {"source": "goemotions", "op": "filter"},
+    "go_grief": {"source": "goemotions", "op": "filter"},
+    "go_emotion": {"source": "goemotions", "op": "join"},
+    "bank_intent": {"source": "banking77", "op": "join"},
+    "eurlex_topic": {"source": "multi_eurlex", "op": "join"},
+    "eurlex_100159": {"source": "multi_eurlex", "op": "filter"},
+    "eurlex_100148": {"source": "multi_eurlex", "op": "filter"},
+    "eurlex_100147": {"source": "multi_eurlex", "op": "filter"},
+    "eurlex_100156": {"source": "multi_eurlex", "op": "filter"},
+    "dblp_scholar": {"source": "dblp_scholar", "op": "join"},
+    "amazon_google": {"source": "amazon_google", "op": "join"},
+    "pqa_yes": {"source": "pubmedqa", "op": "filter"},
+    "pqa_maybe": {"source": "pubmedqa", "op": "filter"},
+}
+JOIN_TASKS = frozenset(t for t, m in WORKLOAD_TASKS.items() if m["op"] == "join")
 # BGE-M3 cosine is a paid view. Default fees (GPU card-seconds for the test slice) follow the
 # frozen Main3 accounting basis (experiments/main3/development.yaml,
 # paid_bge_m3_cos_test_slice_card_sec); unknown tasks get an infinite fee (never affordable).
@@ -92,6 +123,59 @@ class TaskData:
     provenance: tuple[tuple[str, str], ...]
 
 
+def resolve_features_dir(
+    task: str | None = None,
+    *,
+    snapshot_dir=None,
+    features_dir=None,
+    e16_dir=E16_DIR,
+) -> Path:
+    """Locate the feature & bucket-definition root for a task without touching sealed paths."""
+    if features_dir is not None:
+        out = Path(features_dir)
+        guard_sealed(out)
+        return out
+    if snapshot_dir is not None:
+        sdir = Path(snapshot_dir)
+        for cand in (sdir, sdir.parent):
+            if task is not None and (cand / "features" / f"{task}.parquet").exists():
+                guard_sealed(cand)
+                return cand
+            if task is None and (cand / "bucket_definitions.json").exists() and (cand / "features").is_dir():
+                guard_sealed(cand)
+                return cand
+    out = Path(e16_dir)
+    guard_sealed(out)
+    return out
+
+
+def load_tasks_meta(features_dir=E16_DIR) -> dict[str, dict]:
+    """Load optional label-free task metadata (source, op) from features_dir/tasks_meta.json."""
+    path = Path(features_dir) / "tasks_meta.json"
+    if not path.exists():
+        return {}
+    raw = json.loads(path.read_text())
+    if isinstance(raw, list):
+        return {str(r["id"]): dict(r) for r in raw if "id" in r}
+    return {str(k): dict(v) for k, v in raw.items()}
+
+
+def task_op(task: str, features_dir=E16_DIR) -> str:
+    meta = load_tasks_meta(features_dir).get(task) or WORKLOAD_TASKS.get(task)
+    if meta and meta.get("op") in ("filter", "join"):
+        return str(meta["op"])
+    return "join" if task in JOIN_TASKS else "filter"
+
+
+def task_source(task: str, features_dir=E16_DIR) -> str:
+    meta = load_tasks_meta(features_dir).get(task) or WORKLOAD_TASKS.get(task)
+    if meta and meta.get("source"):
+        return str(meta["source"])
+    if meta and meta.get("dataset"):
+        return str(meta["dataset"])
+    raise ValueError(f"unknown source family for task {task!r}")
+
+
 def load_bucket_specs(task: str, e16_dir=E16_DIR) -> dict[str, dict]:
     """Cal-derived 1-D bucket definitions: name -> {feature, zero, edges}."""
     path = Path(e16_dir) / "bucket_definitions.json"
@@ -111,15 +195,33 @@ def load_bucket_specs(task: str, e16_dir=E16_DIR) -> dict[str, dict]:
 
 
 def load_features(task: str, split: str, e16_dir=E16_DIR) -> tuple[dict, dict]:
-    cols = ["candidate_id", "split", "source_candidate_key", *FREE_FEATURES, *PAID_FEATURES]
-    t = pq.read_table(Path(e16_dir) / "features" / f"{task}.parquet", columns=cols).to_pylist()
+    fpath = Path(e16_dir) / "features" / f"{task}.parquet"
+    avail = set(pq.read_schema(fpath).names)
+    req_cols = ["candidate_id", "split"]
+    if "source_candidate_key" in avail:
+        req_cols.append("source_candidate_key")
+    feat_cols = [c for c in (*FREE_FEATURES, *PAID_FEATURES) if c in avail]
+    t = pq.read_table(fpath, columns=[*req_cols, *feat_cols], filters=[("split", "=", split)]).to_pylist()
     feats, keys = {}, {}
     for r in t:
         if r["split"] != split:
             continue
-        feats[r["candidate_id"]] = {k: r[k] for k in (*FREE_FEATURES, *PAID_FEATURES) if r[k] is not None}
-        keys[r["candidate_id"]] = r["source_candidate_key"]
+        cid = r["candidate_id"]
+        feats[cid] = {k: float(r[k]) for k in feat_cols if r[k] is not None and r[k] == r[k]}
+        keys[cid] = r.get("source_candidate_key") or cid
     return feats, keys
+
+
+def _load_default_paid_fees(task: str, features_dir: Path) -> dict[str, float]:
+    fees = {"bge_m3_cos": DEFAULT_PAID_FEES.get(task, float("inf"))}
+    fee_path = features_dir / "paid_feature_fees.json"
+    if fee_path.exists():
+        task_fees = json.loads(fee_path.read_text()).get(task, {})
+        if isinstance(task_fees, (int, float)):
+            fees["bge_m3_cos"] = float(task_fees)
+        elif isinstance(task_fees, dict):
+            fees.update({str(k): float(v) for k, v in task_fees.items()})
+    return fees
 
 
 def load_task(
@@ -128,6 +230,7 @@ def load_task(
     *,
     snapshot_dir=None,
     e16_dir=E16_DIR,
+    features_dir=None,
     tiers=("tdec_0p8b", "tdec_2b", "tdec_4b", "tdec_9b"),
     surface=None,
     pricing_w: int = 32,
@@ -136,7 +239,8 @@ def load_task(
 ) -> TaskData:
     """Load one task split into a label-free bundle priced by the hardware surface at W."""
     snap_dir = Path(snapshot_dir) if snapshot_dir else DEFAULT_SNAPSHOTS[split]
-    guard_sealed(snap_dir, e16_dir)
+    fdir = resolve_features_dir(task, snapshot_dir=snap_dir, features_dir=features_dir, e16_dir=e16_dir)
+    guard_sealed(snap_dir, fdir)
     snap = Snapshot(snap_dir)
     bundle = snap.bundle(task, split, tuple(tiers), rates=None)
     if not include_groups:
@@ -153,8 +257,8 @@ def load_task(
             c = 0.0 if singleton or a.tokens <= 0 else surface.call_cost(a.tier, a.kind, a.tokens, wave_size=pricing_w)
             acts.append(replace(a, cost=float(c), rate_source=f"surface_w{pricing_w}:{surface.version[:12]}"))
         bundle = replace(bundle, actions=tuple(acts))
-    feats, keys = load_features(task, split, e16_dir)
-    fees = {"bge_m3_cos": DEFAULT_PAID_FEES.get(task, float("inf"))}
+    feats, keys = load_features(task, split, fdir)
+    fees = _load_default_paid_fees(task, fdir)
     fees.update(paid_feature_fees or {})
     for f in PAID_FEATURES:  # a paid view is never free: zero/absent fees would leak gated groups
         if not fees.get(f, 0) > 0:
@@ -164,14 +268,15 @@ def load_task(
     for c in bundle.candidates:
         free = {k: v for k, v in feats.get(c.candidate_id, {}).items() if k in FREE_FEATURES}
         cands.append(Candidate(c.candidate_id, None, tuple(sorted(free.items())), "", c.entities))
-    specs = load_bucket_specs(task, e16_dir)
+    specs = load_bucket_specs(task, fdir)
     bindings = {k: v["feature"] for k, v in specs.items()}
     bundle = replace(
         bundle, candidates=tuple(cands), feature_costs=tuple(fees.items()),
         provenance=(*bundle.provenance, ("bucket_features", json.dumps(bindings, sort_keys=True))),
     )
+    op = task_op(task, fdir)
     endpoints = {}
-    if task in JOIN_TASKS:
+    if op == "join":
         for cid, key in keys.items():
             if "::" in key:
                 left, right = key.split("::", 1)
@@ -180,7 +285,7 @@ def load_task(
         ("task", task),
         ("split", split),
         ("snapshot_dir", str(snap_dir)),
-        ("features", str(Path(e16_dir) / "features" / f"{task}.parquet")),
+        ("features", str(fdir / "features" / f"{task}.parquet")),
         ("pricing", f"surface_w{pricing_w}" if surface is not None else "snapshot_rates"),
         ("protocol", str(snap.meta.get("protocol", ""))),
         ("models", json.dumps({t: snap.meta["models"][t] for t in tiers}, sort_keys=True)),
@@ -188,7 +293,7 @@ def load_task(
     return TaskData(
         task,
         split,
-        "join" if task in JOIN_TASKS else "filter",
+        op,
         bundle,
         FeatureVault(fees, vault_vals),
         specs,

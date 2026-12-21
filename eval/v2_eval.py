@@ -12,6 +12,8 @@ from __future__ import annotations
 from math import inf
 from pathlib import Path
 
+import pyarrow.parquet as pq
+
 from system.layer2.acquisition.snapshot import Snapshot
 from system.v2.data import guard_sealed
 from system.v2.trace import settled_by_unit
@@ -46,7 +48,31 @@ def reference_labels(
     return out
 
 
-def gold_labels(task: str, split: str = "test") -> dict[str, int]:
+def _resolve_eval_labels_parquet(task: str, *, snapshot=None, labels_dir=None) -> Path | None:
+    if labels_dir is not None:
+        p = Path(labels_dir) / f"{task}.parquet"
+        guard_sealed(p)
+        if not p.exists():
+            raise FileNotFoundError(f"missing external evaluation labels file: {p}")
+        return p
+    if snapshot is not None:
+        sdir = Path(snapshot)
+        for cand in (sdir / "eval_labels" / f"{task}.parquet", sdir.parent / "eval_labels" / f"{task}.parquet"):
+            if cand.exists():
+                guard_sealed(cand)
+                return cand
+    return None
+
+
+def gold_labels(task: str, split: str = "test", *, snapshot=None, labels_dir=None) -> dict[str, int]:
+    lpath = _resolve_eval_labels_parquet(task, snapshot=snapshot, labels_dir=labels_dir)
+    if lpath is not None:
+        rows = pq.read_table(
+            lpath,
+            columns=["candidate_id", "split", "label"],
+            filters=[("split", "=", split)],
+        ).to_pylist()
+        return {str(r["candidate_id"]): int(r["label"]) for r in rows if r.get("label") in (0, 1)}
     e16 = ROOT / "e16-bucket-criteria/active_e02_semceb"
     e17 = ROOT / "e17-operator-structure"
     return {str(r["candidate_id"]): int(r["label"]) for r in manifest(e16, e17, task, split) if r.get("label") in (0, 1)}
@@ -138,10 +164,10 @@ def evaluate_result(
             ref_labels = frozen_labels
         elif any(ref_labels.get(c) != frozen_labels.get(c) for c in doc["decisions"]):
             raise ValueError("formal clean-context workload requires matching frozen reference decisions")
+    snap_dir_prov = doc.get("provenance", {}).get("snapshot_dir")
     if ref_labels is None:
-        snapshot = doc.get("provenance", {}).get("snapshot_dir")
-        ref_labels = reference_labels(task, split, ref_tier, thr, snapshot=snapshot, tie_rule=tie_rule)
-    gold = gold if gold is not None else gold_labels(task, split)
+        ref_labels = reference_labels(task, split, ref_tier, thr, snapshot=snap_dir_prov, tie_rule=tie_rule)
+    gold = gold if gold is not None else gold_labels(task, split, snapshot=snap_dir_prov)
     domain = doc["decisions"]
     ref_labels = {c: ref_labels[c] for c in domain if ref_labels.get(c) in (0, 1)}
     gold = {c: gold[c] for c in domain if gold.get(c) in (0, 1)}

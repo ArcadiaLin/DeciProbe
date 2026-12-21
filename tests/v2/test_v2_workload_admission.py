@@ -251,3 +251,305 @@ def test_dataset_limits_cover_json_escaping_and_actual_template(tmp_path, monkey
     cfg["dataset"]["task_id"] = "movie_positive"
     with pytest.raises(ValueError, match="task input bindings"):
         validate_workload_context(cfg)
+
+
+def test_multitask_scoped_custom_and_v2_leave_source_out_loader(tmp_path):
+    import json
+    from contextlib import contextmanager
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from system.layer2.acquisition.common import file_hash
+    from system.layer2.acquisition.engine import run as acq_run
+    from system.layer2.acquisition.live import Live
+    from system.v2 import api
+    from system.v2.config import Mechanisms
+    from system.v2.contract import QueryContract, ReferenceProtocol
+    from system.v2.controller import Engine
+    from system.v2.data import load_task
+    from system.v2.layer1 import schemes_from_specs
+    from system.v2.optimizer import OptimizerPolicy
+    from tests.test_acquisition import Simulated
+
+    class MultiTierSimulated(Simulated):
+        tier = "tdec_4b"
+
+        @contextmanager
+        def __call__(self, tier, meta, runtime):
+            self.tier = tier
+            yield self
+
+        def prepare(self, jobs):
+            actions, dm = Live(self.tier, self, 30012, 1).prepare(jobs)
+            dm.post = self.post
+            dm.clock = iter([1.0, 2.0]).__next__
+            self.keys.extend(a.key for a in actions)
+            return actions, dm
+
+    # Build two ESCI tasks + one AG News task to verify:
+    # (1) multi-scheme buckets yield S0 once and isolate scheme groups in Engine._index_groups,
+    # (2) shared_id keeps distinct entities with identical query text separate,
+    # (3) witness_version="scoped" versions S2 template hash and renders scoped prompt,
+    # (4) load_task(..., features_dir=...) loads CPU-only free features (no bge_m3_cos),
+    # (5) catalog_for(..., leave_source_out=True) excludes all same-source sibling predicates.
+    esci_rows = []
+    for split in ("cal", "test"):
+        for idx in range(4):
+            cid = f"{split}_{idx}"
+            # Entities qA and qB have identical query text ("charger"); shared_id must keep them apart!
+            qid = "qA" if idx < 2 else "qB"
+            b_bm25 = "b0" if idx % 2 == 0 else "b1"
+            bks = (
+                ["esci_exact::single::all"]
+                if split == "cal"
+                else ["esci_exact::single::all", f"esci_exact::bm25__quantile__k2::{b_bm25}"]
+            )
+            esci_rows.append({
+                "id": cid,
+                "split": split,
+                "shared_id": qid,
+                "buckets": bks,
+                "inputs": {
+                    "a": {"query": "charger"},
+                    "b": {
+                        "product_title": f"item {idx}",
+                        "product_brand": "brand",
+                        "product_color": "black",
+                        "product_bullet_point": "fast",
+                        "product_description": "usb-c",
+                    },
+                },
+            })
+    ag_rows = [
+        {
+            "id": f"{split}_{i}",
+            "split": split,
+            "buckets": ["ag_business::single::all"],
+            "inputs": {"a": {"title": f"news {i}", "body": f"market report {i}"}},
+        }
+        for split in ("cal", "test")
+        for i in range(4)
+    ]
+
+    p_esci_e = tmp_path / "esci_exact.jsonl"
+    p_esci_s = tmp_path / "esci_substitute.jsonl"
+    p_ag = tmp_path / "ag_business.jsonl"
+    p_esci_e.write_text("".join(json.dumps(r) + "\n" for r in esci_rows))
+    p_esci_s.write_text(
+        "".join(
+            json.dumps({**r, "buckets": [b.replace("esci_exact::", "esci_substitute::") for b in r["buckets"]]}) + "\n"
+            for r in esci_rows
+        )
+    )
+    p_ag.write_text("".join(json.dumps(r) + "\n" for r in ag_rows))
+
+    esci_bindings = {
+        "a": {"fields": ["query"]},
+        "b": {"fields": ["product_title", "product_brand", "product_color", "product_bullet_point", "product_description"]},
+    }
+    cfg = {
+        "dataset": {
+            "name": "custom",
+            "witness_version": "scoped",
+            "tasks": [
+                {
+                    "task_id": "esci_exact",
+                    "dataset": "esci",
+                    "path": str(p_esci_e),
+                    "sha256": file_hash(p_esci_e),
+                    "op": "join",
+                    "shared_alias": "a",
+                    "predicate": "Exact match for {a.query} and {b.product_title}.",
+                    "bindings": esci_bindings,
+                },
+                {
+                    "task_id": "esci_substitute",
+                    "dataset": "esci",
+                    "path": str(p_esci_s),
+                    "sha256": file_hash(p_esci_s),
+                    "op": "join",
+                    "shared_alias": "a",
+                    "predicate": "Substitute for {a.query} and {b.product_title}.",
+                    "bindings": esci_bindings,
+                },
+                {
+                    "task_id": "ag_business",
+                    "dataset": "ag_news",
+                    "path": str(p_ag),
+                    "sha256": file_hash(p_ag),
+                    "op": "filter",
+                    "predicate": "Business news {a.title} {a.body}.",
+                    "bindings": {"a": {"fields": ["title", "body"]}},
+                },
+            ],
+        },
+        "models": ["tdec_0p8b", "tdec_2b", "tdec_4b", "tdec_9b"],
+        "structures": {"S0": True, "S1": [2], "S2": [2]},
+        "store": tmp_path / "store.sqlite",
+        "snapshot": tmp_path / "fdir" / "snapshot",
+    }
+
+    gpu = MultiTierSimulated()
+    acq_run(cfg, "collect", executor=gpu)
+    acq_run(cfg, "freeze")
+
+    # Write CPU-only feature parquets (without paid bge_m3_cos) & bucket_definitions.json in fdir.
+    fdir = tmp_path / "fdir"
+    (fdir / "features").mkdir(parents=True, exist_ok=True)
+    for tid in ("esci_exact", "esci_substitute", "ag_business"):
+        feat_rows = [
+            {
+                "candidate_id": f"{sp}_{i}",
+                "split": sp,
+                "source_candidate_key": f"q{i}::p{i}",
+                "bm25": 0.1 if i % 2 == 0 else 0.9,
+                "keyword_overlap": 0.2 * i,
+                "total_char_len": 100.0,
+                "constraint_cnt": 1.0,
+                "tfidf_cos": 0.3,
+            }
+            for sp in ("cal", "test")
+            for i in range(4)
+        ]
+        pq.write_table(pa.Table.from_pylist(feat_rows), fdir / "features" / f"{tid}.parquet")
+    (fdir / "bucket_definitions.json").write_text(
+        json.dumps({
+            "esci_exact": {
+                "bm25__quantile__k2": {
+                    "kind": "1d",
+                    "feat_name": "bm25",
+                    "variant": "quantile",
+                    "has_zero_bucket": False,
+                    "edges": [0.5],
+                }
+            }
+        })
+    )
+
+    td = load_task("esci_exact", "test", snapshot_dir=cfg["snapshot"])
+    assert td.op == "join"
+    assert len(td.endpoints) == 4
+    # Under single::all on test, qA=(test_0,test_1) and qB=(test_2,test_3) form 2 non-singleton groups
+    # despite identical query text, while under bm25__quantile__k2 each (qid, bucket) is a singleton!
+    ref = ReferenceProtocol()
+    cat_in = api.catalog_for("esci_exact", reference=ref, snapshot=cfg["snapshot"], cache_dir=tmp_path / "cats")
+    assert len(cat_in.sources) == 1 and cat_in.sources[0].endswith(":esci_exact:cal")
+
+    # Leave-source-out for esci_exact must exclude BOTH esci_exact AND esci_substitute, leaving only ag_business!
+    cat_lso = api.catalog_for(
+        "esci_exact",
+        reference=ref,
+        snapshot=cfg["snapshot"],
+        leave_source_out=True,
+        cache_dir=tmp_path / "cats",
+    )
+    assert len(cat_lso.sources) == 1 and cat_lso.sources[0].endswith(":ag_business:cal")
+    assert cat_lso.notes["transfer"] is True
+
+    # Verify multi-scheme isolation in Engine._index_groups:
+    be, cm = api.make_backend({"kind": "replay"}, td)
+    eng = Engine(
+        QueryContract(op="join"),
+        cat_in,
+        td.bundle,
+        be,
+        policy=OptimizerPolicy(),
+        mechanisms=Mechanisms(groups=(("S1", 2), ("S2", 2))),
+        cost_model=cm,
+        vault=td.vault,
+        bucket_specs=td.bucket_specs,
+    )
+    assert len(eng.group_index.get(("all", "S1", "tdec_0p8b", 2), [])) == 2
+    sch_bm25 = next(
+        s for s in schemes_from_specs(td.bucket_specs, ("single", "bm25__quantile__k2")) if s.name == "bm25__quantile__k2"
+    )
+    eng.set_partition(sch_bm25, sch_bm25.assign([c.candidate_id for c in td.bundle.candidates], eng.proxy_values("bm25")))
+    # Singletons in bm25 must NOT borrow single::all groups!
+    assert sum(len(v) for v in eng.group_index.values()) == 0
+
+
+def test_main4_cpu_lexical_features_and_cal_only_bucketing():
+    import importlib.util
+    from pathlib import Path
+
+    feat_path = Path(__file__).resolve().parents[2] / "experiments/main4/dataset-construction/features.py"
+    spec = importlib.util.spec_from_file_location("main4_features_test", feat_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    rows = []
+    for sp in ("cal", "test"):
+        for i in range(120):
+            txt = f"business market stock profit {i % 5}" if i % 2 == 0 else f"sports soccer match {i}"
+            rows.append({
+                "candidate_id": f"{sp}_{i}",
+                "split": sp,
+                "source_candidate_key": f"{sp}_{i}",
+                "inputs": {"a": {"title": f"headline {i}", "body": txt}},
+            })
+    feats = mod.compute_free_features("ag_business", rows)
+    assert len(feats) == 240
+    assert feats[0]["bm25"] > feats[1]["bm25"]
+    assert 0.0 <= feats[0]["tfidf_cos"] <= 1.0 + 1e-9
+    specs = mod.fit_task_bucket_specs(feats, {r["candidate_id"]: r["candidate_id"] for r in rows})
+    assert "bm25__zero_bucket_then_quantile__k4" in specs
+    assert specs["bm25__zero_bucket_then_quantile__k4"]["has_zero_bucket"] is True
+
+    # Split-isolation invariant: replacing the entire `test` corpus must not alter `cal` features or cutpoints!
+    cal_only = [r for r in rows if r["split"] == "cal"]
+    altered_test = [
+        {
+            "candidate_id": f"test_{i}",
+            "split": "test",
+            "source_candidate_key": f"test_{i}",
+            "inputs": {"a": {"title": "business market", "body": "business stock profit financial trade"}},
+        }
+        for i in range(500)
+    ]
+    feats_alt = mod.compute_free_features("ag_business", cal_only + altered_test)
+    cal_feats_orig = [r for r in feats if r["split"] == "cal"]
+    cal_feats_alt = [r for r in feats_alt if r["split"] == "cal"]
+    assert cal_feats_orig == cal_feats_alt
+    specs_alt = mod.fit_task_bucket_specs(
+        feats_alt,
+        {r["candidate_id"]: r["candidate_id"] for r in (cal_only + altered_test)},
+    )
+    assert specs == specs_alt
+
+    # Verify normalized PMID overlap check handles 'biodex_pmid_' prefixes and rejects non-numeric IDs.
+    build_path = Path(__file__).resolve().parents[2] / "experiments/main4/dataset-construction/build_workload_a.py"
+    bspec = importlib.util.spec_from_file_location("main4_builder_test", build_path)
+    bmod = importlib.util.module_from_spec(bspec)
+    bspec.loader.exec_module(bmod)
+    assert bmod._normalize_pmid("biodex_pmid_33776015") == "33776015"
+    assert bmod._normalize_pmid("33776015") == "33776015"
+    with pytest.raises(ValueError, match="numeric PMID"):
+        bmod._normalize_pmid("not_a_pmid")
+
+
+def test_main4_frozen_configs_and_isolated_eval_labels(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from eval.v2_eval import gold_labels
+    from experiments.main4.validate_configs import validate_all
+
+    summary = validate_all(check_local_manifest=False)
+    assert summary["status"] == "frozen"
+    assert summary["n_tasks"] == 27 and summary["n_sources"] == 12
+    assert summary["arm_counts"]["total_distinct_arms"] == 42
+
+    # Verify eval.v2_eval.gold_labels discovers eval_labels/{task}.parquet next to a Main 4 snapshot
+    wdir = tmp_path / "workload-a-v1"
+    (wdir / "snapshot").mkdir(parents=True)
+    (wdir / "eval_labels").mkdir(parents=True)
+    pq.write_table(
+        pa.Table.from_pylist([
+            {"candidate_id": "ag_0", "split": "test", "label": 1},
+            {"candidate_id": "ag_1", "split": "test", "label": 0},
+            {"candidate_id": "ag_cal", "split": "cal", "label": 1},
+        ]),
+        wdir / "eval_labels" / "ag_business.parquet",
+    )
+    assert gold_labels("ag_business", "test", snapshot=wdir / "snapshot") == {"ag_0": 1, "ag_1": 0}

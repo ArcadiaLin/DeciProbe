@@ -328,13 +328,22 @@ class Engine:
         vals = self.proxy_values(feat)
         return sorted(ids, key=lambda c: (-direction * vals.get(c, 0.0), self.perm_pos[c]))
 
+    @staticmethod
+    def _group_scheme(bucket: str) -> str | None:
+        parts = bucket.split("::")
+        return parts[1] if len(parts) >= 2 and parts[1] else None
+
     def _index_groups(self) -> None:
         bucket_of = {c: self.store.items[c].bucket for c in self.cands}
         self.group_index: dict[tuple[str, str, str, int], list[ActionSpec]] = defaultdict(list)
         allowed = {(k, n) for k, n in self.m.groups}
+        present_schemes = {s for a in self.groups_all if (s := self._group_scheme(a.bucket)) is not None}
+        strict_scheme = self.scheme.name in present_schemes or len(present_schemes) > 1
         for a in self.groups_all:
             if (a.kind, a.k) not in allowed or a.tier not in self.tiers or not self.group_unlocked(a):
                 continue
+            if strict_scheme and self._group_scheme(a.bucket) != self.scheme.name:
+                continue  # multi-scheme bundles never reuse another partition's approximate groups
             bs = {bucket_of[c] for c in a.members}
             if len(bs) != 1:
                 continue  # a partition boundary never truncates a frozen group

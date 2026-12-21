@@ -11,7 +11,7 @@ from pathlib import Path
 import yaml
 
 from .common import KINDS, MODELS, PROTOCOL, ROOT, ST, P, digest
-from .custom import Custom
+from .custom import Custom, scoped_s2_template_hash
 from .development import Development
 from .snapshot import Snapshot, publish
 from .store import store
@@ -76,6 +76,10 @@ def settings(cfg):
         )
         for t in tiers
     }
+    templates = {k: ST.structure_template_hash(KINDS[k]) for k in kinds}
+    wver = getattr(source, "witness_version", "original")
+    if wver == "scoped" and "S2" in templates:
+        templates["S2"] = scoped_s2_template_hash()
     meta = {
         "source": spec["name"],
         "inventory": source.identity,
@@ -84,8 +88,10 @@ def settings(cfg):
         "checkpoints": {t: CHECKPOINTS[t] for t in tiers},
         "protocol": PROTOCOL,
         "serving": profile,
-        "templates": {k: ST.structure_template_hash(KINDS[k]) for k in kinds},
+        "templates": templates,
     }
+    if wver != "original":
+        meta["witness_version"] = wver
     return source, meta, tasks, sizes, runtime, batch_size
 
 

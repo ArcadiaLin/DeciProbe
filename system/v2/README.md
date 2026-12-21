@@ -42,8 +42,8 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 
 | 段 | 内容 |
 |---|---|
-| `task`、`split`、`data` | 题目、切分（开发用 `test` = `external-natural-v1`）、付费视图费用。默认 BGE-M3 费用沿用 Main3 冻结口径，未知题目为无穷大（永远不可支付，因而依赖 BGE 分桶的冻结组也不会泄漏） |
-| `catalog` | Catalog 来源快照与切分（默认 `development-v1` 的 `cal`），`leave_task_out: true` 时仅用其余七题特征与各源任务桶边界构建迁移目录（零目标任务信息） |
+| `task`、`split`、`data` | 题目、切分（开发用 `test` = `external-natural-v1`）、可选 `features_dir`（默认自动识别快照同级或父级 `features/` 与 `bucket_definitions.json`，否则回退 E16 目录）、付费视图费用。默认 BGE-M3 费用沿用 Main3 冻结口径（或读取 `features_dir/paid_feature_fees.json`），未知题目为无穷大（永远不可支付，因而依赖 BGE 分桶的冻结组也不会泄漏）。多方案快照按 `task::scheme::bucket` 严格隔离各分区的冻结组，绝不跨方案借用近似组 |
+| `catalog` | Catalog 来源快照、切分（默认 `development-v1` 的 `cal`）与可选 `features_dir`。`leave_task_out: true` 时剔除目标任务；`leave_source_out: true` 时按 27 题注册表（或 `tasks_meta.json`）一并剔除同 `source` 的全部互补谓词与同表连接任务（零目标来源信息） |
 | `query` | `op`、`limit`（`null` 为全额）、`weights`（R_TP、L_FP、L_FN）、`reference`（档位、阈值、协议、并列规则 `tie_rule`）、`budgets`（`part/exec/tune/audit`，数值或 `{mult, tier}`；`total` 为同单位总上限；`units` 声明异构单位，其中 `tune` 支持 `gpu_s` 或 `anchors` 条数限额）、`utility_floor` 或 `epsilon_ref` |
 | `strategy` | `optimizer`、`fixed_tier`、`fixed_lexical`、`band_cascade`、`interleaved_cascade`、`probe_then_freeze` |
 | `mechanisms` | 消融开关，见 §4 |

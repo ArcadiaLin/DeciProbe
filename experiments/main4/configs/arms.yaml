@@ -1,0 +1,348 @@
+# Main 4 冻结策略臂、可部署对照、单因素消融与专题实验清单
+# 所有字段均严格对应 system.v2.api (strategy / mechanisms / params / catalog / query) 合法键，
+# 由 experiments/main4/validate_configs.py 逐臂做静态契约校验。
+
+schema_version: main4-arms-v1
+status: frozen
+
+# =============================================================================
+# 1. 主表在线优化器默认配置（保持 config.py / main4-development.yaml 冻结默认开关）
+# =============================================================================
+main_optimizer:
+  strategy:
+    name: optimizer
+  mechanisms:
+    tiers: [tdec_0p8b, tdec_2b, tdec_4b, tdec_9b]
+    partition: true
+    schemes:
+      - single
+      - bm25__zero_bucket_then_quantile__k4
+      - keyword_overlap__zero_bucket_then_quantile__k4
+    paid_view: null
+    adaptive_init_tier: true
+    init_tier: null
+    exploration: true
+    direction: true
+    groups: [[S1, 4], [S1, 8], [S2, 4], [S2, 8]]
+    upgrades: true
+    cascade_plans: true
+    mu: true
+    rewave: true
+    calibration: true
+    reuse_exec_pairs: true
+    probe_alpha: 0.05
+    struct_exit: true
+    fractional_dispatch: false
+    local_replan: false
+    refill: false
+    cross_plan_retry: false
+  params:
+    seed: 20261211
+    kappa: 8.0
+    kappa_local: 16.0
+    m0_cap: 64
+    m0_floor: 16
+    m0_frac: 0.02
+    reference_w: 32
+    reservation: lock_min
+    max_upgrade_units: 5000
+    probe_min_pairs: 3
+    probes_per_wave: 2
+    exit_min_groups: 3
+    exit_ratio: 1.0
+    optimistic_z: 1.645
+    direction_z: 1.2816
+    single_proxy: bm25
+    anchor_batch: 4
+    reuse_min_pairs: 4
+    max_waves: 100000
+    scan_lookahead: 64
+    group_window: 32
+    coverage_levels: [0.25, 0.5, 0.75, 1.0]
+    pbar_prior_weight: 0.0
+    tail_guard: true
+    tail_z: 1.0
+    batch:
+      adaptive: true
+      fixed: 32
+    valuation:
+      cascade: true
+      conservative_z: 1.0
+      struct_prior_n: 4.0
+      rho_max: 1.0
+      risk_factor_bounds: [0.25, 4.0]
+      lost_upgrade: true
+      quota_mode: mass
+      dp_max_items: 32
+      incremental_quota: false
+      multi_branch: false
+
+# =============================================================================
+# 2. 可部署强对照策略族（共用 Engine 执行、预留、结算与录取；级联阈值仅由 cal 目录拟合）
+# =============================================================================
+deployable_baselines:
+  # 2.1 固定单档（种子均匀置换顺序，有限 K 满额即停）
+  fixed_0p8b:
+    family: fixed_tier
+    strategy: {name: fixed_tier, args: {tier: tdec_0p8b, order: random, w: 32}}
+  fixed_2b:
+    family: fixed_tier
+    strategy: {name: fixed_tier, args: {tier: tdec_2b, order: random, w: 32}}
+  fixed_4b:
+    family: fixed_tier
+    strategy: {name: fixed_tier, args: {tier: tdec_4b, order: random, w: 32}}
+  fixed_9b:
+    family: fixed_tier
+    strategy: {name: fixed_tier, args: {tier: tdec_9b, order: random, w: 32}}
+
+  # 2.2 固定免费词法排序（BM25 降序，有限 K 满额即停）
+  lexical_0p8b:
+    family: fixed_lexical
+    strategy: {name: fixed_lexical, args: {tier: tdec_0p8b, feature: bm25, w: 32}}
+  lexical_2b:
+    family: fixed_lexical
+    strategy: {name: fixed_lexical, args: {tier: tdec_2b, feature: bm25, w: 32}}
+  lexical_4b:
+    family: fixed_lexical
+    strategy: {name: fixed_lexical, args: {tier: tdec_4b, feature: bm25, w: 32}}
+  lexical_9b:
+    family: fixed_lexical
+    strategy: {name: fixed_lexical, args: {tier: tdec_9b, feature: bm25, w: 32}}
+
+  # 2.3 两阶段置信带级联（低档全扫完成后升级置信带；带宽由 cal 目录 fit_band 事前拟合）
+  band_cascade_0p8b_9b_t95:
+    family: band_cascade
+    strategy: {name: band_cascade, args: {low: tdec_0p8b, high: tdec_9b, target: 0.95, order: random, w: 32}}
+  band_cascade_0p8b_9b_lex_t95:
+    family: band_cascade
+    strategy: {name: band_cascade, args: {low: tdec_0p8b, high: tdec_9b, target: 0.95, order: lexical, w: 32}}
+  band_cascade_2b_9b_lex_t95:
+    family: band_cascade
+    strategy: {name: band_cascade, args: {low: tdec_2b, high: tdec_9b, target: 0.95, order: lexical, w: 32}}
+
+  # 2.4 交错扫描与升级级联（紧预算下无需等待低档全扫即可同步升级带内项）
+  interleaved_0p8b_9b_t95:
+    family: interleaved_cascade
+    strategy: {name: interleaved_cascade, args: {low: tdec_0p8b, high: tdec_9b, target: 0.95, order: random, w: 32}}
+  interleaved_0p8b_9b_lex_t95:
+    family: interleaved_cascade
+    strategy: {name: interleaved_cascade, args: {low: tdec_0p8b, high: tdec_9b, target: 0.95, order: lexical, w: 32}}
+
+  # 2.5 付费试探后冻结（前 3 个执行波后冻结各桶计划与 λ）
+  probe_then_freeze_w3:
+    family: probe_then_freeze
+    inherits: main_optimizer
+    strategy: {name: probe_then_freeze, args: {freeze_after_waves: 3}}
+
+# 校准侧预选主对照规则（experimental-workloads.md §5：主对照按校准侧结果预先固定，禁止按 test 挑基线）
+cal_selected_primary_baseline:
+  candidate_pool:
+    - fixed_0p8b
+    - fixed_2b
+    - fixed_4b
+    - fixed_9b
+    - lexical_0p8b
+    - lexical_2b
+    - lexical_4b
+    - lexical_9b
+    - band_cascade_0p8b_9b_t95
+    - band_cascade_0p8b_9b_lex_t95
+    - band_cascade_2b_9b_lex_t95
+    - interleaved_0p8b_9b_t95
+    - interleaved_0p8b_9b_lex_t95
+  selection_split: cal
+  selection_metric: mean_reference_utility_over_5_seeds
+
+# =============================================================================
+# 3. 核心机制单因素消融（均以 main_optimizer 为基底，每次仅关闭或固定一项机制）
+# =============================================================================
+core_ablations:
+  abl_no_partition:
+    inherits: main_optimizer
+    description: "关闭在线分区选择，强制单桶 single"
+    mechanisms: {partition: false}
+  abl_no_direction:
+    inherits: main_optimizer
+    description: "关闭桶内代理方向识别与排序，退回种子随机顺序"
+    mechanisms: {direction: false}
+  abl_no_groups:
+    inherits: main_optimizer
+    description: "关闭全部约简结构（S1/S2），仅保留逐项 S0 与跨档升级"
+    mechanisms: {groups: []}
+  abl_s1_only:
+    inherits: main_optimizer
+    description: "仅启用存在性约简 S1 (k=4,8)"
+    mechanisms: {groups: [[S1, 4], [S1, 8]]}
+  abl_s2_only:
+    inherits: main_optimizer
+    description: "仅启用唯一见证约简 S2 (k=4,8)"
+    mechanisms: {groups: [[S2, 4], [S2, 8]]}
+  abl_no_upgrades:
+    inherits: main_optimizer
+    description: "关闭跨档复核与级联计划"
+    mechanisms: {upgrades: false, cascade_plans: false}
+  abl_no_mu:
+    inherits: main_optimizer
+    description: "在估值中关闭定额替补影子价值 μ（录取仍遵守 K）"
+    mechanisms: {mu: false}
+  abl_no_rewave:
+    inherits: main_optimizer
+    description: "探索选桶后即冻结首个执行波计划，不再逐波重估"
+    mechanisms: {rewave: false}
+  abl_fixed_init_0p8b:
+    inherits: main_optimizer
+    description: "关闭自适应初始探索选档，固定使用 0.8B 探索"
+    mechanisms: {adaptive_init_tier: false, init_tier: tdec_0p8b}
+  abl_no_calibration:
+    inherits: main_optimizer
+    description: "关闭在线局部 MAP 校准（仅用冻结全局 Platt）"
+    mechanisms: {calibration: false}
+  abl_no_probe:
+    inherits: main_optimizer
+    description: "关闭额外付费配对结构试探（probe_alpha = 0）"
+    mechanisms: {probe_alpha: 0.0}
+  abl_fixed_batch_w32:
+    inherits: main_optimizer
+    description: "关闭自适应波次批量，固定批量 32"
+    params: {batch: {adaptive: false, fixed: 32}}
+  abl_no_tail_guard:
+    inherits: main_optimizer
+    description: "关闭尾波成本风险护栏"
+    params: {tail_guard: false}
+
+# =============================================================================
+# 4. V2 扩展估值与离散派发机制消融（系统描述 §3.1.1 / §3.4 / §4.3.1 / §4.4）
+# =============================================================================
+v2_extension_ablations:
+  ext_incremental_quota:
+    inherits: main_optimizer
+    description: "开启 MassIndex 线段树增量维护（检验与全量试算逐波等价及大表 CPU 加速比）"
+    params:
+      valuation: {incremental_quota: true}
+  ext_quota_auto:
+    inherits: main_optimizer
+    description: "开启定额槽位竞争自动触发截断泊松二项 DP（quota_mode=auto, dp_max_items=32）"
+    params:
+      valuation: {quota_mode: auto, dp_max_items: 32, incremental_quota: true}
+  ext_multi_branch:
+    inherits: main_optimizer
+    description: "开启基于 cal 12 区间冻结转移频率的中档有噪复核多分支估值"
+    params:
+      valuation: {multi_branch: true}
+  ext_quota_auto_multi_branch:
+    inherits: main_optimizer
+    description: "同时开启定额独立分布精算（quota_mode=auto）与多分支复核估值"
+    params:
+      valuation: {quota_mode: auto, dp_max_items: 32, incremental_quota: true, multi_branch: true}
+  ext_fractional_dispatch:
+    inherits: main_optimizer
+    description: "开启分数切点工作量比例兑现（fractional_dispatch=true）"
+    mechanisms: {fractional_dispatch: true}
+  ext_local_replan:
+    inherits: main_optimizer
+    description: "开启预算缩水/不可行单元触发的波内单次局部前沿重求解"
+    mechanisms: {local_replan: true}
+  ext_tail_replan_full:
+    inherits: main_optimizer
+    description: "同时开启局部重求解、裁剪后单遍受限补充与不可支付跨计划合批竞争（配对测 drift=1.0/1.15/1.25）"
+    mechanisms: {local_replan: true, refill: true, cross_plan_retry: true}
+
+# =============================================================================
+# 5. 目录迁移、多账本预算池、效用下限与冻结后发证专题配置
+# =============================================================================
+regime_studies:
+  mig_leave_source_out:
+    inherits: main_optimizer
+    description: "跨来源迁移目录：按 source 留一剔除目标来源全部任务及互补谓词"
+    catalog: {leave_source_out: true}
+
+  reg_paid_view_bge_part:
+    inherits: main_optimizer
+    description: "付费语义视图扩展（在具备冻结 BGE-M3 费用账本的 11 题上启用样本先付、全表后补）"
+    eligible_tasks:
+      - biodex_reaction
+      - esci_exact
+      - esci_substitute
+      - esci_complement
+      - esci_irrelevant
+      - fever_supports
+      - fever_refutes
+      - movie_negative
+      - movie_positive
+      - enron_entity
+      - enron_pipeline
+    mechanisms: {paid_view: bge_m3_cos__quantile__k4}
+    query_overrides:
+      budgets:
+        part: {mult: 0.15, tier: tdec_0p8b}
+
+  reg_total_pool_tune_5pct:
+    inherits: main_optimizer
+    description: "同单位总预算池内预留 5% 调优份额（未使用余额按规则退回执行，与 tune_share=0 等总额对照）"
+    budget_template:
+      mode: shared_total
+      tune_share: 0.05
+      part: 0.0
+      audit: 0.0
+
+  reg_extra_anchor_cap_8:
+    inherits: main_optimizer
+    description: "独立锚点条数限额额外采购（最多 8 个分层参考锚点，与固定总额结果分表报告）"
+    query_overrides:
+      budgets:
+        tune: 8
+        units: {part: gpu_s, exec: gpu_s, tune: anchors, audit: gpu_s}
+
+  reg_cost_min_epsilon_ref:
+    inherits: main_optimizer
+    description: "纯相对参照容限模式（exec=inf，最小化达标期望成本）"
+    epsilon_ref_grid: [1.0, 2.0, 5.0]
+    budget_mults: [null]
+
+  reg_joint_budget_and_epsilon_ref:
+    inherits: main_optimizer
+    description: "预算上限与相对参照容限双约束模式（分离预测可达性与实际达标率）"
+    epsilon_ref_grid: [2.0, 5.0]
+    budget_mults: [0.60, 1.00, 2.00]
+
+  reg_post_freeze_certification:
+    inherits: main_optimizer
+    description: "有限定额（K ∈ {10, 100}）结果冻结后选择性发证（验证返回集零改动）"
+    limits: [10, 100]
+    query_overrides:
+      budgets:
+        audit: {mult: 0.10, tier: tdec_0p8b}
+    certification: {epsilon: 0.10, delta: 0.05, seed: 3101}
+
+# =============================================================================
+# 6. 事后优化空间诊断层级（paper/method-narrative-draft.md §5.1，仅作诊断上界）
+# =============================================================================
+hindsight_diagnostics:
+  U_0:
+    arm: fixed_0p8b
+    description: "预设单档逐项起点（0.8B 固定批量 32）"
+  U_S:
+    pool:
+      - fixed_0p8b
+      - fixed_2b
+      - fixed_4b
+      - fixed_9b
+      - lexical_0p8b
+      - lexical_2b
+      - lexical_4b
+      - lexical_9b
+      - band_cascade_0p8b_9b_t95
+      - band_cascade_0p8b_9b_lex_t95
+      - band_cascade_2b_9b_lex_t95
+      - interleaved_0p8b_9b_t95
+      - interleaved_0p8b_9b_lex_t95
+    rule: "在相同 (task, budget, limit, objective) 格内，先对每套静态计划跨 5 种子取均值，再事后取最大值"
+  U_P:
+    schemes:
+      - single
+      - bm25__zero_bucket_then_quantile__k4
+      - keyword_overlap__zero_bucket_then_quantile__k4
+    rule: "各桶共享全查询预算与整数 K 名额、按实际子批计价并在全域统一重录取，先跨 5 种子取均值再在受限分区静态组合空间内取最优；严禁独立拼接各桶返回集"
+  U_A:
+    arm: main_optimizer
+    description: "仅凭可见特征与已付费证据逐波执行的在线优化器"

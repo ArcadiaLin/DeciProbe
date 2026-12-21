@@ -1,0 +1,209 @@
+# Main 4 正式实验冻结协议（System V2 主实验矩阵、统计口径与采集规范）
+# 依据：paper/优化器系统描述.md、paper/method-narrative-draft.md (§5)、
+#       docs/designs/experimental-workloads.md (§1–§5) 与 AGENTS.md。
+# 状态：frozen（正式运行前已锁定候选域、指令版本、预算网格、对照族、种子与统计聚合规则；
+#       严禁在查看测试集运行结果后修改主指标、阈值、种子、任务清单或默认开关）。
+
+schema_version: main4-protocol-v1
+status: frozen
+frozen_date: "2026-12-21"
+
+# 1. 安全与数据隔离红线（由 system.v2.data.guard_sealed 与 eval.v2_eval 强制检查）
+isolation_guards:
+  system_never_imports_eval: true
+  exclude_semceb_from_external: true
+  forbidden_sealed_tokens:
+    - sealed_fresh_holdout
+    - frozen_splits.json
+    - old_V
+  require_clean_context: true          # 正式主负载要求 0 超窗且 100% 参考档有效覆盖
+  forbid_cross_task_label_inference: true  # 同源互补谓词（如 ESCI E/S/C/I、Movie 同向/反向）逐题独立执行
+
+# 2. 数据集、快照与特征绑定
+workloads:
+  workload_a:
+    description: "主负载 A：12 个外部来源、27 个谓词（15 过滤 + 10 两表连接 + 2 影评自连接）"
+    builder: experiments/main4/dataset-construction/build_workload_a.py
+    sources_lock: experiments/main4/dataset-construction/sources.json
+    sources_lock_sha256: f0734d1313dcf4ffed0c97bf92bc0629d255a0c120667479bd688db0b78372f9
+    instructions_yaml: docs/designs/workload-instructions.yaml
+    workload_dir: runs/main4/workload-a-v1
+    acquisition_config: runs/main4/workload-a-v1/acquisition.yaml
+    inventory_sha256: b2bbcc8ef89a4391dcedfdc7c5d11b6746aa8d011a67f008102d7c702110d6d4
+    snapshot: runs/main4/workload-a-v1/snapshot
+    features_dir: runs/main4/workload-a-v1
+    eval_labels_dir: runs/main4/workload-a-v1/eval_labels
+    n_sources: 12
+    n_tasks: 27
+    total_cal_candidates: 193177
+    total_test_candidates: 225625
+    max_verified_prompt_tokens: 18612
+    context_limit: 32768
+    tasks:
+      # cohort: reuse (历史八题，统一升级至新协议与事前上下文准入)
+      - {id: movie_positive,   source: movie,         cohort: reuse,         op: filter, predicate_version: profile}
+      - {id: movie_negative,   source: movie,         cohort: reuse,         op: filter, predicate_version: profile}
+      - {id: fever_supports,   source: fever,         cohort: reuse,         op: filter, predicate_version: profile}
+      - {id: fever_refutes,    source: fever,         cohort: reuse,         op: filter, predicate_version: profile}
+      - {id: enron_entity,     source: enron,         cohort: reuse,         op: filter, predicate_version: proposed}
+      - {id: enron_pipeline,   source: enron,         cohort: reuse,         op: filter, predicate_version: proposed}
+      - {id: esci_exact,       source: esci,          cohort: reuse,         op: join,   predicate_version: profile}
+      - {id: biodex_reaction,  source: biodex,        cohort: reuse,         op: join,   predicate_version: proposed}
+      # cohort: new_predicate (同源新增五道谓词)
+      - {id: movie_same,       source: movie,         cohort: new_predicate, op: join,   predicate_version: profile}
+      - {id: movie_opposite,   source: movie,         cohort: new_predicate, op: join,   predicate_version: profile}
+      - {id: esci_substitute,  source: esci,          cohort: new_predicate, op: join,   predicate_version: profile}
+      - {id: esci_complement,  source: esci,          cohort: new_predicate, op: join,   predicate_version: profile}
+      - {id: esci_irrelevant,  source: esci,          cohort: new_predicate, op: join,   predicate_version: profile}
+      # cohort: new_source (新增七个来源十四道查询)
+      - {id: ag_business,      source: ag_news,       cohort: new_source,    op: filter, predicate_version: profile}
+      - {id: go_gratitude,     source: goemotions,    cohort: new_source,    op: filter, predicate_version: profile}
+      - {id: go_grief,         source: goemotions,    cohort: new_source,    op: filter, predicate_version: profile}
+      - {id: go_emotion,       source: goemotions,    cohort: new_source,    op: join,   predicate_version: proposed}
+      - {id: bank_intent,      source: banking77,     cohort: new_source,    op: join,   predicate_version: profile}
+      - {id: eurlex_topic,     source: multi_eurlex,  cohort: new_source,    op: join,   predicate_version: profile}
+      - {id: dblp_scholar,     source: dblp_scholar,  cohort: new_source,    op: join,   predicate_version: proposed}
+      - {id: amazon_google,    source: amazon_google, cohort: new_source,    op: join,   predicate_version: proposed}
+      - {id: eurlex_100159,    source: multi_eurlex,  cohort: new_source,    op: filter, predicate_version: profile}
+      - {id: eurlex_100148,    source: multi_eurlex,  cohort: new_source,    op: filter, predicate_version: profile}
+      - {id: eurlex_100147,    source: multi_eurlex,  cohort: new_source,    op: filter, predicate_version: profile}
+      - {id: eurlex_100156,    source: multi_eurlex,  cohort: new_source,    op: filter, predicate_version: profile}
+      - {id: pqa_yes,          source: pubmedqa,      cohort: new_source,    op: filter, predicate_version: proposed}
+      - {id: pqa_maybe,        source: pubmedqa,      cohort: new_source,    op: filter, predicate_version: proposed}
+    sembench_official_queries:
+      # SemBench Movie 官方口径子表（experimental-workloads.md §1.1），与 27 题统一网格并行单列外部 F1
+      Q5: {task_id: movie_same,     limit: 10}
+      Q6: {task_id: movie_opposite, limit: 10}
+      Q7: {task_id: movie_opposite, limit: null}
+    special_reporting_flags:
+      partial_vocabulary_supervision_tasks: [biodex_reaction]  # 单列含该题与剔除该题的主表汇总
+
+  historical_ext8_regression:
+    description: "历史快照配对回归基线（保持旧指令与旧快照不变，仅用于纵向核对，不并入 A 主表票数）"
+    test_snapshot: runs/acquisition/external-natural-v1
+    cal_snapshot: runs/acquisition/development-v1
+    features_dir: runs/e16-bucket-criteria/active_e02_semceb
+    require_clean_context: false
+
+  workload_b_controlled:
+    description: "受控负载 B：分离物理共享成本、稀疏率/组内聚集度、分区信息与名额效应（不计入 A 票数）"
+    reused_snapshots:
+      controlled_sparse: runs/acquisition/controlled-sparse-v1
+      selectivity_sweep: runs/acquisition/selectivity-sweep-v1
+    paired_axes:
+      - sparsity_and_clustering     # R4a 分散 vs R4b 聚集
+      - shared_direction_swap       # 双向扇出配对交换共享侧，保持左右语义绑定
+      - partition_permutation_null  # 词法代理分数按预设种子置换作负对照
+      - tier_and_quota_interaction  # 全额 vs 固定整数名额下分别开关 upgrades / mu / groups
+
+  workload_c_scaling:
+    description: "规模负载 C：嵌套前缀规模曲线与约 5k 等规模横比（不计入 A 票数）"
+    nested_curves:
+      ag_business:     {sizes: [1000, 5000, 10000, 25000, 50000, 100000], unit: rows, disjoint_from_cal: true}
+      esci_exact:      {sizes: [1000, 5000, 10000, 25000, 50000, 100000], unit: pairs_by_whole_query}
+      biodex_reaction: {articles: [50, 125, 250, 500], reactions: 100, unit: pmid_context_admitted}
+    equal_scale_slice:
+      target_candidates: 5000
+      sampling_rule: whole_split_unit_shared_prefix
+
+# 3. 模型池、读出协议与统一参考契约
+model_pool:
+  tiers: [tdec_0p8b, tdec_2b, tdec_4b, tdec_9b]
+  protocol: D2_famB_g5
+  label_profile: oss-new256-ascii-v1
+  witness_version: scoped
+  reference:
+    tier: tdec_9b
+    threshold: 0.5
+    tie_rule: ge
+    protocol: D2_famB_g5
+
+# 4. 查询契约主网格与敏感性子表
+query_grid:
+  budget_multipliers:
+    # 基准：同候选域、固定批量 w=32 的 tdec_0p8b 逐项全扫卡秒 = 1.00x
+    primary_6: [0.15, 0.30, 0.60, 1.00, 2.00, 3.50]
+    tight_3:   [0.15, 0.30, 0.60]
+    ample_3:   [1.00, 2.00, 3.50]
+  budget_tier_basis: tdec_0p8b
+  budget_reference_w: 32
+  default_auxiliary_budgets:
+    part: 0.0
+    tune: 0.0
+    audit: 0.0
+    units: {part: gpu_s, exec: gpu_s, tune: gpu_s, audit: gpu_s}
+
+  limits:
+    primary_3: [null, 10, 100]   # null = 全额 (exhaustive)；10 = LIMIT 10；100 = LIMIT 100
+
+  objectives:
+    # 沿用 Main3 冻结四组效用权重（experiments/main3/development.yaml）
+    primary: U_bal
+    definitions:
+      U_bal: {r_tp: 1.0, l_fp: 1.0, l_fn: 1.0}
+      U_hp:  {r_tp: 1.0, l_fp: 5.0, l_fn: 1.0}
+      U_hr:  {r_tp: 1.0, l_fp: 1.0, l_fn: 5.0}
+      U_htp: {r_tp: 3.0, l_fp: 1.0, l_fn: 1.0}
+
+  seeds:
+    # 沿用 Main3 冻结五执行种子与十发证种子，先在格内配对平均种子，再按来源聚簇汇总
+    execution_seeds: [20261211, 20261212, 20261213, 20261214, 20261215]
+    audit_seeds: [3101, 3102, 3103, 3104, 3105, 3106, 3107, 3108, 3109, 3110]
+    bootstrap_seed: 20261213
+    bootstrap_replicates: 1000
+
+# 5. 计费后端与实机核验协议
+backends:
+  primary_wave_surface:
+    kind: wave_surface
+    surface: runs/calibration/hardware-cost-surface-v1
+    reference_w: 32
+    drift: 1.0
+    empirical_residuals: false
+    noise_seed: 0
+  static_replay_diagnostic:
+    kind: replay
+  drift_stress_1p15:
+    kind: wave_surface
+    surface: runs/calibration/hardware-cost-surface-v1
+    reference_w: 32
+    drift: 1.15
+    empirical_residuals: true
+    noise_seed: 20261221
+  drift_stress_1p25:
+    kind: wave_surface
+    surface: runs/calibration/hardware-cost-surface-v1
+    reference_w: 32
+    drift: 1.25
+    empirical_residuals: true
+    noise_seed: 20261221
+  live_gpu_verification:
+    kind: local_dm
+    surface: runs/calibration/hardware-cost-surface-v1
+    reference_w: 32
+    concurrency: 32
+    require_exclusive_idle_gpu: true
+    cleanup_and_verify_nvidia_smi: true
+
+# 6. 统计汇总、强制审计与报告协议（experimental-workloads.md §5）
+evaluation_and_statistics:
+  mandatory_trace_audit: system.v2.audit.audit_result  # 每条运行轨迹必须 100% 通过独立审计
+  dual_targets:
+    primary_fidelity_target: reference_9b_pointwise    # 相对统一 9B 参考协议的配对效用差（主优化目标）
+    external_quality_target: source_external_labels    # 相对外部来源标签的效用、F1、精确率与召回率（独立报告）
+  normalization_denominator: "M_target = min(K, M_star)"  # 零供给任务单列原始效用、误报与成本
+  primary_aggregation:
+    name: source_equal_macro_D
+    rule: "格内 5 种子先配对取均值 -> 同来源正供给谓词取均值 -> 跨正供给来源等权平均"
+  secondary_aggregations:
+    - nine_cell_length_x_selectivity_macro   # 3 长度带 (<200, 200..600, >=600) x 3 选择率带 (<10%, 10%..30%, >=30%)
+    - task_equal_macro                       # 27 题等权
+    - candidate_weighted_micro               # 按候选量汇总
+    - cohort_subtables                       # reuse (8) / new_predicate (5) / new_source (14)
+    - operator_subtables                     # filter (15) / two_table_join (10) / self_join (2)
+    - without_biodex_sensitivity             # 剔除词表部分监督题 BioDEX
+    - merged_deepmatcher_source_sensitivity  # 合并 dblp_scholar 与 amazon_google 为单一来源族
+  inference:
+    resampling_unit: source_cluster          # 同源正反谓词、多任务、规模与全部种子作为同一聚簇整体重采样
+    multiple_testing: benjamini_hochberg_fdr
+    keep_all_failures_and_overruns: true     # 严禁用成功交集替代全体；无可行计划、违约与未履约核验全量入表

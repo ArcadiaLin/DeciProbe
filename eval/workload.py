@@ -14,6 +14,7 @@ Implements the pre-sampling, label-blind input-length admission rule documented 
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -24,7 +25,7 @@ from pathlib import Path
 
 import yaml
 
-from system.layer2.acquisition.common import MODELS
+from system.layer2.acquisition.common import MODELS, P, file_hash
 from system.layer2.acquisition.custom import Custom
 from system.layer2.acquisition.live import Encoder
 from system.v2.data import guard_sealed
@@ -109,13 +110,16 @@ class ContextAdmissionResult:
 
 @lru_cache(maxsize=2)
 def _load_hf_tokenizer(model_path: str):
+    # Prevent Rust tokenizers / Rayon from saturating all logical cores on multi-socket servers.
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    os.environ.setdefault("RAYON_NUM_THREADS", "2")
     from transformers import AutoTokenizer
 
     return AutoTokenizer.from_pretrained(model_path, local_files_only=True)
 
 
 def make_token_counter(model_path: str | Path = DEFAULT_TOKENIZER_PATH) -> Callable[[str], int]:
-    """Build a single-string token counter using the local T-Decision-1 New256 tokenizer."""
+    """Build a single-string token counter (with `.batch_count`) using local T-Decision-1 New256."""
     tok = _load_hf_tokenizer(str(model_path))
 
     def count_one(text: str) -> int:
@@ -123,6 +127,20 @@ def make_token_counter(model_path: str | Path = DEFAULT_TOKENIZER_PATH) -> Calla
             return 0
         return len(tok.encode(text, add_special_tokens=False))
 
+    def batch_count(texts: Sequence[str], chunk_size: int = 1024) -> list[int]:
+        out: list[int] = []
+        for i in range(0, len(texts), chunk_size):
+            batch = list(texts[i : i + chunk_size])
+            non_empty_idx = [j for j, s in enumerate(batch) if s]
+            lens = [0] * len(batch)
+            if non_empty_idx:
+                ids_list = tok([batch[j] for j in non_empty_idx], add_special_tokens=False)["input_ids"]
+                for j, ids in zip(non_empty_idx, ids_list, strict=True):
+                    lens[j] = len(ids)
+            out.extend(lens)
+        return out
+
+    count_one.batch_count = batch_count  # type: ignore[attr-defined]
     return count_one
 
 
@@ -135,44 +153,211 @@ def _task_spec(task_id):
     return {**spec, "member_alias": registry["inputs"][spec["op"]]["member_alias"]}
 
 
-def validate_workload_context(cfg, *, rule=DEFAULT_CONTEXT_ADMISSION) -> dict:
+_PROMPT_HEAD = "Decide using the state below. Return only the label of the best option.\nState:\n"
+
+
+def _flush_state_batch(
+    tok,
+    pending_states: list[str],
+    pending_heads: list[str],
+    state_cache: dict[str, int],
+) -> None:
+    if not pending_heads:
+        return
+    all_ids = tok(pending_heads, add_special_tokens=False)["input_ids"]
+    for st, ids in zip(pending_states, all_ids, strict=True):
+        state_cache[st] = len(ids)
+    pending_states.clear()
+    pending_heads.clear()
+
+
+def _fast_batch_encoder_setup(encoders: Mapping[str, object], root: Path):
+    """If all tiers use verified real T-Decision-1 tokenizers with identical BPE & wrapper,
+    return (tokenizer, prefix, suffix) for deduplicated batched length checks; else None."""
+    if not encoders or not all(hasattr(e, "tokenizer") and hasattr(e, "ids") for e in encoders.values()):
+        return None
+    sentinel = "__V2_CONTEXT_SENTINEL_7f9a2b__"
+    wrappers = set()
+    bpe_hashes = set()
+    for tier, enc in encoders.items():
+        mpath = root / ("T-Decision-1-" + MODELS[tier])
+        tjson = mpath / "tokenizer.json"
+        if not tjson.exists():
+            return None
+        bpe_hashes.add(file_hash(tjson))
+        rendered = enc.tokenizer.apply_chat_template(
+            [{"role": "user", "content": sentinel}],
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+        if rendered.count(sentinel) != 1:
+            return None
+        wrappers.add(tuple(rendered.split(sentinel)))
+    if len(bpe_hashes) != 1 or len(wrappers) != 1:
+        return None
+    first_tok = next(iter(encoders.values())).tokenizer
+    pre, suf = next(iter(wrappers))
+    return first_tok, pre, suf
+
+
+def validate_workload_context(cfg, *, rule=DEFAULT_CONTEXT_ADMISSION, batch_size: int = 256) -> dict:
     """Check a proposed custom dataset offline, without a store, model calls or outputs."""
     dataset = cfg["dataset"]
     if dataset["name"] != "custom" or "S0" not in cfg["structures"] or not cfg["models"]:
         raise ValueError("expected a projected custom dataset with S0 and model tiers")
-    guard_sealed(dataset["path"])
-    spec = _task_spec(dataset["task_id"])
-    fields = {a: list(b["fields"]) for a, b in dataset["bindings"].items()}
-    for names in fields.values():
-        _guard_field_names(names)
-    if spec is not None and (
-        dataset["op"] != spec["op"] or dataset.get("shared_alias") != spec.get("shared_alias")
-        or fields != {a: b["fields"] for a, b in spec["bindings"].items()}
-    ):
-        raise ValueError("dataset does not match task input bindings")
     source = Custom(dataset)
+    task_ids = list(cfg.get("tasks") or source.tasks)
+    for tid in task_ids:
+        tspec = source.tasks[tid]
+        guard_sealed(tspec["path"])
+        spec = _task_spec(tid)
+        fields = {a: list(b["fields"]) for a, b in tspec["bindings"].items()}
+        for names in fields.values():
+            _guard_field_names(names)
+        if spec is not None and (
+            tspec["op"] != spec["op"]
+            or tspec.get("shared_alias") != spec.get("shared_alias")
+            or fields != {a: b["fields"] for a, b in spec["bindings"].items()}
+        ):
+            raise ValueError("dataset does not match task input bindings")
     kinds = cfg["structures"]
     sizes = kinds.get("S1", kinds.get("S2", []))
     if any(k < 2 or k > rule.max_group_size for k in sizes) or kinds.get("S2", sizes) != sizes:
         raise ValueError("incompatible group sizes")
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    os.environ.setdefault("RAYON_NUM_THREADS", "2")
     root = Path(cfg.get("runtime", {}).get("model_root", DEFAULT_TOKENIZER_PATH.parent))
     encoders = {t: Encoder(root / ("T-Decision-1-" + MODELS[t])) for t in cfg["models"]}
+    fast = _fast_batch_encoder_setup(encoders, root)
+    n_tiers = len(encoders)
     checked, peak = 0, 0
-    for r in source.requests(dataset["task_id"], kinds, sizes):
-        if r.singleton:
-            continue
-        for tier, encoder in encoders.items():
-            try:
-                n = len(encoder.encode((r, r.identity, None)).input_ids)
-                if n >= rule.context_limit:
-                    raise ValueError("input overflow")
-            except ValueError as exc:
-                raise ValueError(f"dataset preflight failed for {tier} {r.kind} {r.members}: {exc}") from exc
-            checked += 1
-            peak = max(peak, n)
+    by_task: dict[str, dict] = {}
+    state_cache: dict[str, int] = {}
+    tail_cache: dict[tuple[str, tuple[str, ...]], int] = {}
+
+    for tid in task_ids:
+        t_checked, t_peak = 0, 0
+        kind_tok_hist: dict[tuple[str, int], int] = defaultdict(int)
+        if fast is None:
+            for r in source.requests(tid, kinds, sizes):
+                if r.singleton:
+                    continue
+                last_n = 0
+                for tier, encoder in encoders.items():
+                    try:
+                        n = len(encoder.encode((r, r.identity, None)).input_ids)
+                        if n >= rule.context_limit:
+                            raise ValueError("input overflow")
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"dataset preflight failed for {tier} {r.kind} {r.members}: {exc}"
+                        ) from exc
+                    last_n = n
+                    t_checked += 1
+                    t_peak = max(t_peak, n)
+                kind_tok_hist[r.kind, last_n] += 1
+        else:
+            tok, pre, suf = fast
+            first_tier = next(iter(encoders))
+            verified_opt_counts: set[int] = set()
+            pending_states: list[str] = []
+            pending_state_set: set[str] = set()
+            pending_heads: list[str] = []
+            pending_reqs: list[tuple[str, tuple[str, ...], str, int]] = []
+
+            def settle_pending(
+                _tok=tok,
+                _p_states=pending_states,
+                _p_set=pending_state_set,
+                _p_heads=pending_heads,
+                _p_reqs=pending_reqs,
+                _first_tier=first_tier,
+                _hist=kind_tok_hist,
+            ) -> tuple[int, int]:
+                _flush_state_batch(_tok, _p_states, _p_heads, state_cache)
+                _p_set.clear()
+                c_add, b_peak = 0, 0
+                for r_kind, r_members, st_key, tail_len in _p_reqs:
+                    n = state_cache[st_key] + tail_len
+                    if n >= rule.context_limit:
+                        raise ValueError(
+                            f"dataset preflight failed for {_first_tier} {r_kind} {r_members}: input overflow"
+                        )
+                    _hist[r_kind, n] += 1
+                    c_add += n_tiers
+                    b_peak = max(b_peak, n)
+                _p_reqs.clear()
+                return c_add, b_peak
+
+            for r in source.requests(tid, kinds, sizes):
+                if r.singleton:
+                    continue
+                st_str, q_str, opts = r.prompt
+                opt_vals = tuple(str(v) if v not in (None, "") else str(k) for k, v in opts.items())
+                tkey = (q_str, opt_vals)
+                tail_len = tail_cache.get(tkey)
+                if tail_len is None:
+                    codes = P.NEW256_LABELS[: len(opt_vals)]
+                    opts_block = "\n".join(f"{c}: {v}" for c, v in zip(codes, opt_vals, strict=True))
+                    tail_txt = f"Question:\n{q_str}\nOptions:\n{opts_block}{suf}"
+                    tail_len = tail_cache[tkey] = len(tok.encode(tail_txt, add_special_tokens=False))
+
+                n_opts = len(opt_vals)
+                if n_opts not in verified_opt_counts:
+                    # Run full per-tier Encoder.encode once per distinct option count to verify
+                    # every checkpoint's new256-profile.json, single-token label extension, and
+                    # exact token-count equivalence of the state/tail boundary split.
+                    lens = set()
+                    for tier, encoder in encoders.items():
+                        try:
+                            n = len(encoder.encode((r, r.identity, None)).input_ids)
+                            if n >= rule.context_limit:
+                                raise ValueError("input overflow")
+                        except ValueError as exc:
+                            raise ValueError(
+                                f"dataset preflight failed for {tier} {r.kind} {r.members}: {exc}"
+                            ) from exc
+                        lens.add(n)
+                        t_checked += 1
+                        t_peak = max(t_peak, n)
+                    if len(lens) != 1:
+                        raise ValueError(f"cross-tier token length divergence: {sorted(lens)}")
+                    head_txt = f"{pre}{_PROMPT_HEAD}{P._json_canon(st_str)}\n"
+                    st_len = state_cache.setdefault(st_str, len(tok.encode(head_txt, add_special_tokens=False)))
+                    if st_len + tail_len != next(iter(lens)):
+                        raise ValueError("BPE boundary split mismatch against full prompt encoding")
+                    kind_tok_hist[r.kind, next(iter(lens))] += 1
+                    verified_opt_counts.add(n_opts)
+                    continue
+
+                if st_str not in state_cache and st_str not in pending_state_set:
+                    pending_state_set.add(st_str)
+                    pending_states.append(st_str)
+                    pending_heads.append(f"{pre}{_PROMPT_HEAD}{P._json_canon(st_str)}\n")
+                pending_reqs.append((r.kind, r.members, st_str, tail_len))
+                if len(pending_heads) >= batch_size or len(pending_reqs) >= batch_size * 8:
+                    c_add, b_peak = settle_pending()
+                    t_checked += c_add
+                    t_peak = max(t_peak, b_peak)
+            c_add, b_peak = settle_pending()
+            t_checked += c_add
+            t_peak = max(t_peak, b_peak)
+
+        by_task[tid] = {
+            "checked": t_checked,
+            "max_prompt_tokens": t_peak,
+            "token_hist": [[k, int(nt), int(cnt)] for (k, nt), cnt in sorted(kind_tok_hist.items())],
+        }
+        checked += t_checked
+        peak = max(peak, t_peak)
+
     if not checked:
         raise ValueError("empty workload")
-    return {"inventory": source.identity, "checked": checked, "max_prompt_tokens": peak}
+    out = {"inventory": source.identity, "checked": checked, "max_prompt_tokens": peak}
+    if "tasks" in dataset:
+        out["by_task"] = by_task
+    return out
 
 
 def action_inventory_hash(actions) -> str:
@@ -309,7 +494,24 @@ def filter_workload_candidates(
     all_units: set[str] = set()
 
     use_precomputed = member_fields is None and shared_fields is None
+    length_cache: dict[str, int] = {}
+    raw_len_cache: dict[str, int] = {}
     seen = set()
+    extracted: list[tuple[str, str | None, int | None, int | None, str, str]] = []
+    need_raw_strings: list[str] = []
+    need_raw_set: set[str] = set()
+
+    def _queue_for_batch(text: str) -> None:
+        if not text:
+            return
+        if text not in need_raw_set:
+            need_raw_set.add(text)
+            need_raw_strings.append(text)
+        escaped = json.dumps(text, ensure_ascii=False)[1:-1]
+        if escaped != text and escaped not in need_raw_set:
+            need_raw_set.add(escaped)
+            need_raw_strings.append(escaped)
+
     for row in rows:
         for key in (id_key, unit_key):
             if key is not None and (not isinstance(row.get(key), (str, int)) or not str(row[key]).strip()):
@@ -322,10 +524,11 @@ def filter_workload_candidates(
         if uid is not None:
             all_units.add(uid)
         if use_precomputed and "member_tokens" in row:
-            m_tok = row["member_tokens"]
-            s_tok = row.get("shared_tokens", None if op == "join" else 0)
-            if any(type(x) is not int or x < 0 for x in (s_tok, m_tok)):
+            m_pre = row["member_tokens"]
+            s_pre = row.get("shared_tokens", None if op == "join" else 0)
+            if any(type(x) is not int or x < 0 for x in (s_pre, m_pre)):
                 raise ValueError("missing or invalid token counts")
+            extracted.append((cid, uid, m_pre, s_pre, "", ""))
         else:
             if counter is None:
                 counter = make_token_counter()
@@ -337,8 +540,39 @@ def filter_workload_candidates(
                 member_fields=member_fields,
                 shared_fields=shared_fields,
             )
-            m_tok = _content_length(counter, m_txt)
-            s_tok = _content_length(counter, s_txt) if op == "join" else 0
+            if callable(getattr(counter, "batch_count", None)):
+                _queue_for_batch(m_txt)
+                if op == "join":
+                    _queue_for_batch(s_txt)
+            extracted.append((cid, uid, None, None, m_txt, s_txt))
+
+    batch_fn = getattr(counter, "batch_count", None) if counter is not None else None
+    if callable(batch_fn) and need_raw_strings:
+        for s_item, n_tok in zip(need_raw_strings, batch_fn(need_raw_strings), strict=True):
+            raw_len_cache[s_item] = int(n_tok)
+
+    def _fast_content_len(text: str) -> int:
+        if not text:
+            return 0
+        cached = length_cache.get(text)
+        if cached is not None:
+            return cached
+        if raw_len_cache:
+            escaped = json.dumps(text, ensure_ascii=False)[1:-1]
+            r_len = raw_len_cache[text]
+            val = max(r_len, raw_len_cache[escaped]) if escaped != text else r_len
+        else:
+            val = _content_length(counter, text)
+        length_cache[text] = val
+        return val
+
+    for cid, uid, m_pre, s_pre, m_txt, s_txt in extracted:
+        if m_pre is not None:
+            m_tok = m_pre
+            s_tok = int(s_pre or 0)
+        else:
+            m_tok = _fast_content_len(m_txt)
+            s_tok = _fast_content_len(s_txt) if op == "join" else 0
         reason = rule.check_lengths(op, member_tokens=m_tok, shared_tokens=s_tok)
         measured.append((cid, uid, m_tok, s_tok, reason))
         if uid is not None:
