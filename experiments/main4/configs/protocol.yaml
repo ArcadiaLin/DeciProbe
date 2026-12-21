@@ -207,3 +207,17 @@ evaluation_and_statistics:
     resampling_unit: source_cluster          # 同源正反谓词、多任务、规模与全部种子作为同一聚簇整体重采样
     multiple_testing: benjamini_hochberg_fdr
     keep_all_failures_and_overruns: true     # 严禁用成功交集替代全体；无可行计划、违约与未履约核验全量入表
+
+# 7. CPU 回放执行顺序约定（主结果优先，扩展消融与专题在其后独立运行）
+execution_stage_order:
+  stage_1_primary_and_deployable_baselines:
+    - main_optimizer
+    - deployable_baselines
+    - cal_selected_primary_baseline
+  stage_2_core_ablations_and_hindsight_space:
+    - core_ablations
+    - static_reduction_diagnostics
+    - hindsight_diagnostics
+  stage_3_v2_extensions_and_regime_studies:
+    - v2_extension_ablations
+    - regime_studies

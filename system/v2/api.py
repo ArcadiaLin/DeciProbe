@@ -46,7 +46,7 @@ from .data import (
     task_source,
 )
 from .optimizer import OptimizerPolicy
-from .policies import BandCascadePolicy, FixedTierPolicy, fit_band
+from .policies import BandCascadePolicy, FixedTierPolicy, StaticReductionPolicy, fit_band
 from .trace import RunResult, export
 
 DEFAULT_SURFACE = Path("runs/calibration/hardware-cost-surface-v1")
@@ -269,6 +269,34 @@ def make_policy(name: str, args: dict, catalog: Catalog, contract: QueryContract
         m = replace(Mechanisms(), partition=False, schemes=("single",), groups=(), direction=False, probe_alpha=0.0, calibration=False, tiers=(low, high))
         p = replace(params, batch=BatchParams(adaptive=False, fixed=int(args.get("w", 32))), tail_guard=False)
         return BandCascadePolicy(low, high, tuple(band), order=args.get("order", "random"), w=int(args.get("w", 32)), interleave=name == "interleaved_cascade"), m, p
+    if name == "static_reduction":
+        tier, kind, k = args["tier"], str(args["kind"]), int(args["k"])
+        order = args.get("order", "random")
+        feat = args.get("feature", "bm25")
+        w = int(args.get("w", 32))
+        m, p = static_pointwise(tier, w=w)
+        m = replace(
+            m,
+            groups=((kind, k),),
+            rewave=False,
+            direction=(order == "lexical"),
+            exploration=False,
+            calibration=mech.calibration and args.get("calibration", False),
+        )
+        p = replace(p, seed=params.seed, single_proxy=feat)
+        return (
+            StaticReductionPolicy(
+                tier,
+                kind,
+                k,
+                order=order,
+                feature=feat,
+                w=w,
+                stop_when_full=args.get("stop_when_full", True),
+            ),
+            m,
+            p,
+        )
     raise ValueError(f"unknown strategy {name!r}")
 
 

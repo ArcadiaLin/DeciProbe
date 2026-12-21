@@ -538,7 +538,10 @@ def test_main4_frozen_configs_and_isolated_eval_labels(tmp_path):
     summary = validate_all(check_local_manifest=False)
     assert summary["status"] == "frozen"
     assert summary["n_tasks"] == 27 and summary["n_sources"] == 12
-    assert summary["arm_counts"]["total_distinct_arms"] == 42
+    assert summary["arm_counts"]["deployable_baselines"] == 14
+    assert summary["arm_counts"]["static_reduction_diagnostics"] == 32
+    assert summary["arm_counts"]["regime_studies"] == 9
+    assert summary["arm_counts"]["total_distinct_arms"] == 76
 
     # Verify eval.v2_eval.gold_labels discovers eval_labels/{task}.parquet next to a Main 4 snapshot
     wdir = tmp_path / "workload-a-v1"
@@ -553,3 +556,43 @@ def test_main4_frozen_configs_and_isolated_eval_labels(tmp_path):
         wdir / "eval_labels" / "ag_business.parquet",
     )
     assert gold_labels("ag_business", "test", snapshot=wdir / "snapshot") == {"ag_0": 1, "ag_1": 0}
+
+
+def test_static_reduction_policy_s1_and_s2_audit_clean():
+    from system.v2 import api
+    from system.v2.audit import audit_result
+    from system.v2.data import FeatureVault, TaskData
+
+    from .v2_synth import LO, contract, make_bundle, make_catalog
+
+    # 10 items: two 4-member groups (one closed/empty, one opened/witness) + 2 ungrouped tail singletons!
+    groups = [
+        ("S1", LO, ("c000", "c001", "c002", "c003"), (0.95, 0.05)),  # closes
+        ("S1", LO, ("c004", "c005", "c006", "c007"), (0.10, 0.90)),  # opens -> S0 verify obligations
+        ("S2", LO, ("c000", "c001", "c002", "c003"), (0.96, 0.01, 0.01, 0.01, 0.005, 0.005)),  # closes
+        ("S2", LO, ("c004", "c005", "c006", "c007"), (0.01, 0.96, 0.01, 0.005, 0.005, 0.01)),  # witness c004
+    ]
+    b, _ = make_bundle(10, seed=7, groups=groups)
+    td = TaskData("synth", "test", "filter", b, FeatureVault({}, {}), {}, {}, ())
+    cat = make_catalog()
+
+    for kind in ("S1", "S2"):
+        for order in ("random", "lexical"):
+            for lim in (None, 2):
+                res = api.run_query(
+                    contract(exec=200.0, limit=lim),
+                    cat,
+                    td,
+                    strategy="static_reduction",
+                    strategy_args={"tier": LO, "kind": kind, "k": 4, "order": order, "w": 4},
+                    backend={"kind": "replay"},
+                )
+                rep = audit_result(res.to_json(), b)
+                assert rep.ok, rep.failures
+                assert not res.unfulfilled
+                assert not res.unverified
+                if lim is None:
+                    # Group 1 closed (4 items) + Group 2 verified + 2 ungrouped singletons scanned via fallback S0
+                    assert any(w.get("requests") and any(r["purpose"] == "group" for r in w["requests"]) for w in res.waves)
+                    assert any(w.get("requests") and any(r["purpose"] == "verify" for r in w["requests"]) for w in res.waves)
+                    assert any(w.get("requests") and any(r["purpose"] == "scan" for r in w["requests"]) for w in res.waves)

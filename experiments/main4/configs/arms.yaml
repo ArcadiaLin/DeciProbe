@@ -136,6 +136,16 @@ deployable_baselines:
 
 # 校准侧预选主对照规则（experimental-workloads.md §5：主对照按校准侧结果预先固定，禁止按 test 挑基线）
 cal_selected_primary_baseline:
+  selection_split: cal
+  selection_granularity: per_cell_task_budget_limit_objective
+  selection_metric: mean_reference_utility_over_5_seeds
+  tie_break_order:
+    - higher_5seed_mean_cal_reference_utility
+    - lower_5seed_mean_cal_settled_exec_gpu_s
+    - candidate_pool_list_order
+  # 主对照池固定为 13 个非自适应静态/级联可部署基线；probe_then_freeze_w3 含在线探索、选桶与前 3 波自适应执行，
+  # 在主表中作为独立半在线自适应对照单列报告，同时在辅助对比 cal_selected_all_14_deployable 中一并纳入候选池。
+  probe_then_freeze_reporting: dedicated_semi_online_control_plus_secondary_14arm_pool
   candidate_pool:
     - fixed_0p8b
     - fixed_2b
@@ -150,8 +160,21 @@ cal_selected_primary_baseline:
     - band_cascade_2b_9b_lex_t95
     - interleaved_0p8b_9b_t95
     - interleaved_0p8b_9b_lex_t95
-  selection_split: cal
-  selection_metric: mean_reference_utility_over_5_seeds
+  secondary_all_deployable_pool:
+    - fixed_0p8b
+    - fixed_2b
+    - fixed_4b
+    - fixed_9b
+    - lexical_0p8b
+    - lexical_2b
+    - lexical_4b
+    - lexical_9b
+    - band_cascade_0p8b_9b_t95
+    - band_cascade_0p8b_9b_lex_t95
+    - band_cascade_2b_9b_lex_t95
+    - interleaved_0p8b_9b_t95
+    - interleaved_0p8b_9b_lex_t95
+    - probe_then_freeze_w3
 
 # =============================================================================
 # 3. 核心机制单因素消融（均以 main_optimizer 为基底，每次仅关闭或固定一项机制）
@@ -256,10 +279,10 @@ regime_studies:
     description: "跨来源迁移目录：按 source 留一剔除目标来源全部任务及互补谓词"
     catalog: {leave_source_out: true}
 
-  reg_paid_view_bge_part:
+  reg_paid_view_bge_capped_0p15:
     inherits: main_optimizer
-    description: "付费语义视图扩展（在具备冻结 BGE-M3 费用账本的 11 题上启用样本先付、全表后补）"
-    eligible_tasks:
+    description: "受限 B_part=0.15x 付费语义视图实验（5 题够付全量物化；Enron×2 与 ESCI×4 仅够样本费，检验不可补齐时的自动单桶/免费分区回退）"
+    eligible_tasks: &bge_11_tasks
       - biodex_reaction
       - esci_exact
       - esci_substitute
@@ -275,6 +298,31 @@ regime_studies:
     query_overrides:
       budgets:
         part: {mult: 0.15, tier: tdec_0p8b}
+
+  reg_paid_view_bge_full_0p50:
+    inherits: main_optimizer
+    description: "充足 B_part=0.50x 付费语义视图实验（高于 11 题最大物化费比 Enron 0.416x 与 ESCI 0.280x，保证全部 11 题具备全量物化支付能力；实际是否选中 BGE 分区及派发 BGE 组仍由优化器在线决定）"
+    eligible_tasks: *bge_11_tasks
+    mechanisms: {paid_view: bge_m3_cos__quantile__k4}
+    query_overrides:
+      budgets:
+        part: {mult: 0.50, tier: tdec_0p8b}
+
+  reg_paid_view_bge_shared_pool:
+    inherits: main_optimizer
+    description: "同单位共享总额池（显式展开 total=part=exec=T 且 total_accounts=[part, exec]，mult ∈ {0.60, 1.00, 2.00, 3.50}），由共享池约束两项合计 <= T"
+    eligible_tasks: *bge_11_tasks
+    mechanisms: {paid_view: bge_m3_cos__quantile__k4}
+    budget_mults: [0.60, 1.00, 2.00, 3.50]
+    # contract_from 在指定 total_accounts 时要求显式声明各子账户上限为 T，再由共享池约束 part + exec <= T
+    budgets_expansion_per_mult:
+      total: {mult: "$T", tier: tdec_0p8b}
+      part:  {mult: "$T", tier: tdec_0p8b}
+      exec:  {mult: "$T", tier: tdec_0p8b}
+      total_accounts: [part, exec]
+      tune: 0.0
+      audit: 0.0
+      units: {part: gpu_s, exec: gpu_s, tune: gpu_s, audit: gpu_s}
 
   reg_total_pool_tune_5pct:
     inherits: main_optimizer
@@ -307,21 +355,70 @@ regime_studies:
 
   reg_post_freeze_certification:
     inherits: main_optimizer
-    description: "有限定额（K ∈ {10, 100}）结果冻结后选择性发证（验证返回集零改动）"
+    description: "有限定额（K ∈ {10, 100}）结果冻结后选择性发证（并列评测零误差严格锚点与随 A·K 线性缩放的无 M* 在线容限，验证返回集零改动）"
     limits: [10, 100]
+    audit_budget_mult_grid: [0.05, 0.10, 0.20]
+    tolerance_regimes:
+      strict_zero_error_anchor:
+        mode: absolute
+        epsilon: 0.10                # 均衡权重下要求 |R|=K 且上置信界零误报（穷尽复核压力锚点）
+      k_scaled_relative:
+        mode: fraction_of_A_times_K  # epsilon = alpha * A * K（A = r_tp + l_fn 契约已知，无需 M*；U_bal 下 K=10 对应 1/2/4，K=100 对应 10/20/40）
+        alpha_grid: [0.05, 0.10, 0.20]
     query_overrides:
       budgets:
         audit: {mult: 0.10, tier: tdec_0p8b}
-    certification: {epsilon: 0.10, delta: 0.05, seed: 3101}
+    certification: {epsilon: 2.0, delta: 0.05, seed: 3101}
 
 # =============================================================================
-# 6. 事后优化空间诊断层级（paper/method-narrative-draft.md §5.1，仅作诊断上界）
+# 6. 全查询静态约简诊断臂（供事后上界 U_S 使用，不计入主表 14 个可部署对照基线）
+#    覆盖 4 档位 × {S1, S2} × {4, 8} × {random, lexical} = 32 套全局单桶静态约简计划，
+#    确保 H_query = U_S - U_0 完整刻画全查询选档/级联/约简潜力，避免 U_P - U_S 混入全局分组收益。
+# =============================================================================
+static_reduction_diagnostics:
+  sred_S1_k4_rand_0p8b: {strategy: {name: static_reduction, args: {tier: tdec_0p8b, kind: S1, k: 4, order: random,  w: 32}}}
+  sred_S1_k4_rand_2b:   {strategy: {name: static_reduction, args: {tier: tdec_2b,   kind: S1, k: 4, order: random,  w: 32}}}
+  sred_S1_k4_rand_4b:   {strategy: {name: static_reduction, args: {tier: tdec_4b,   kind: S1, k: 4, order: random,  w: 32}}}
+  sred_S1_k4_rand_9b:   {strategy: {name: static_reduction, args: {tier: tdec_9b,   kind: S1, k: 4, order: random,  w: 32}}}
+  sred_S1_k8_rand_0p8b: {strategy: {name: static_reduction, args: {tier: tdec_0p8b, kind: S1, k: 8, order: random,  w: 32}}}
+  sred_S1_k8_rand_2b:   {strategy: {name: static_reduction, args: {tier: tdec_2b,   kind: S1, k: 8, order: random,  w: 32}}}
+  sred_S1_k8_rand_4b:   {strategy: {name: static_reduction, args: {tier: tdec_4b,   kind: S1, k: 8, order: random,  w: 32}}}
+  sred_S1_k8_rand_9b:   {strategy: {name: static_reduction, args: {tier: tdec_9b,   kind: S1, k: 8, order: random,  w: 32}}}
+  sred_S2_k4_rand_0p8b: {strategy: {name: static_reduction, args: {tier: tdec_0p8b, kind: S2, k: 4, order: random,  w: 32}}}
+  sred_S2_k4_rand_2b:   {strategy: {name: static_reduction, args: {tier: tdec_2b,   kind: S2, k: 4, order: random,  w: 32}}}
+  sred_S2_k4_rand_4b:   {strategy: {name: static_reduction, args: {tier: tdec_4b,   kind: S2, k: 4, order: random,  w: 32}}}
+  sred_S2_k4_rand_9b:   {strategy: {name: static_reduction, args: {tier: tdec_9b,   kind: S2, k: 4, order: random,  w: 32}}}
+  sred_S2_k8_rand_0p8b: {strategy: {name: static_reduction, args: {tier: tdec_0p8b, kind: S2, k: 8, order: random,  w: 32}}}
+  sred_S2_k8_rand_2b:   {strategy: {name: static_reduction, args: {tier: tdec_2b,   kind: S2, k: 8, order: random,  w: 32}}}
+  sred_S2_k8_rand_4b:   {strategy: {name: static_reduction, args: {tier: tdec_4b,   kind: S2, k: 8, order: random,  w: 32}}}
+  sred_S2_k8_rand_9b:   {strategy: {name: static_reduction, args: {tier: tdec_9b,   kind: S2, k: 8, order: random,  w: 32}}}
+  sred_S1_k4_lex_0p8b:  {strategy: {name: static_reduction, args: {tier: tdec_0p8b, kind: S1, k: 4, order: lexical, feature: bm25, w: 32}}}
+  sred_S1_k4_lex_2b:    {strategy: {name: static_reduction, args: {tier: tdec_2b,   kind: S1, k: 4, order: lexical, feature: bm25, w: 32}}}
+  sred_S1_k4_lex_4b:    {strategy: {name: static_reduction, args: {tier: tdec_4b,   kind: S1, k: 4, order: lexical, feature: bm25, w: 32}}}
+  sred_S1_k4_lex_9b:    {strategy: {name: static_reduction, args: {tier: tdec_9b,   kind: S1, k: 4, order: lexical, feature: bm25, w: 32}}}
+  sred_S1_k8_lex_0p8b:  {strategy: {name: static_reduction, args: {tier: tdec_0p8b, kind: S1, k: 8, order: lexical, feature: bm25, w: 32}}}
+  sred_S1_k8_lex_2b:    {strategy: {name: static_reduction, args: {tier: tdec_2b,   kind: S1, k: 8, order: lexical, feature: bm25, w: 32}}}
+  sred_S1_k8_lex_4b:    {strategy: {name: static_reduction, args: {tier: tdec_4b,   kind: S1, k: 8, order: lexical, feature: bm25, w: 32}}}
+  sred_S1_k8_lex_9b:    {strategy: {name: static_reduction, args: {tier: tdec_9b,   kind: S1, k: 8, order: lexical, feature: bm25, w: 32}}}
+  sred_S2_k4_lex_0p8b:  {strategy: {name: static_reduction, args: {tier: tdec_0p8b, kind: S2, k: 4, order: lexical, feature: bm25, w: 32}}}
+  sred_S2_k4_lex_2b:    {strategy: {name: static_reduction, args: {tier: tdec_2b,   kind: S2, k: 4, order: lexical, feature: bm25, w: 32}}}
+  sred_S2_k4_lex_4b:    {strategy: {name: static_reduction, args: {tier: tdec_4b,   kind: S2, k: 4, order: lexical, feature: bm25, w: 32}}}
+  sred_S2_k4_lex_9b:    {strategy: {name: static_reduction, args: {tier: tdec_9b,   kind: S2, k: 4, order: lexical, feature: bm25, w: 32}}}
+  sred_S2_k8_lex_0p8b:  {strategy: {name: static_reduction, args: {tier: tdec_0p8b, kind: S2, k: 8, order: lexical, feature: bm25, w: 32}}}
+  sred_S2_k8_lex_2b:    {strategy: {name: static_reduction, args: {tier: tdec_2b,   kind: S2, k: 8, order: lexical, feature: bm25, w: 32}}}
+  sred_S2_k8_lex_4b:    {strategy: {name: static_reduction, args: {tier: tdec_4b,   kind: S2, k: 8, order: lexical, feature: bm25, w: 32}}}
+  sred_S2_k8_lex_9b:    {strategy: {name: static_reduction, args: {tier: tdec_9b,   kind: S2, k: 8, order: lexical, feature: bm25, w: 32}}}
+
+# =============================================================================
+# 7. 事后优化空间诊断层级（paper/method-narrative-draft.md §5.1，仅作诊断上界）
 # =============================================================================
 hindsight_diagnostics:
   U_0:
     arm: fixed_0p8b
     description: "预设单档逐项起点（0.8B 固定批量 32）"
   U_S:
+    # 13 套非自适应逐项/词法/级联计划 + 32 套全查询静态 S1/S2 约简计划 = 45 套全查询静态计划
+    include_sections: [static_reduction_diagnostics]
     pool:
       - fixed_0p8b
       - fixed_2b
@@ -336,13 +433,52 @@ hindsight_diagnostics:
       - band_cascade_2b_9b_lex_t95
       - interleaved_0p8b_9b_t95
       - interleaved_0p8b_9b_lex_t95
-    rule: "在相同 (task, budget, limit, objective) 格内，先对每套静态计划跨 5 种子取均值，再事后取最大值"
+      - sred_S1_k4_rand_0p8b
+      - sred_S1_k4_rand_2b
+      - sred_S1_k4_rand_4b
+      - sred_S1_k4_rand_9b
+      - sred_S1_k8_rand_0p8b
+      - sred_S1_k8_rand_2b
+      - sred_S1_k8_rand_4b
+      - sred_S1_k8_rand_9b
+      - sred_S2_k4_rand_0p8b
+      - sred_S2_k4_rand_2b
+      - sred_S2_k4_rand_4b
+      - sred_S2_k4_rand_9b
+      - sred_S2_k8_rand_0p8b
+      - sred_S2_k8_rand_2b
+      - sred_S2_k8_rand_4b
+      - sred_S2_k8_rand_9b
+      - sred_S1_k4_lex_0p8b
+      - sred_S1_k4_lex_2b
+      - sred_S1_k4_lex_4b
+      - sred_S1_k4_lex_9b
+      - sred_S1_k8_lex_0p8b
+      - sred_S1_k8_lex_2b
+      - sred_S1_k8_lex_4b
+      - sred_S1_k8_lex_9b
+      - sred_S2_k4_lex_0p8b
+      - sred_S2_k4_lex_2b
+      - sred_S2_k4_lex_4b
+      - sred_S2_k4_lex_9b
+      - sred_S2_k8_lex_0p8b
+      - sred_S2_k8_lex_2b
+      - sred_S2_k8_lex_4b
+      - sred_S2_k8_lex_9b
+    rule: "在相同 (task, budget, limit, objective) 格内，先对全部 45 套全查询静态计划跨 5 种子取均值，再事后取最大值"
   U_P:
+    nested_superset_of_U_S: true
+    seed_candidates_from: U_S
+    runner_initialization: "直接将同格全部 45 套 U_S 计划的 5 种子平均结果作为 U_P 搜索的初始候选集，再搜索跨桶异构方案与预算份额，从构造上保证 U_P >= U_S"
     schemes:
       - single
       - bm25__zero_bucket_then_quantile__k4
       - keyword_overlap__zero_bucket_then_quantile__k4
-    rule: "各桶共享全查询预算与整数 K 名额、按实际子批计价并在全域统一重录取，先跨 5 种子取均值再在受限分区静态组合空间内取最优；严禁独立拼接各桶返回集"
+    per_bucket_plan_families:
+      - direct_S0_any_tier
+      - band_or_interleaved_cascade_to_reference
+      - static_reduction_S1_S2_k4_k8_any_tier
+    rule: "严格包含 U_S 的全部 45 套单桶全查询静态计划（保证 U_P >= U_S），并允许在免费分区下按桶异构配置档位、级联、S1/S2 约简与预算份额；各桶共享全查询预算与整数 K 名额、按实际子批计价并在全域统一重录取，先跨 5 种子取均值再取最优，严禁独立拼接各桶返回集"
   U_A:
     arm: main_optimizer
     description: "仅凭可见特征与已付费证据逐波执行的在线优化器"

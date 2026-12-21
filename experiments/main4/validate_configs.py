@@ -28,12 +28,14 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from system.contracts import ActionSpec, Candidate, ReplayBundle
 from system.layer2.acquisition.common import file_hash
-from system.v2.api import make_policy
+from system.v2.api import contract_from, make_policy
 from system.v2.catalog import Catalog
 from system.v2.config import Mechanisms, Params, mechanisms_from, params_from, to_dict
 from system.v2.contract import QueryContract, ReferenceProtocol
-from system.v2.data import WORKLOAD_TASKS, guard_sealed
+from system.v2.costs import CostModel
+from system.v2.data import WORKLOAD_TASKS, FeatureVault, TaskData, guard_sealed
 
 CONFIG_DIR = Path(__file__).resolve().parent / "configs"
 PROTOCOL_PATH = CONFIG_DIR / "protocol.yaml"
@@ -154,7 +156,13 @@ def validate_all(*, check_local_manifest: bool = True) -> dict[str, Any]:
     all_arm_names: set[str] = {"main_optimizer"}
     make_policy(main_opt["strategy"]["name"], main_opt["strategy"].get("args") or {}, cat, contract, m_main, p_main)
 
-    for section in ("deployable_baselines", "core_ablations", "v2_extension_ablations", "regime_studies"):
+    for section in (
+        "deployable_baselines",
+        "core_ablations",
+        "v2_extension_ablations",
+        "regime_studies",
+        "static_reduction_diagnostics",
+    ):
         sec_dict = arms_doc[section]
         arm_counts[section] = len(sec_dict)
         for arm_name, raw in sec_dict.items():
@@ -167,15 +175,61 @@ def validate_all(*, check_local_manifest: bool = True) -> dict[str, Any]:
             strat = spec["strategy"]
             make_policy(strat["name"], strat.get("args") or {}, cat, contract, m, p)
 
-    # Verify cal_selected_primary_baseline and hindsight_diagnostics reference declared arms only
-    cal_pool = arms_doc["cal_selected_primary_baseline"]["candidate_pool"]
-    if not set(cal_pool) <= set(arms_doc["deployable_baselines"]):
-        raise ValueError("cal_selected_primary_baseline references undeclared baseline arm")
+    # Verify cal_selected_primary_baseline granularity, tie-break, and 13/14 pools
+    cal_sel = arms_doc["cal_selected_primary_baseline"]
+    if cal_sel.get("selection_split") != "cal":
+        raise ValueError("cal_selected_primary_baseline must select strictly on split='cal'")
+    if cal_sel.get("selection_granularity") != "per_cell_task_budget_limit_objective":
+        raise ValueError("cal_selected_primary_baseline must declare per_cell_task_budget_limit_objective")
+    if len(cal_sel.get("tie_break_order") or ()) < 3:
+        raise ValueError("cal_selected_primary_baseline requires explicit deterministic tie_break_order")
+    cal_pool = cal_sel["candidate_pool"]
+    sec_pool = cal_sel["secondary_all_deployable_pool"]
+    if len(cal_pool) != 13 or not set(cal_pool) < set(arms_doc["deployable_baselines"]):
+        raise ValueError("primary static/cascade baseline pool must contain the 13 non-adaptive baselines")
+    if set(sec_pool) != set(arms_doc["deployable_baselines"]):
+        raise ValueError("secondary_all_deployable_pool must cover all 14 deployable_baselines")
+
+    # Verify hindsight_diagnostics U_S includes static S1/S2 reductions and U_P strictly nests U_S
     hd = arms_doc["hindsight_diagnostics"]
     if hd["U_0"]["arm"] not in arms_doc["deployable_baselines"] or hd["U_A"]["arm"] != "main_optimizer":
         raise ValueError("invalid U_0 or U_A binding in hindsight_diagnostics")
-    if not set(hd["U_S"]["pool"]) <= set(arms_doc["deployable_baselines"]):
-        raise ValueError("U_S pool references undeclared baseline arm")
+    valid_us_arms = set(arms_doc["deployable_baselines"]) | set(arms_doc["static_reduction_diagnostics"])
+    us_pool = set(hd["U_S"]["pool"])
+    if not us_pool <= valid_us_arms or not set(arms_doc["static_reduction_diagnostics"]) <= us_pool:
+        raise ValueError("U_S pool must include all static_reduction_diagnostics and declared static baselines")
+    if hd["U_P"].get("nested_superset_of_U_S") is not True or hd["U_P"].get("seed_candidates_from") != "U_S":
+        raise ValueError("U_P must explicitly declare nested_superset_of_U_S: true and seed_candidates_from: 'U_S'")
+
+    # Verify BGE paid-view regimes cover constrained fallback (0.15x), full affordability (>=0.50x),
+    # and shared-pool expansion verified directly through system.v2.api.contract_from!
+    regs = arms_doc["regime_studies"]
+    for bge_arm in ("reg_paid_view_bge_capped_0p15", "reg_paid_view_bge_full_0p50", "reg_paid_view_bge_shared_pool"):
+        if bge_arm not in regs:
+            raise ValueError(f"missing required BGE paid-view regime {bge_arm!r}")
+    if float(regs["reg_paid_view_bge_full_0p50"]["query_overrides"]["budgets"]["part"]["mult"]) < 0.42:
+        raise ValueError("reg_paid_view_bge_full_0p50 must exceed max BGE fee ratio (0.416x on Enron)")
+
+    shared_tpl = regs["reg_paid_view_bge_shared_pool"]["budgets_expansion_per_mult"]
+    dummy_bundle = ReplayBundle(
+        candidates=(Candidate("c0", None, (), "", ()),),
+        actions=(ActionSpec("a0", "S0", "tdec_0p8b", ("c0",), 128, 10.0),),
+        observations=(),
+    )
+    dummy_td = TaskData("esci_exact", "test", "join", dummy_bundle, FeatureVault({}, {}), {}, {}, ())
+    for mult_t in regs["reg_paid_view_bge_shared_pool"]["budget_mults"]:
+        expanded_b = json.loads(json.dumps(shared_tpl).replace('"$T"', str(float(mult_t))))
+        qc = contract_from({"budgets": expanded_b, "reference": to_dict(ref)}, dummy_td, CostModel(mode="static"))
+        expected_cap = 10.0 * float(mult_t)
+        if qc.budgets.part != expected_cap or qc.budgets.exec != expected_cap:
+            raise ValueError(f"shared BGE pool must unlock both part and exec up to T ({qc.budgets})")
+        if len(qc.budgets.pools) != 1 or qc.budgets.pools[0].accounts != ("part", "exec") or qc.budgets.pools[0].cap != expected_cap:
+            raise ValueError(f"shared BGE pool misconfigured: {qc.budgets.pools}")
+
+    # Verify certification regime includes both strict zero-error anchor and K-scaled tolerances
+    cert_tol = regs["reg_post_freeze_certification"].get("tolerance_regimes") or {}
+    if "strict_zero_error_anchor" not in cert_tol or "k_scaled_relative" not in cert_tol:
+        raise ValueError("reg_post_freeze_certification must declare strict and k_scaled_relative tolerances")
 
     # 5. Validate single_query_template.yaml & main4-development.yaml
     for label, doc in (("single_query_template.yaml", template), ("main4-development.yaml", dev_cfg)):

@@ -9,6 +9,8 @@ Bands are fitted on the calibration split (Catalog) before any test query (fit_b
 
 from __future__ import annotations
 
+from math import inf
+
 import numpy as np
 
 from .catalog import Catalog
@@ -127,3 +129,107 @@ def fit_band(catalog: Catalog, low: str, *, target: float = 0.95, A: float = 2.0
             if best is None or mass < best[0]:
                 best = (mass, float(lo), float(hi))
     return (best[1], best[2]) if best else (0.0, 1.0 + 1e-9)
+
+
+class StaticReductionPolicy:
+    """Global query-wide static reduction plan (fixed tier, fixed S1/S2 structure, fixed k & order).
+
+    Used in the hindsight static query-wide plan pool U_S so H_query = U_S - U_0 captures global
+    grouping gains and H_part = U_P - U_S isolates pure within-query partition heterogeneity.
+    Engine automatically fulfills opened-group and unique-witness S0 obligations first each wave;
+    items not covered by any eligible >=2-member group fall back to same-tier pointwise S0 scan.
+    """
+
+    def __init__(
+        self,
+        tier: str,
+        kind: str,
+        k: int,
+        *,
+        order: str = "random",
+        feature: str = "bm25",
+        w: int = 32,
+        stop_when_full: bool = True,
+    ):
+        if kind not in ("S1", "S2") or k < 2:
+            raise ValueError(f"invalid static reduction structure ({kind!r}, k={k})")
+        self.tier, self.kind, self.k = tier, kind, int(k)
+        self.order_kind, self.feature, self.w = order, feature, int(w)
+        self.stop_when_full = stop_when_full
+        self.name = f"static_{kind}_k{k}_{order}_{tier}"
+        self._order: list[str] | None = None
+        self._gptr = 0
+        self._sptr = 0
+
+    def propose(self, E: Engine, rec) -> Proposal:
+        rec["phase"] = "static_reduction"
+        if self.stop_when_full and E.contract.limit is not None and len(E.store.returned()) >= E.contract.limit:
+            return Proposal([], 0, "quota_filled", {"policy": self.name})
+        if self._order is None:
+            self._order = _order(E, self.order_kind, self.feature)
+
+        lst = E.group_index.get(("all", self.kind, self.tier, self.k), [])
+        reqs: list[Request] = []
+        covered: set[str] = set()
+
+        # Advance pointer past permanently exhausted/non-dispatchable groups
+        while self._gptr < len(lst):
+            g0 = lst[self._gptr]
+            if (
+                g0.key in E.used_groups
+                or not E.costs.dispatchable(g0)
+                or len(E.fresh_positions(g0, self.tier)) < 2
+            ) and not any(
+                c in E.group_inflight or c in E.locked_cids or E.store.items[c].inflight for c in g0.members
+            ):
+                self._gptr += 1
+                continue
+            break
+
+        # Track members still belonging to any future eligible group so pointwise S0 only sweeps
+        # ungrouped singletons or items left behind after groups are exhausted/skipped.
+        future_grouped: set[str] = set()
+        for g in lst[self._gptr :]:
+            if g.key in E.used_groups or not E.costs.dispatchable(g):
+                continue
+            if self.kind == "S1" and E.group_known_positive(g, self.tier):
+                continue
+            fr = E.fresh_positions(g, self.tier)
+            if len(fr) < 2:
+                continue
+            if any(E.c_dir(self.tier, g.members[x]) == inf for x in fr):
+                continue
+            if len(reqs) < self.w and not any(
+                g.members[x] in covered or g.members[x] in E.locked_cids for x in fr
+            ):
+                reqs.append(
+                    Request(
+                        g,
+                        "group",
+                        gain=1.0,
+                        predicted=E.costs.call(g, self.w),
+                        fresh=fr,
+                        reason=self.name,
+                    )
+                )
+                covered.update(g.members)
+            else:
+                future_grouped.update(g.members[x] for x in fr)
+
+        i = self._sptr
+        while i < len(self._order) and len(reqs) < self.w:
+            c = self._order[i]
+            if c not in covered and c not in future_grouped and E.scan_available(c):
+                a = E.point.get((self.tier, c))
+                if a is not None and E.costs.dispatchable(a):
+                    reqs.append(
+                        Request(a, "scan", gain=0.5, predicted=E.c_dir(self.tier, c), reason=f"{self.name}:fallback_s0")
+                    )
+                    covered.add(c)
+            elif i == self._sptr and c not in future_grouped and not E._may_return(c):
+                self._sptr += 1
+            i += 1
+
+        has_pending = bool(E.obligations or E.group_inflight or future_grouped)
+        stop = None if (reqs or has_pending) else "domain_exhausted"
+        return Proposal(reqs, self.w, stop, {"policy": self.name})

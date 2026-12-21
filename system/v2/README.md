@@ -106,6 +106,7 @@ print(evaluate_result(res, "biodex_reaction"))               # 参考档与人�
 | `band_cascade` | 低档先完成全扫，再把冻结置信带内的候选升到参考档。带宽由 `fit_band` 在 cal 目录上按目标一致率事前拟合 |
 | `interleaved_cascade` | 低档扫描与带内升级在同一波交错 |
 | `probe_then_freeze` | 优化器在前 N 个执行波（默认 3）后冻结每桶计划与 λ，不再重估 |
+| `static_reduction` | 全查询单桶固定档位、固定结构（`S1` / `S2`）、固定组长 `k` 与固定顺序（随机 / 词法），用于事后全查询静态上界 `U_S` 诊断（未成组尾项同档 `S0` 兜底，核验义务由 `Engine` 自动优先兑现） |
 
 消融开关（`mechanisms`/`params`）：
 - 核心机制开关：`partition`、`groups`、`upgrades`、`cascade_plans`、`mu`、`rewave`、`adaptive_init_tier`/`init_tier`、`direction`、`calibration`、`reuse_exec_pairs`、`probe_alpha`、`struct_exit`、`exploration`、`params.batch.adaptive`、`params.tail_guard`、`params.reservation`。
