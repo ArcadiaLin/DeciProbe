@@ -36,35 +36,42 @@
 \renewcommand{\shortauthors}{Author One}
 
 % ============================================================================
-% 摘要（问题本质 -> 三大机制与成效 -> 评测范围与结果占位）
+% 摘要（问题本质 -> 三大机制 -> 三问三数核心结果）
 % ============================================================================
 \begin{abstract}
 Semantic filters and joins rely on probabilistic judgments whose accuracy and
-cost vary across models, judgment granularities, and data partitions. Under
-limited computational budgets, semantic uncertainty creates opportunities for
-jointly optimizing judgment granularity, model tier, and data access order
-within individual operators. Result quotas (\texttt{LIMIT~$K$}) further couple
-these decisions through competition among candidates for limited output slots.
+cost vary across models, evaluation granularities, and data partitions. Under
+explicit compute budgets---where even a cheap full scan is often
+infeasible---this semantic uncertainty creates a coupled intra-operator
+optimization problem over model tier, judgment granularity, data access order,
+and selective verification.
 
-We present \sys{}, an adaptive physical optimizer for semantic filters and
-joins. \sys{} integrates three key mechanisms. (1) A composable physical plan
-space leverages the judgment primitives of non-generative decision models
-(\texttt{Noul}, \texttt{Choice}, and \texttt{Score}) to support multi-tier
-direct judgments, cascades, and grouped reductions. (2) A unified
-marginal-utility formulation weighs the expected contributions of scans, group
-tests, and noisy judgment upgrades to final result-set utility against their
-execution costs. (3) An adaptive partition controller coordinates wave-based
-probing, online calibration, and global budget shadow pricing to allocate
-resources across partitions. Together, these mechanisms enable utility-aware
-execution for both exhaustive and quota-bounded queries. Across 27 filter and
-join predicates from 12 external sources, \sys{}
-\textcolor{red}{[TODO: quantitative results, reference fidelity, external-label quality, and applicability boundaries]}.
+We present \sys{}, an adaptive physical optimizer for budget-constrained
+semantic filters and joins. \sys{} integrates three mechanisms built on
+compact, probability-emitting decision models. (1) A composable physical plan
+space combines multi-tier direct judgments, adaptive cascades, and cost-gated
+grouped reductions without binding Boolean predicates to fixed per-item
+execution. (2) A unified, closed-form marginal-utility formulation leverages
+native calibrated probabilities to weigh the expected result-set value of
+scans, noisy cross-tier upgrades, and group tests directly against execution
+cost. (3) A wave-by-wave adaptive partition controller coordinates online
+exploration, proxy-direction detection, query-local MAP calibration, and global
+budget shadow pricing across per-partition plan frontiers.
+
+Across 27 filter and join predicates from 12 sources, cost-surface replay shows
+that \sys{} outperforms all 13 fixed and cascaded pointwise baselines in mean
+9B-reference utility across six GPU-time budgets. Against pointwise plans
+selected through per-predicate, per-budget calibration, \sys{} saves up to
+20.6\% in estimated GPU time at matched utility. Under tight budgets, \sys{}
+increases direct judgment coverage by 37.6\% and reference recall by 10.4\% at
+matched spend, with utility gains also observed against external human labels.
+\textcolor{red}{[TODO: refine headline if pending ablations supersede one metric.]}
 \end{abstract}
 
 \maketitle
 
 % ============================================================================
-% §1 引言（与 paper/draft.md 第 1-4 段同步；第 5 段贡献列表暂留占位）
+% §1 引言（与 paper/draft.md 全五段同步）
 % ============================================================================
 \section{Introduction}
 \label{sec:intro}
@@ -115,73 +122,80 @@ LLMs---creates a severe \emph{per-operator scalability wall}. Filtering tens of
 thousands of documents or joining even a few hundred anchor texts against
 hundreds of candidates exposes tens of thousands of pairs (repeatedly
 re-encoding shared text), exhausting explicit compute budgets before even the
-cheapest full scan can finish and ruling out static cascades that assume
-full-domain pre-scoring before escalation. Furthermore, finite result quotas
-(\texttt{LIMIT~$K$}) couple candidates through output-slot competition: once
-$K$~matches are admitted, checking a new item or upgrading a noisy judgment
-pays off only if it can displace the current $K$-th item, and multiple matches
-inside a single group compete for the same remaining slots. Together with
-semantic uncertainty, budgets and quotas turn single-operator execution into a
-coupled optimization problem over \textbf{judgment granularity}, \textbf{model
-tier}, \textbf{data access order}, and \textbf{quota allocation}.
+cheapest full scan can finish. This rules out static cascades that assume
+full-domain pre-scoring before escalation and forces the operator to decide
+\emph{what to inspect}, \emph{how much compute to spend on verification}, and
+\emph{what to skip} under hard caps. Together with semantic uncertainty,
+explicit budgets turn single-operator execution into a coupled optimization
+problem over \textbf{model tier}, \textbf{judgment granularity}, \textbf{data
+access order}, and \textbf{selective escalation}.
 
-% [第 4 段：Decision Model——度量/传递不确定性 + 低成本 + 可规划的结构化原语]
+% [第 4 段：Decision Model——解析概率规划 + 低成本可规划的结构原语]
 Compact, non-generative \emph{decision models}
 (DMs)~\cite{2026-JEVDB}, \citeneeded{UniBays, T-Decision-1} provide a natural
 execution substrate for addressing both forces simultaneously. Executing typed
 judgments in a single bidirectional forward pass across multiple tiers (e.g.,
-0.8B--9B), DMs natively emit probability distributions over three
-primitives---binary decisions (\texttt{Noul}), categorical choices
-(\texttt{Choice}), and ordinal scoring (\texttt{Score})---at low per-call cost:
-in a controlled premise check on six external human-labeled tasks
-(Appendix~\ref{app:dm-premise}), uncached \texttt{T-Decision-1} tiers run at
-$9$--$55$~card-ms per judgment (a $\sim 6\times$ intra-pool cost spread) and
-form a stronger cost--utility frontier than \texttt{Qwen4-35B-A3B} under both
-single-step and thinking modes (scoped to these tasks and baseline). Crucially,
-these properties serve both halves of our problem: native probability outputs
-let the optimizer \emph{measure and propagate semantic uncertainty} across
-tiers, calibration updates, and noisy upgrades, while low-cost, typed
-primitives make \emph{execution cost and structure explicitly plannable}. Yet
-because each DM call remains orders of magnitude slower than a relational
-predicate---and bidirectional attention precludes cross-request KV prefix
-caching---per-item execution still leaves substantial headroom. Whereas
-existing DM engines~\cite{2026-JEVDB}, \citeneeded{UniBays} map filters and
-joins statically to per-item \texttt{Noul}, composing these primitives for the
-\emph{same} Boolean predicate---combining direct judgments (\texttt{Noul}) with
-existence checks (\texttt{Noul}), unique-witness checks (\texttt{Choice}), and
-optional entity scoring (\texttt{Score})---allows an optimizer to amortize
-shared text within bidirectional forward passes, weigh fallback and
-false-closure risks, and schedule execution dynamically under hard budgets and
-\texttt{LIMIT~$K$}.
+0.8B--9B), DMs natively emit probability distributions over structured decision
+primitives at low per-call cost: in a controlled premise check on six external
+human-labeled tasks (Appendix~\ref{app:dm-premise}), uncached
+\texttt{T-Decision-1} tiers run at $9$--$55$~card-ms per judgment (a
+$\sim 6\times$ intra-pool cost spread) and form a stronger cost--utility
+frontier than \texttt{Qwen4-35B-A3B} under both single-step and thinking modes
+(scoped to these tasks and baseline). Crucially, these properties serve both
+halves of our problem. Native probability outputs let the optimizer
+\emph{measure and propagate semantic uncertainty analytically}---valuing
+initial scans, adaptive cascades, noisy cross-tier upgrades, and online
+calibration in closed form via expected utility per unit cost, rather than
+relying on hand-tuned threshold heuristics or expensive trial-and-error search
+over plan combinations. At the same time, low-cost typed primitives make
+\emph{execution cost and structure explicitly plannable}: because each DM call
+remains orders of magnitude slower than a relational predicate and
+bidirectional attention precludes cross-request KV prefix caching, composing
+binary existence checks and categorical unique-witness checks alongside
+per-item judgments (rather than locking filters and joins statically to
+per-item binary calls as in~\cite{2026-JEVDB} and~\citeneeded{UniBays}) lets an
+optimizer selectively amortize shared text when group savings outweigh fallback
+and false-closure risks, while ordinal scoring extends the same abstraction to
+degree predicates.
 
-% [第 5 段：贡献列表——暂留占位，待前 4 段定稿后重新提炼]
-In this paper, we present \sys{}, which formulates execution against a
-query-specified direct reference protocol (defaulting to the largest local DM
-tier) and maximizes expected final-result utility under explicit resource caps,
-while evaluating fidelity to the reference and external human-label quality
-separately per task. Specifically, we make the following contributions:
+% [第 5 段：提出 DeciProbe 与四条贡献]
+In this paper, we present \sys{}, an adaptive physical optimizer that maximizes
+expected final-result utility against a query-specified direct reference
+protocol (defaulting to the largest local DM tier) under explicit GPU-time
+budgets, while evaluating fidelity to the reference and external human-label
+quality separately per task. Specifically, we make four contributions:
 \begin{itemize}
-  \item \textbf{Joint Tier--Structure Plans (\S\ref{sec:plans}).}
-    We formalize same-tier existence and unique-witness reductions alongside
-    direct judgments, derive the cost break-even condition governed by
-    shared-text ratio and fallback probability, and characterize when grouped
-    execution helps or hurts across filter and join workloads.
-  \item \textbf{Unified Exhaustive and \texttt{LIMIT~$K$} Valuation (\S\ref{sec:formulation}).}
-    We derive admission and displacement thresholds directly from expected
-    final-result utility, unifying first-time evidence acquisition, noisy
-    cross-tier verification (accounting for both error correction and error
-    introduction), and slot competition under shared group observations.
-  \item \textbf{Adaptive Partition Optimization (\S\ref{sec:optimizer}).}
-    Using full-coverage partitions and only paid observations, we estimate
-    budget shadow prices from per-partition cost--utility frontiers to jointly
-    select scan order, judgment granularity, and model tier under separated
-    resource accounts.
-  \item \textbf{Decomposed Evaluation and Boundaries (\S\ref{sec:eval}).}
-    We separate static plan headroom, per-partition headroom, and net online
-    gains against deployable baselines (fixed tiers, cascades, and
-    probe-then-freeze), reporting both positive gains and negative/no-gain
-    regimes.
-    % TODO: 冻结正式实验后补入代表性定量结论。
+  \item \textbf{Unified Probabilistic Action Valuation (\S\ref{sec:formulation}).}
+    Leveraging calibrated DM probabilities, we formulate first-time evidence
+    acquisition, noisy cross-tier upgrades (accounting for both error
+    correction and error introduction), adaptive cascades, and cost-gated group
+    screening in a single closed-form marginal-utility-per-cost framework.
+  \item \textbf{Composable Multi-Tier and Structural Plan Space (\S\ref{sec:plans}).}
+    We unify multi-tier direct judgments, adaptive cascades, and same-tier
+    existence or unique-witness reductions over non-generative DMs, derive
+    break-even conditions under bidirectional intra-request text sharing and
+    fallback risk, and demonstrate the generality of this primitive abstraction
+    with an optional entity-scoring extension for degree predicates.
+  \item \textbf{Wave-by-Wave Adaptive Partition Optimizer (\S\ref{sec:optimizer}).}
+    Operating strictly on full-coverage partitions and paid observations,
+    \sys{} combines adaptive initial probing, online proxy-direction detection,
+    query-local MAP calibration from reused execution pairs, per-partition
+    upper convex frontiers, and global budget shadow pricing with pre-dispatch
+    reservation and obligation tracking.
+  \item \textbf{Comprehensive Evaluation and Applicability Boundaries (\S\ref{sec:eval}).}
+    Across 27 external filter and join predicates from 12 sources, \sys{}
+    delivers consistent gains across all six GPU-time budget
+    levels---outperforming every single fixed or cascaded pointwise baseline by
+    +0.269 to +0.673 in mean normalized 9B-reference utility, and improving
+    mean utility over per-task calibration-selected pointwise plans from 0.312
+    to 0.373 (benefiting 9 of 12 sources; under the three tightest budgets,
+    evaluating 37.6\% more candidates directly and raising reference recall by
+    10.4\% with +0.094 reference / +0.072 external utility gains). Alongside
+    \textcolor{red}{[TODO: pending ablations, iso-utility/AUC curves, and headroom decomposition]},
+    we transparently characterize statistical heterogeneity, scheduling overhead,
+    selective grouping frequency, and boundary regimes---including why
+    quota-bounded (\texttt{LIMIT~$K$}) queries behave differently under early
+    stopping.
 \end{itemize}
 
 % ============================================================================

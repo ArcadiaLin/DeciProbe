@@ -9,21 +9,21 @@ Sync Note: 本文档是 `paper/main.tex` 的 Markdown 写作工作稿，结构�
 - 2. System Overview
 - 3. Problem Formulation and Action Valuation
   - 3.1. Reference Protocol and Utility Objective
-  - 3.2. Admission, Displacement, and One-Step Action Value
-- 4. Physical Plan Space and Grouping Trade-offs *(TODO)*
-  - 4.1. Multi-Tier Direct, Existence, and Unique-Witness Reductions
+  - 3.2. Bayes-Optimal Admission and Closed-Form One-Step Action Value
+- 4. Physical Plan Space and Cost-Gated Grouping *(TODO)*
+  - 4.1. Multi-Tier Direct, Adaptive Cascade, and Grouped Reduction Plans
   - 4.2. Intra-Request Sharing and Break-Even Cost Analysis
-  - 4.3. Optional Extension: Entity Scoring
+  - 4.3. Supplementary Extension: Entity Scoring for Degree Predicates
 - 5. Wave-by-Wave Adaptive Optimizer *(TODO)*
   - 5.1. Evidence Views and Full-Coverage Partitions (Layer 1)
   - 5.2. Initial Exploration, Proxy Orientation, and Partition Frontiers
   - 5.3. Shadow-Priced Allocation, Local MAP Calibration, and Stopping
 - 6. Evaluation *(TODO)*
   - 6.1. Experimental Setup
-  - 6.2. Physical Plan Space and Headroom Decomposition ($U_0, U_S, U_P$)
-  - 6.3. Exhaustive vs. `LIMIT K` Valuation Ablations
-  - 6.4. Online Adaptive Gains vs. Deployable Baselines ($U_A$)
-  - 6.5. Supporting Mechanisms, Live Serving, and Boundary Cases
+  - 6.2. Main Exhaustive Results vs. Calibration-Selected Pointwise Plans
+  - 6.3. Tight-Budget Mechanics, Mechanism Usage, and Ablations
+  - 6.4. Plan-Space Headroom ($U_0, U_S, U_P$) and Supplementary Regimes (incl. Degree-Predicate Scoring)
+  - 6.5. Boundaries, Runtime Overhead, and Why Quota-Bounded (`LIMIT K`) Queries Differ
 - 7. Related Work *(in progress)*
 - 8. Conclusion *(TODO)*
 - Appendix A. External Premise Validation: Decision Models vs. Generative LLMs
@@ -31,16 +31,23 @@ Sync Note: 本文档是 `paper/main.tex` 的 Markdown 写作工作稿，结构�
 
 ## Abstract
 
-> **【段意与写作参考｜摘要三段式（问题本质 → 三大机制与成效 → 评测范围与结果占位）】**
-> - **第 1 段（纯立问题，不提 DM）**：直扣标题的 **Semantic Uncertainty** 与 **Resource Constraints**——概率判别的精度与代价随模型、判别粒度与数据分区变化；有限预算下产生「粒度 × 模型档位 × 访问顺序」的算子内联合优化空间；`LIMIT K` 进一步通过有限输出槽位竞争耦合这些决策。
-> - **第 2 段（提出 DeciProbe + 三项核心机制 + 统一成效）**：提出 **DeciProbe**，用三句短促清晰的独立句分别交代：(1) 基于非生成式 DM 原语的可组合计划空间（直判、级联、分组约简）；(2) 面向最终返回集效用与执行成本的统一边际效用估值（覆盖扫描、判组与有噪复核）；(3) 协同逐波探测、在线校准与全局预算影子价格的自适应分区控制器；末尾一句收束到全额与定额查询的效用感知执行。
-> - **第 3 段（评测与结果占位）**：锚定 Main 4 冻结负载（12 来源 27 谓词），预留实测提升、参考保真度、外部人工标注质量与适用边界占位。
+> **【段意与写作参考｜摘要三段式（问题本质 → 三大机制 → 核心量化结果）】**
+> - **第 1 段（纯立问题，不提 DM，不提 `LIMIT K`）**：直扣 **Semantic Uncertainty** 与 **Resource Constraints**——概率判别的精度与代价随模型、判别粒度与数据分区变化；紧预算下无法完成廉价全扫，从而在单个算子内部形成「模型档位 × 判别粒度 × 访问顺序 × 在线复核」的联合优化空间。
+> - **第 2 段（提出 DeciProbe + 三大核心机制，不罗列三个原语名）**：(1) 基于非生成式概率决策模型的可组合计划空间（多档直判、自适应级联与成本门控的分组约简）；(2) 基于原生校准概率的统一解析边际效用估值（同一货币下权衡首扫、有噪跨档复核与判组的期望效用和成本）；(3) 协同逐波探测、方向识别、查询内局部校准与全局预算影子价格的自适应分区控制器。
+> - **第 3 段（量化结果｜只回答三个问题，只留三个核心数字：`20.6%` / `37.6%` / `10.4%`）**：
+>   - **三问原则**（一句一问，不把实验章节的全部数字塞进摘要）：
+>     1. *自适应优化是否有效？* → 全部 6 档 GPU 预算上优于 13 种固定及级联逐项基线；
+>     2. *究竟能节省多少资源？* → 对比按谓词、按预算校准预选的强逐项方案，同效用最高节省 **20.6%** 估算 GPU 时间；
+>     3. *资源紧张时表现如何？* → 同等预算下直接判断覆盖率提升 **37.6%**、参考召回率提升 **10.4%**（并保留外部人工标签上同样观察到效用提升的可信度锚点）。
+>   - **三个记忆数字构成完整叙事**：`20.6%`（计算成本）→ `37.6%`（执行覆盖）→ `10.4%`（查询质量）。若后续消融实验出现更有力结果，采用**替换**而非继续追加。
+>   - **下沉到 §6 正文的详细指标与边界**（不塞摘要）：未引入效用定义前难直观理解的 `0.312 → 0.373`、`+0.269 to +0.673`、`+0.094 / +0.072`，与相对增幅重复的原始覆盖/召回值（`23.4% → 32.2%`、`48.5% → 53.6%`），跨来源胜率（`9/12` 来源、`21/27` 题 @ `0.15×`），预算曲线 AUC（线性 `+2.8%` / 对数 `+4.8%`），以及单格 BH-FDR 检验、CPU 调度开销与 `LIMIT K` 边界分析。
+>   - **范围与严谨性备忘**：摘要不提 `for exhaustive queries`（查询范围在 §3 Problem Formulation 明确）；覆盖率、召回率与等效用省卡时均具备真实零点，使用相对百分比完全严谨（不对 `u ∈ (-∞, +1]` 写相对百分比）。
 
-Semantic filters and joins rely on probabilistic judgments whose accuracy and cost vary across models, judgment granularities, and data partitions. Under limited computational budgets, semantic uncertainty creates opportunities for jointly optimizing judgment granularity, model tier, and data access order within individual operators. Result quotas (`LIMIT K`) further couple these decisions through competition among candidates for limited output slots.
+Semantic filters and joins rely on probabilistic judgments whose accuracy and cost vary across models, evaluation granularities, and data partitions. Under explicit compute budgets—where even a cheap full scan is often infeasible—this semantic uncertainty creates a coupled intra-operator optimization problem over model tier, judgment granularity, data access order, and selective verification.
 
-We present **DeciProbe**, an adaptive physical optimizer for semantic filters and joins. DeciProbe integrates three key mechanisms. (1) A composable physical plan space leverages the judgment primitives of non-generative decision models (`Noul`, `Choice`, and `Score`) to support multi-tier direct judgments, cascades, and grouped reductions. (2) A unified marginal-utility formulation weighs the expected contributions of scans, group tests, and noisy judgment upgrades to final result-set utility against their execution costs. (3) An adaptive partition controller coordinates wave-based probing, online calibration, and global budget shadow pricing to allocate resources across partitions. Together, these mechanisms enable utility-aware execution for both exhaustive and quota-bounded queries.
+We present **DeciProbe**, an adaptive physical optimizer for budget-constrained semantic filters and joins. DeciProbe integrates three mechanisms built on compact, probability-emitting decision models. (1) A composable physical plan space combines multi-tier direct judgments, adaptive cascades, and cost-gated grouped reductions without binding Boolean predicates to fixed per-item execution. (2) A unified, closed-form marginal-utility formulation leverages native calibrated probabilities to weigh the expected result-set value of scans, noisy cross-tier upgrades, and group tests directly against execution cost. (3) A wave-by-wave adaptive partition controller coordinates online exploration, proxy-direction detection, query-local MAP calibration, and global budget shadow pricing across per-partition plan frontiers.
 
-Across 27 filter and join predicates from 12 external sources, DeciProbe **[TODO: quantitative results, reference fidelity, external-label quality, and applicability boundaries]**.
+Across 27 filter and join predicates from 12 sources, cost-surface replay shows that DeciProbe outperforms all 13 fixed and cascaded pointwise baselines in mean 9B-reference utility across six GPU-time budgets. Against pointwise plans selected through per-predicate, per-budget calibration, DeciProbe saves up to 20.6% in estimated GPU time at matched utility. Under tight budgets, DeciProbe increases direct judgment coverage by 37.6% and reference recall by 10.4% at matched spend, with utility gains also observed against external human labels. **[TODO: refine iso-utility / AUC / ablation headline once pending runs complete.]**
 
 ## 1. Introduction
 
@@ -51,40 +58,48 @@ Across 27 filter and join predicates from 12 external sources, DeciProbe **[TODO
 >        │
 > [跨算子规划层]    Abacus / Stretto / CADENZA / UniBays（跨算子规划、关系约简、跨查询索引、全局质量控制）
 >        ▼
-> [单算子物理执行层] ◀── DeciProbe 的位置（给定单个语义谓词 P 与候选域 Ω，把算子内部执行做到极致）
+> [单算子物理执行层] ◀── DeciProbe 的位置（给定单个语义谓词 P 与候选域 Ω，在显式预算下把算子内部执行做到极致）
 >        ▼
 > [模型推理层]      T-Decision-1 (0.8B / 2B / 4B / 9B) + GPU 批处理后端
 > ```
 >
-> **【引言五段式节奏（尽快点题，不铺垫废话，把两个核心因素拆开讲透）】**
-> 1. **第 1 段（快速点题）**：语义算子被引入数据库后，已有研究在流水线、跨算子规划、级联/特征剪枝/抽样等方向做了大量优化；但在物理执行层，Filter 与 Join 这两个核心算子仍大多锁死在逐项二元判断上。与确定性关系算子不同，它们的物理执行受**语义不确定性**与**资源约束**两大因素共同支配。
+> **【引言五段式节奏（聚焦紧预算全额查询；剔除 `LIMIT K` 主张；突出概率驱动的解析规划）】**
+> 1. **第 1 段（快速点题）**：语义算子被引入数据库后，已有研究在流水线、跨算子规划、级联/特征剪枝/抽样等方向做了大量优化；但在物理执行层，Filter 与 Join 仍大多锁死在逐项二元判断上。与确定性关系算子不同，它们的物理执行受**语义不确定性**与**资源约束**两大因素共同支配。
 > 2. **第 2 段（因素一：Semantic Uncertainty）**：独立展开语义不确定性（跨档/跨粒度判别噪声、未知分区选择率、代理方向反转、离线校准漂移），说明它本身就打开了模型档位、判别粒度、分区与方向选择、在线校准与复核的优化空间。
-> 3. **第 3 段（因素二：Resource Constraints）**：独立展开资源约束（$n$ 与 $mn$ 规模下的硬算力预算使“先廉价扫全表”失效；`LIMIT K` 引入顶替阈值与组内共享槽位竞争），并指出二者叠加后构成「粒度 × 档位 × 访问顺序 × 名额分配」的耦合优化问题。
-> 4. **第 4 段（引出 Decision Model 底座）**：DM 的**决策概率输出 + 低成本 + 结构化原语**恰好契合上述两股力量——概率用于度量与传递不确定性，原语组合（打破 JEVDB/UniBays 静态 1 对 1 绑定）使不同物理结构的成本与收益变得可显式规划。
-> 5. **第 5 段（暂留待定）**：引出 DeciProbe 与贡献列表（等前 4 段敲定后再精炼定稿）。
+> 3. **第 3 段（因素二：Resource Constraints）**：独立展开资源约束——用「µs 关系谓词 vs. 数十 ms–秒神经判别」落脚到 **`per-operator scalability wall`**，说明在显式 GPU 预算下廉价全表预打分往往不可行，必须联合决定查哪些分区、用哪档模型/粒度、何时升级、跳过什么。
+> 4. **第 4 段（引出 Decision Model 底座 + 概率驱动的解析规划）**：DM 的原生概率输出 + 低成本 + 结构化原语恰好契合上述两股力量——**直接基于校准概率做闭式边际效用-成本规划**（取代启发式置信带阈值或昂贵的试错/蒙特卡洛搜索），并在满足成本门控条件时组合分组约简原语（同时保留 `Score` 作为面向程度谓词的可扩展抽象）。
+> 5. **第 5 段（提出 DeciProbe 与四条贡献）**：紧扣紧预算全额查询下的 **Semantic Uncertainty** 与 **Resource Constraints**，严格匹配 Main 4 已冻结实证，并诚实预告边界分析（含 `LIMIT K` 为何表现不同）。
 
 Semantic operators introduce natural-language predicate evaluation over unstructured text into database systems, enabling SQL-like analytical queries to filter documents ($\sigma_{\text{sem}}$) and join text collections ($\bowtie_{\text{sem}}$) using learned language models ([2025-LOTUS]; [cite: Palimpzest, DocETL, SEMA]). Recent work has rapidly advanced semantic query processing through cross-operator plan optimization and global quality control ([2026-Abacus]; [2026-Stretto]; [2026-CADENZA]; [2026-CostAccuracy]; [cite: UniBays]), as well as operator-level batching, two-threshold cascades, feature pruning, cardinality estimation, and analytical sampling ([2025-LOTUS]; [2026-ACTIS]; [2026-FDJ]; [2026-SemStats]; [2026-JoinML]). Yet at the physical execution level, semantic filters and joins remain largely bound to fixed per-item binary judgments. *Unlike* deterministic relational operators—where a predicate's truth value is exact and invariant to how tuples are processed—physical execution of a semantic filter or join is governed by two distinct forces, **semantic uncertainty** and **resource constraints**, that together open a rich intra-operator optimization space.
 
 > **【段意与写作参考｜第 1 段：3–4 句快速点题，直指 per-item 瓶颈与两大驱动力】**
-> - 参照 UniBays 的节奏，用 2 句简洁归拢现有文献（不按“三层架构”做刻意分类），第 3 句直接切到物理执行层仍停留在 per-item binary judgment 的现实，第 4 句用 `Unlike` 引出 **semantic uncertainty** 与 **resource constraints** 两个独立但互补的核心因素。
+> - 参照 UniBays 的节奏，用 2 句简洁归拢现有文献，第 3 句直接切到物理执行层仍停留在 per-item binary judgment 的现实，第 4 句用 `Unlike` 引出 **semantic uncertainty** 与 **resource constraints** 两个独立但互补的核心因素。
 
 First, **semantic uncertainty** fundamentally alters what a physical operator must decide. Learned predicates yield noisy, probabilistic judgments whose accuracy and error structure vary across model tiers and evaluation granularities; candidate partitions exhibit unknown selectivities; lexical or embedding proxies used to order candidates can even flip orientation across predicates (e.g., high overlap predicting support for one predicate but refutation for its complement); and offline calibrators often suffer threshold drift on unseen queries. Because truth values are uncertain rather than exact, evaluating every candidate uniformly is suboptimal: an operator can choose *which model tier* to trust in each region, *what judgment granularity* balances call reduction against fallback verification and false-closure risk, *which partitions and scan direction* to prioritize, and *when to calibrate or escalate* uncertain judgments from query-local observations.
 
 > **【段意与写作参考｜第 2 段：单独讲透 Semantic Uncertainty 带来的优化空间】**
-> - 不混入预算细节，纯粹从「概率与不确定性」出发：模型噪声、未知分区选择率、代理反转、校准漂移 → 打开档位、粒度、顺序/方向、在线校准与复核四个自由度。
+> - 纯粹从「概率与不确定性」出发：模型噪声、未知分区选择率、代理反转、校准漂移 → 打开档位、粒度、顺序/方向、在线校准与复核四个自由度。
 
-Second, **resource constraints** impose an independent axis that both restricts feasible plans and reshapes the value of each judgment. While relational predicates run in nanoseconds to microseconds, neural predicate evaluation—taking tens of milliseconds of GPU time per judgment even with compact models, and hundreds of milliseconds to seconds with generative LLMs—creates a severe *per-operator scalability wall*. Filtering tens of thousands of documents or joining even a few hundred anchor texts against hundreds of candidates exposes tens of thousands of pairs (repeatedly re-encoding shared text), exhausting explicit compute budgets before even the cheapest full scan can finish and ruling out static cascades that assume full-domain pre-scoring before escalation. Furthermore, finite result quotas (`LIMIT K`) couple candidates through output-slot competition: once $K$ matches are admitted, checking a new item or upgrading a noisy judgment pays off only if it can displace the current $K$-th item, and multiple matches inside a single group compete for the same remaining slots. Together with semantic uncertainty, budgets and quotas turn single-operator execution into a coupled optimization problem over **judgment granularity**, **model tier**, **data access order**, and **quota allocation**.
+Second, **resource constraints** impose an independent axis that both restricts feasible plans and reshapes the value of each judgment. While relational predicates run in nanoseconds to microseconds, neural predicate evaluation—taking tens of milliseconds of GPU time per judgment even with compact models, and hundreds of milliseconds to seconds with generative LLMs—creates a severe *per-operator scalability wall*. Filtering tens of thousands of documents or joining even a few hundred anchor texts against hundreds of candidates exposes tens of thousands of pairs (repeatedly re-encoding shared text), exhausting explicit compute budgets before even the cheapest full scan can finish. This rules out static cascades that assume full-domain pre-scoring before escalation and forces the operator to decide *what to inspect*, *how much compute to spend on verification*, and *what to skip* under hard caps. Together with semantic uncertainty, explicit budgets turn single-operator execution into a coupled optimization problem over **model tier**, **judgment granularity**, **data access order**, and **selective escalation**.
 
 > **【段意与写作参考｜第 3 段：单独讲透 Resource Constraints，用“时间尺度鸿沟 + per-operator scalability wall”落脚】**
-> - 用「纳秒–微秒级关系谓词 vs. 数十毫秒–秒级神经判别」和“数百×数百连接即产生数万对且反复重编码共享文本”两根硬锚点，把 **per-operator scalability wall** 立住，自然引出显式算力预算与 `LIMIT K` 名额竞争，最后收束到四维耦合优化。
+> - 已剔除 `LIMIT K` 主张，全部笔墨聚焦在紧算力预算下的全额过滤/连接：为什么全表廉价预打分往往不可行，以及硬预算如何与语义不确定性耦合出「档位 × 粒度 × 访问顺序 × 选择性升级」四维联合优化。
 
-Compact, non-generative *decision models* (DMs) ([2026-JEVDB]; [cite: UniBays, T-Decision-1]) provide a natural execution substrate for addressing both forces simultaneously. Executing typed judgments in a single bidirectional forward pass across multiple tiers (e.g., 0.8B–9B), DMs natively emit probability distributions over three primitives—binary decisions (`Noul`), categorical choices (`Choice`), and ordinal scoring (`Score`)—at low per-call cost: in a controlled premise check on six external human-labeled tasks (Appendix A), uncached `T-Decision-1` tiers run at $9$–$55$ card-ms per judgment (a $\sim 6\times$ intra-pool cost spread) and form a stronger cost–utility frontier than `Qwen4-35B-A3B` under both single-step and thinking modes (scoped to these tasks and baseline). Crucially, these properties serve both halves of our problem: native probability outputs let the optimizer *measure and propagate semantic uncertainty* across tiers, calibration updates, and noisy upgrades, while low-cost, typed primitives make *execution cost and structure explicitly plannable*. Yet because each DM call remains orders of magnitude slower than a relational predicate—and bidirectional attention precludes cross-request KV prefix caching—per-item execution still leaves substantial headroom. Whereas existing DM engines ([2026-JEVDB]; [cite: UniBays]) map filters and joins statically to per-item `Noul`, composing these primitives for the *same* Boolean predicate—combining direct judgments (`Noul`) with existence checks (`Noul`), unique-witness checks (`Choice`), and optional entity scoring (`Score`)—allows an optimizer to amortize shared text within bidirectional forward passes, weigh fallback and false-closure risks, and schedule execution dynamically under hard budgets and `LIMIT K`.
+Compact, non-generative *decision models* (DMs) ([2026-JEVDB]; [cite: UniBays, T-Decision-1]) provide a natural execution substrate for addressing both forces simultaneously. Executing typed judgments in a single bidirectional forward pass across multiple tiers (e.g., 0.8B–9B), DMs natively emit probability distributions over structured decision primitives at low per-call cost: in a controlled premise check on six external human-labeled tasks (Appendix A), uncached `T-Decision-1` tiers run at $9$–$55$ card-ms per judgment (a $\sim 6\times$ intra-pool cost spread) and form a stronger cost–utility frontier than `Qwen4-35B-A3B` under both single-step and thinking modes (scoped to these tasks and baseline). Crucially, these properties serve both halves of our problem. Native probability outputs let the optimizer *measure and propagate semantic uncertainty analytically*—valuing initial scans, adaptive cascades, noisy cross-tier upgrades, and online calibration in closed form via expected utility per unit cost, rather than relying on hand-tuned threshold heuristics or expensive trial-and-error search over plan combinations. At the same time, low-cost typed primitives make *execution cost and structure explicitly plannable*: because each DM call remains orders of magnitude slower than a relational predicate and bidirectional attention precludes cross-request KV prefix caching, composing binary existence checks and categorical unique-witness checks alongside per-item judgments (rather than locking filters and joins statically to per-item binary calls as in [2026-JEVDB] and [cite: UniBays]) lets an optimizer selectively amortize shared text when group savings outweigh fallback and false-closure risks, while ordinal scoring extends the same abstraction to degree predicates.
 
-> **【段意与写作参考｜第 4 段：Decision Model 作为自然桥梁（度量/传递不确定性 + 低成本可规划原语）】**
-> - 落入实测锚点（`9–55 card-ms`、`~6×` 池内档位价差，指向 Appendix A 并保留范围限定），同时补上一句 *cheap, not free + 双向注意力无法跨请求复用 KV 缓存*，顺理成章引出打破 JEVDB/UniBays 静态 1 对 1 绑定、通过原语组合实现请求内共享编码与动态规划的价值。
+> **【段意与写作参考｜第 4 段：Decision Model 作为自然桥梁（解析概率规划 + 可规划的结构原语）】**
+> - 落入实测锚点（`9–55 card-ms`、`~6×` 池内档位价差，指向 Appendix A 并保留范围限定）。
+> - **核心强化点**：明确点出 DM 原生概率使系统能做 **闭式解析边际效用-成本规划（analytical expected utility per unit cost）**，避免手工阈值启发式或昂贵的试错/采样搜索；同时把分组约简准确定位为“满足省算与低回退门控时按需启用”，把 `Score` 优雅定位为“同一抽象对程度谓词的自然扩展”。
 
-> **【待定｜第 5 段：提出 DeciProbe 与贡献列表】**
-> 暂不锁死贡献条目的切分方式；当前 `paper/main.tex` 保留一版精简占位以便核对整体篇幅，等前 4 段敲定后再紧扣 **Semantic Uncertainty** 与 **Resource Constraints** 提炼最终贡献。
+In this paper, we present **DeciProbe**, an adaptive physical optimizer that maximizes expected final-result utility against a query-specified direct reference protocol (defaulting to the largest local DM tier) under explicit GPU-time budgets, while evaluating fidelity to the reference and external human-label quality separately per task. Specifically, we make four contributions:
+
+- **Unified Probabilistic Action Valuation (§3).** Leveraging calibrated DM probabilities, we formulate first-time evidence acquisition, noisy cross-tier upgrades (accounting for both error correction and error introduction), adaptive cascades, and cost-gated group screening in a single closed-form marginal-utility-per-cost framework.
+- **Composable Multi-Tier and Structural Plan Space (§4).** We unify multi-tier direct judgments, adaptive cascades, and same-tier existence or unique-witness reductions over non-generative DMs, derive break-even conditions under bidirectional intra-request text sharing and fallback risk, and demonstrate the generality of this primitive abstraction with an optional entity-scoring extension for degree predicates.
+- **Wave-by-Wave Adaptive Partition Optimizer (§5).** Operating strictly on full-coverage partitions and paid observations, DeciProbe combines adaptive initial probing, online proxy-direction detection, query-local MAP calibration from reused execution pairs, per-partition upper convex frontiers, and global budget shadow pricing with pre-dispatch reservation and obligation tracking.
+- **Comprehensive Evaluation and Applicability Boundaries (§6).** Across 27 external filter and join predicates from 12 sources, DeciProbe delivers consistent gains across all six GPU-time budget levels—outperforming every single fixed or cascaded pointwise baseline by +0.269 to +0.673 in mean normalized 9B-reference utility, and improving mean utility over per-task calibration-selected pointwise plans from 0.312 to 0.373 (benefiting 9 of 12 sources; under the three tightest budgets, evaluating 37.6% more candidates directly and raising reference recall by 10.4% with +0.094 reference / +0.072 external utility gains). Alongside **[TODO: pending ablations, iso-utility/AUC curves, and headroom decomposition]**, we transparently characterize statistical heterogeneity, scheduling overhead, selective grouping frequency, and boundary regimes—including why quota-bounded (`LIMIT K`) queries behave differently under early stopping.
+
+> **【段意与写作参考｜第 5 段：提出 DeciProbe 与四条紧扣主线的贡献】**
+> - 每条贡献严格对应后文一节（§3 / §4 / §5 / §6），完全不再主打 `LIMIT K`，把 `LIMIT K` 作为 §6.5 的诚实边界与负结果分析；把 `Score` 准确放进 §4.3 的程度谓词补充扩展；数字严格对齐 [docs/experiments/main4/README.md](docs/experiments/main4/README.md)。
 
 ## 2. System Overview
 
