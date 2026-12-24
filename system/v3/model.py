@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import cached_property
 from math import ceil, floor, isclose, isfinite
 from typing import Literal
 
 from system.contracts import ActionSpec, Observation
 from system.v2.contract import QueryContract
 from system.v2.gates import existence, witness_gate
+
+from .contract import Contract, Problem, compile_contract
 
 NS = 10**9
 
@@ -81,12 +84,25 @@ class Task:
             raise ValueError("missing same-tier direct verification")
         if any((ref.tier, c) not in points for c in self.domain):
             raise ValueError("missing reference request")
+        _ = self.problem  # also validate the common query clauses
+
+    @cached_property
+    def problem(self) -> Problem:
+        return compile_contract(
+            Contract(
+                self.query,
+                coverage={"logical": "logical_full", "direct": "direct_full"}.get(
+                    self.coverage, "best_effort"
+                ),
+                evidence="reference_only" if self.reference_only else "any_direct",
+                objective="min_cost_under_quality" if self.full else "max_utility_under_budget",
+                risk=self.risk,
+            )
+        )
 
     @property
     def cap(self) -> int:
-        b = self.query.budgets
-        caps = [b.exec] + [p.cap for p in b.pools if "exec" in p.accounts]
-        return floor(Fraction(str(min(caps))) * NS)
+        return floor(Fraction(str(self.problem.cap)) * NS)
 
     @property
     def full(self) -> bool:
@@ -158,17 +174,17 @@ class History:
         return out
 
     def returned(self, task: Task) -> tuple[str, ...]:
-        q = task.query
-        reward = Fraction(str(q.r_tp)) + Fraction(str(q.l_fn))
-        loss = Fraction(str(q.F))
-        ranked = []
-        for cid, (tier, p) in self.evidence(task).items():
-            if task.reference_only and (tier != q.reference.tier or p != 1):
-                continue
-            gain = reward * p - loss * (1 - p)
-            if gain >= 0:
-                ranked.append((-gain, cid))
-        return tuple(cid for _, cid in sorted(ranked)[: q.limit])
+        return task.problem.admit(self.evidence(task))
+
+
+def group_gate(kind, probabilities, fresh, theta_open, theta0, theta1):
+    """Use the same pure readout rules for finite settlement and calibration."""
+    if kind == "S1":
+        q = None if probabilities is None else probabilities[1]
+        return existence(q, fresh, theta_open)
+    if kind == "S2":
+        return witness_gate(probabilities, fresh, theta0, theta1)
+    raise ValueError("unsupported group")
 
 
 def settle(task: Task, h: History, obs: Observation, reserved_ns: int) -> History:
@@ -187,12 +203,9 @@ def settle(task: Task, h: History, obs: Observation, reserved_ns: int) -> Histor
             failed += (a.key,)
     else:
         fresh = tuple(range(len(a.members)))
-        if a.kind == "S1":
-            gate = existence(None if p is None else p[1], fresh, 0.5)
-        else:
-            gate = witness_gate(p, fresh, 0.9, 0.95)
+        gate = group_gate(a.kind, p, fresh, 0.5, 0.9, 0.95)
         branch = gate.branch if p is not None else "invalid_expand"
-        verify = fresh if task.coverage == "direct" else gate.verify
+        verify = gate.verify if task.problem.may_close else fresh
         pending = tuple(task.direct(a.members[i], a.tier) for i in verify)
         closed = closed.union(a.members[i] for i in fresh if i not in verify)
     receipt = Receipt(obs, reserved_ns, fee, branch)

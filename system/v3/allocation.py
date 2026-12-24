@@ -14,6 +14,8 @@ from math import fsum, isfinite
 
 from system.contracts import ActionSpec
 
+from .contract import Problem
+
 
 @dataclass(frozen=True)
 class Offer:
@@ -21,11 +23,14 @@ class Offer:
     gain: float
     cost: float
     verify: tuple[tuple[ActionSpec, float], ...] = ()
+    loss: float | None = None
 
     def __post_init__(self):
         a = self.action
         if not isfinite(self.gain) or not isfinite(self.cost) or self.cost <= 0:
             raise ValueError("invalid estimate")
+        if self.loss is not None and (not isfinite(self.loss) or self.loss < 0):
+            raise ValueError("invalid estimated paired loss")
         if not a.members or len(set(a.members)) != len(a.members):
             raise ValueError("invalid member list")
         if a.kind == "S0":
@@ -102,10 +107,8 @@ class Allocation:
     price: float
 
 
-def allocate(offers: Iterable[Offer], budget: float) -> Allocation:
-    """Round a fractional allocation down and try smaller remaining increments."""
-    if not isfinite(budget) or budget < 0:
-        raise ValueError("need a finite nonnegative budget")
+def blocks(offers: Iterable[Offer]):
+    """Share the same disjoint alternatives across the two objectives."""
     direct, groups = defaultdict(list), defaultdict(list)
     seen = set()
     for a in offers:
@@ -117,15 +120,22 @@ def allocate(offers: Iterable[Offer], budget: float) -> Allocation:
         else:
             groups[a.action.members].append(a)
     grouped = set()
-    hulls = []
+    partition = []
     for members, alternatives in groups.items():
         if grouped.intersection(members) or any(c not in direct for c in members):
             raise ValueError("require disjoint original groups with direct alternatives")
         grouped.update(members)
-        hulls.append(_block(members, direct, alternatives))
-    hulls.extend(
-        _hull(Point.of((a,)) for a in options) for c, options in direct.items() if c not in grouped
-    )
+        partition.append((members, alternatives))
+    partition.extend(((c,), ()) for c in direct if c not in grouped)
+    return direct, partition
+
+
+def allocate(offers: Iterable[Offer], budget: float) -> Allocation:
+    """Round a fractional allocation down and try smaller remaining increments."""
+    if not isfinite(budget) or budget < 0:
+        raise ValueError("need a finite nonnegative budget")
+    direct, partition = blocks(offers)
+    hulls = [_block(members, direct, alternatives) for members, alternatives in partition]
     at = [0] * len(hulls)
     remaining = budget
     price = 0.0
@@ -143,3 +153,40 @@ def allocate(offers: Iterable[Offer], budget: float) -> Allocation:
     # also handles unused budget when every positive increment fits.
     relaxed = price * budget + fsum(max(p.gain - price * p.cost for p in hull) for hull in hulls)
     return Allocation(selected, max(relaxed, selected.gain), price)
+
+
+@dataclass(frozen=True)
+class Replacement:
+    price: float
+    considered: int
+    retained: int
+    best_margin: float | None
+
+
+def price_replacements(
+    problem: Problem, offers: tuple[Offer, ...]
+) -> tuple[tuple[Offer, ...], Replacement]:
+    """Price displaced work at the direct-only fractional optimum.
+
+    This screen generates a challenger, not a proof of integer dominance.
+    A whole direct program stays in competition even if a group passes.
+    """
+    problem.require_additive()
+    if problem.minimize:
+        raise ValueError("use the mandatory-coverage solver")
+    direct, partition = blocks(offers)
+    singles = [a for menu in direct.values() for a in menu]
+    price = allocate(singles, problem.cap).price
+    retained, margins = [], []
+    for members, alternatives in partition:
+        if not alternatives:
+            continue
+        displaced = fsum(max(0, max(a.gain - price * a.cost for a in direct[c])) for c in members)
+        for group in alternatives:
+            margin = group.gain - price * group.cost - displaced
+            margins.append(margin)
+            if margin > 0:
+                retained.append(group)
+    return tuple(singles + retained), Replacement(
+        price, len(margins), len(retained), max(margins, default=None)
+    )

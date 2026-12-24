@@ -10,7 +10,8 @@ from math import ceil, fsum, isfinite
 
 from system.contracts import ActionSpec
 
-from .allocation import Offer, allocate
+from .allocation import Offer, allocate, price_replacements
+from .contract import Problem
 
 WIDTHS = (1, 4, 8, 16, 32, 64)
 
@@ -20,6 +21,38 @@ class Prices:
 
     def __init__(self, call_cost: Callable[[str, str, int, int], float]):
         self._price = lru_cache(maxsize=200_000)(call_cost)
+        self._rows = lru_cache(maxsize=32768)(self._row)
+        self._upper = lru_cache(maxsize=32768)(self._max_price)
+
+    def _max_price(self, tier, kind, tokens):
+        highest = 0.0
+        for w in range(1, 65):
+            price = self._price(tier, kind, tokens, w)
+            if price <= 0 or not isfinite(price):
+                raise ValueError("unpriced request")
+            highest = max(highest, price)
+        return highest
+
+    def upper(self, a: ActionSpec):
+        return self._upper(a.tier, a.kind, a.tokens)
+
+    def hold(self, offer: Offer):
+        return self.upper(offer.action) + fsum(self.upper(v) for v, _ in offer.verify)
+
+    def _row(self, tier, kind, tokens, scale, width):
+        costs = []
+        for w in range(1, width + 1):
+            price = self._price(tier, kind, tokens, w)
+            if price <= 0 or not isfinite(price):
+                raise ValueError("unpriced request")
+            num, den = price.as_integer_ratio()
+            if scale % den:
+                raise ValueError("tariff needs finer units")
+            costs.append(num * (scale // den))
+        return tuple(costs)
+
+    def integer_row(self, action, scale, width=64):
+        return self._rows(action.tier, action.kind, action.tokens, scale, width)
 
     def __call__(self, action: ActionSpec, width: int) -> float:
         if not 1 <= width <= WIDTHS[-1]:
@@ -29,13 +62,13 @@ class Prices:
             raise ValueError("unpriced request")
         return price
 
-    def offer(self, a: ActionSpec, gain: float, verify=()) -> Offer:
+    def offer(self, a: ActionSpec, gain: float, verify=(), *, loss=None) -> Offer:
         """Optimistic additive surrogate. Widths are coupled at dispatch."""
         widths = WIDTHS if not verify else [w for w in WIDTHS if w * len(verify) <= WIDTHS[-1]]
         cost = min(self(a, w) for w in widths) + fsum(
             probability * min(self(v, w) for w in WIDTHS) for v, probability in verify
         )
-        return Offer(a, gain, cost, verify)
+        return Offer(a, gain, cost, verify, loss)
 
 
 @dataclass(frozen=True)
@@ -49,8 +82,7 @@ class Wave:
 def quote_wave(batch: tuple[Offer, ...], prices: Prices) -> Wave:
     """Price the opening wave and hold enough for every possible verification subset.
 
-    For the pilot surface each member price is linear in log(width) between
-    consecutive knots. The maximum is attained at a knot. This envelope also
+    Check all possible widths, including non-knot tails. This envelope also
     covers the host's intermediate width-32 commitment. Verification runs in
     a dedicated wave, before any new work.
     """
@@ -63,7 +95,7 @@ def quote_wave(batch: tuple[Offer, ...], prices: Prices) -> Wave:
     checks = [pair for a in batch for pair in a.verify]
     expected_width = max(1, ceil(fsum(p for _, p in checks)))
     predicted = charge + fsum(p * prices(v, expected_width) for v, p in checks)
-    reserve = charge + fsum(max(prices(v, w) for w in WIDTHS) for v, _ in checks)
+    reserve = charge + fsum(prices.upper(v) for v, _ in checks)
     return Wave(batch, fsum(a.gain for a in batch), predicted, reserve)
 
 
@@ -134,7 +166,28 @@ class WaveProgram:
     another wave. Declining or trimming a proposal invalidates this program.
     """
 
-    def __init__(self, offers: tuple[Offer, ...], prices: Prices, rank: dict[str, int], cap: float):
+    def __init__(
+        self,
+        offers: tuple[Offer, ...],
+        prices: Prices,
+        rank: dict[str, int],
+        cap: float,
+        *,
+        problem: Problem | None = None,
+    ):
+        self.replacement = None
+        if problem:
+            problem.require_additive()
+            if problem.minimize or problem.cap != cap:
+                raise ValueError("expected a fresh budget program at the compiled cap")
+            if any(
+                problem.contract.evidence == "reference_only"
+                and o.action.tier != problem.query.reference.tier
+                for o in offers
+            ):
+                raise ValueError("ineligible single-pass evidence")
+            if any(a.verify for a in offers):
+                offers, self.replacement = price_replacements(problem, offers)
         self._direct = tuple(a for a in offers if a.action.kind == "S0")
         self._prices = prices
         self._rank = rank

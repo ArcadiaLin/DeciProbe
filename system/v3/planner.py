@@ -38,7 +38,7 @@ class Estimate:
     reference_gap: Fraction | None
 
     def score(self, task: Task) -> Fraction:
-        return -self.cost_ns if task.full else self.gain
+        return task.problem.score(self.gain, self.cost_ns)
 
 
 class Unsupported(Exception):
