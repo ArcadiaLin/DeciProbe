@@ -54,7 +54,7 @@ uv run --locked python -m experiments.v3_pilot test --out runs/v3-pilot-new
 uv run --locked python -m experiments.v3_pilot verify --out runs/v3-pilot-new
 ```
 
-使用新目录。第一步回放写入输入及代码哈希、150 份校准轨迹和选择文件。第二步校验锁，再写 30 份测试轨迹及配对差。原快照版本以 `89161660caed` 开头，v2 表以 `d95f06676823` 开头。完整哈希见入口和本地 `manifest.json`。`verify` 只读重算选择、原版独立审计、定价、账户、每次组预留、评估及诊断，并校验轨迹摘要。发现失败保留已写文件并停止，不跳过失败种子。审计和计分都在程序冻结后执行。当地运行时间会改变文件校验和，复跑应对照请求序列、结果集合、费用和配对差。
+使用新目录。第一步回放写入输入及代码哈希、150 份校准轨迹和选择文件。第二步校验锁，再写 30 份测试轨迹及配对差。原快照版本以 `89161660caed` 开头，v2 表以 `d95f06676823` 开头。完整哈希见入口和本地 `manifest.json`。`verify` 只读重算选择、原版独立审计、定价、账户、每次组预留、评估及诊断，并校验轨迹摘要。发现失败保留已写文件并停止，不跳过失败种子。审计和计分都在程序冻结后执行。每次记录的 CPU 时间会改变文件校验和，复跑应对照请求序列、结果集合、费用和配对差。
 
 ## 事后检查一条简单的宽批队列
 
@@ -66,3 +66,5 @@ uv run --locked python -m experiments.v3_pilot verify --out runs/v3-pilot-new
 uv run --locked python -m experiments.v3_pilot_check --primary runs/v3-pilot-new --out runs/v3-width-new
 uv run --locked python -m experiments.v3_pilot_check --primary runs/v3-pilot-new --out runs/v3-width-new --verify
 ```
+
+最后可按[报告第 7 节](PILOT_RESULTS.md)读取原始轨迹和便携表，核算原基线逐波选批的价格门槛、固定队列可付的最长前缀和判组涉及的两部分效用差。

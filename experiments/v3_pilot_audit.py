@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from functools import lru_cache
-from math import ceil, fsum
+from math import ceil, fsum, isclose
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -97,6 +97,45 @@ def group_contribution(grouped, direct, target):
     }
 
 
+def width_comparison(doc, tokens, surface):
+    """Recover the 32 vs 64 trade-off for the leading item in each dispatched B wave."""
+    if doc["config"]["contract"]["limit"] is not None:
+        raise ValueError("finite quotas also affect the batch score")
+    discounts = defaultdict(list)
+    targets = Counter()
+    for wave in doc["waves"]:
+        if not wave.get("requests"):
+            continue
+        batch = wave["policy"]["batch"]
+        first = wave["requests"][0]
+        if first["kind"] != "S0" or batch["available"] < 64:
+            raise ValueError("both target widths must be available for a direct scan")
+        tier = first["tier"]
+        length = tokens[first["members"][0], tier]
+        cost32 = surface.call_cost(tier, "S0", length, 32)
+        cost64 = surface.call_cost(tier, "S0", length, 64)
+        beta = batch["beta"]
+        threshold = (1 + 31 * beta) / (1 + 63 * beta)
+        ratio = cost64 / cost32
+        scores = batch["scores"]
+        if not isclose(scores["32"] / scores["64"], ratio / threshold, rel_tol=1e-10):
+            raise ValueError("batch scores do not match pricing and penalty")
+        discounts[beta].append(1 - ratio)
+        targets[batch["w"]] += 1
+    return {
+        "targets": dict(targets),
+        "by_beta": {
+            str(b): {
+                "count": len(values),
+                "minimum_discount": min(values),
+                "maximum_discount": max(values),
+                "required_discount": 32 * b / (1 + 63 * b),
+            }
+            for b, values in sorted(discounts.items())
+        },
+    }
+
+
 def task_report(task, primary, width, surface, rows, control):
     def table(name, columns):
         return pq.read_table(
@@ -147,6 +186,8 @@ def task_report(task, primary, width, surface, rows, control):
             or costs[len(actions)] / SCALE > row["exec_cost"] + pilot.TOL
         ):
             raise ValueError("unexpected prefix bound or reachable cascade phase")
+        b = rows[task, row["queue"], seed]
+        adaptive = frozen(primary, b["program"], seed, b["trace_sha256"])
         report.append(
             {
                 "seed": seed,
@@ -154,6 +195,7 @@ def task_report(task, primary, width, surface, rows, control):
                 "max_calls": n,
                 "widths": dict(Counter(cuts)),
                 "minimum_cost": costs[n] / SCALE,
+                "adaptive": width_comparison(adaptive, tokens, surface),
             }
         )
 
