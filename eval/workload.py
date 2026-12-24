@@ -18,6 +18,7 @@ import os
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from hashlib import sha256
@@ -707,8 +708,31 @@ def check_bundle_context_clean(bundle, *, context_limit: int = 32768) -> dict:
     }
 
 
+class BundleCheck:
+    """Offline inventory checks shared across traces of one immutable ReplayBundle."""
+
+    def __init__(self, bundle, context_limit: int = 32768):
+        self.bundle = bundle
+        self.limit = context_limit
+        self._report = check_bundle_context_clean(bundle, context_limit=context_limit)
+        self.actions = {a.key: a for a in bundle.actions}
+        self.domain = frozenset(c.candidate_id for c in bundle.candidates)
+        obs = {o.key: o for o in bundle.observations}
+        self.direct = defaultdict(dict)
+        for a in bundle.actions:
+            if a.kind == "S0" and len(a.members) == 1:
+                o = obs.get(a.key)
+                if o and not (o.invalid or o.overflow) and len(o.probabilities) == 2:
+                    self.direct[a.tier][a.members[0]] = o.probabilities[1]
+
+    def report(self, bundle, context_limit):
+        if self.bundle is not bundle or self.limit != context_limit:
+            raise ValueError("bundle check belongs to another inventory")
+        return deepcopy(self._report)
+
+
 def check_result_context_clean(doc: Mapping, *, bundle=None, context_limit: int = 32768,
-                               task=None, split=None) -> dict:
+                               task=None, split=None, check: BundleCheck | None = None) -> dict:
     """A clean claim requires the original, complete frozen bundle."""
     unverified = [c for c, r in (doc.get("unverified") or {}).items() if "overflow" in str(r).lower()]
     issues = []
@@ -716,7 +740,8 @@ def check_result_context_clean(doc: Mapping, *, bundle=None, context_limit: int 
     if bundle is None:
         issues.append("missing frozen bundle")
     else:
-        report = check_bundle_context_clean(bundle, context_limit=context_limit)
+        check = check or BundleCheck(bundle, context_limit)
+        report = check.report(bundle, context_limit)
         prov = doc.get("provenance", {})
         binding = dict(bundle.provenance)
         for key, expected in (("task", task), ("split", split), ("snapshot", prov.get("snapshot"))):
@@ -724,18 +749,13 @@ def check_result_context_clean(doc: Mapping, *, bundle=None, context_limit: int 
                 expected is not None and any(p.get(key, expected) != expected for p in (prov, binding))
             ):
                 issues.append(f"{key} mismatch")
-        domain = {c.candidate_id for c in bundle.candidates}
+        domain = check.domain
         if domain != set(doc["decisions"]) or not domain.issuperset(doc["returned"]):
             issues.append("domain mismatch")
         ref = doc["config"]["contract"]["reference"]["tier"]
-        obs = {o.key: o for o in bundle.observations}
-        if domain != {
-            a.members[0] for a in bundle.actions
-            if a.kind == "S0" and a.tier == ref and a.members and a.key in obs
-            and not obs[a.key].invalid and len(obs[a.key].probabilities) == 2
-        }:
+        if domain != check.direct[ref].keys():
             issues.append("incomplete valid reference actions")
-        actions = {a.key: a for a in bundle.actions}
+        actions = check.actions
         for wave in doc["waves"]:
             for r in wave.get("requests", ()):
                 a = actions.get(r["key"])

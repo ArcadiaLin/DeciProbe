@@ -20,7 +20,7 @@ from system.v2.trace import settled_by_unit
 from system.v2.utility import paired_difference
 
 from .loaders import ROOT, manifest
-from .workload import action_inventory_hash, check_result_context_clean
+from .workload import BundleCheck, action_inventory_hash, check_result_context_clean
 
 SNAP = {"test": ROOT / "acquisition" / "external-natural-v1", "cal": ROOT / "acquisition" / "development-v1"}
 
@@ -121,6 +121,31 @@ def _reference_returned(ref_labels: dict[str, int], K: float, l_fp: float) -> li
     return pos + neg[: k_int - len(pos)]
 
 
+class InventoryCheck:
+    """Reuse the disk comparison only for the same immutable bundle and snapshot file."""
+
+    def __init__(self):
+        self._check = self._identity = None
+
+    def verify(self, snapshot, task, split, bundle):
+        path = snapshot.path / f"{task}.jsonl"
+        if task not in snapshot.meta["files"] or Path(task).name != task:
+            raise ValueError("task outside snapshot")
+        st = path.stat()
+        identity = (path.resolve(), snapshot.version, task, split, st.st_dev, st.st_ino,
+                    st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        if self._check is not None and self._check.bundle is bundle and self._identity == identity:
+            return self._check
+        frozen = snapshot.bundle(task, split)
+        if action_inventory_hash(frozen.actions) != action_inventory_hash(bundle.actions):
+            raise ValueError("formal clean-context workload inventory mismatch")
+        if frozen.observations != bundle.observations:
+            raise ValueError("formal clean-context workload observation mismatch")
+        del frozen
+        self._check, self._identity = BundleCheck(bundle), identity
+        return self._check
+
+
 def evaluate_result(
     result,
     task: str,
@@ -130,6 +155,7 @@ def evaluate_result(
     gold=None,
     bundle=None,
     require_clean_context: bool = False,
+    inventory_check: InventoryCheck | None = None,
 ) -> dict:
     doc = result.to_json() if hasattr(result, "to_json") else result
     q = doc["config"]["contract"]
@@ -139,6 +165,7 @@ def evaluate_result(
     tie_rule = q["reference"].get("tie_rule", "ge")
     if require_clean_context and bundle is None:
         raise ValueError("formal clean-context workload requires the original frozen bundle")
+    check = None
     if require_clean_context:
         provenance = doc.get("provenance", {})
         path = provenance.get("snapshot_dir")
@@ -147,19 +174,13 @@ def evaluate_result(
             snapshot = Snapshot(path)
             if provenance.get("snapshot") != snapshot.version:
                 raise ValueError("formal clean-context workload snapshot mismatch")
-            frozen = snapshot.bundle(task, split)
-            if action_inventory_hash(frozen.actions) != action_inventory_hash(bundle.actions):
-                raise ValueError("formal clean-context workload inventory mismatch")
-        obs = {o.key: o for o in bundle.observations}
-        frozen_labels = {}
-        for a in bundle.actions:
-            if a.kind != "S0" or a.tier != ref_tier or len(a.members) != 1:
-                continue
-            o = obs.get(a.key)
-            if o and not (o.invalid or o.overflow) and len(o.probabilities) == 2:
-                p = o.probabilities[1]
-                if 0 <= p <= 1:
-                    frozen_labels[a.members[0]] = int(p >= thr if tie_rule == "ge" else p > thr)
+            check = (inventory_check or InventoryCheck()).verify(snapshot, task, split, bundle)
+        else:
+            check = BundleCheck(bundle)
+        frozen_labels = {
+            c: int(p >= thr if tie_rule == "ge" else p > thr)
+            for c, p in check.direct[ref_tier].items() if 0 <= p <= 1
+        }
         if ref_labels is None:
             ref_labels = frozen_labels
         elif any(ref_labels.get(c) != frozen_labels.get(c) for c in doc["decisions"]):
@@ -190,7 +211,7 @@ def evaluate_result(
         ref_vs_gold = score(ref_ret, gold, K, *w)
         ref_all = _reference_returned(ref_labels, inf, max(q["l_fp"], 1e-12))
         ref_exh_vs_gold = score(ref_all, gold, inf, *w)
-    ctx_check = check_result_context_clean(doc, bundle=bundle, task=task, split=split)
+    ctx_check = check_result_context_clean(doc, bundle=bundle, task=task, split=split, check=check)
     out = {
         "reference": reference,
         "reference_coverage": len(ref_labels) / len(domain) if domain else 1.0,

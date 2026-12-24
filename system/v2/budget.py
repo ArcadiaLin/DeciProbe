@@ -53,11 +53,20 @@ class Ledger:
     _tot: dict[tuple[str, str], float] = field(default_factory=dict)
 
     def __post_init__(self):
+        # Preserve insertion order and fsum rounding while avoiding a scan
+        # of the much larger ordinary execution ledger at every reservation.
+        self._extras = {k: e for k, e in self.entries.items() if e.extra}
         for a in ACCOUNTS:
             for s in STATES:
                 self._tot[a, s] = 0.0
 
     # -- bookkeeping -------------------------------------------------------------------------
+    def _insert(self, e: Entry) -> None:
+        self.entries[e.key] = e
+        if e.extra:
+            self._extras[e.key] = e
+        self._add(e, +1)
+
     def _add(self, e: Entry, sign: float) -> None:
         self._tot[e.account, e.state] += sign * e.amount
 
@@ -90,7 +99,7 @@ class Ledger:
         return room
 
     def extra_used(self) -> float:
-        return fsum(e.amount for e in self.entries.values() if e.extra)
+        return fsum(e.amount for e in self._extras.values())
 
     def release_tune(self) -> float:
         """One-way transfer of unused auto-reserved funds, never independent caps."""
@@ -137,16 +146,14 @@ class Ledger:
         if not self.can_reserve(account, need):
             return False
         e = Entry(key, account, "new", float(amount), purpose, extra, predicted=float(amount))
-        self.entries[key] = e
-        self._add(e, +1)
+        self._insert(e)
         self.events.append(("reserve", key, account, amount))
         if followup:
             fk, fa = followup
             if fk in self.entries:
                 raise ValueError(f"duplicate follow-up key {fk}")
             c = Entry(fk, account, "committed", float(fa), "commitment", extra)
-            self.entries[fk] = c
-            self._add(c, +1)
+            self._insert(c)
             self.events.append(("commit", fk, account, fa))
         return True
 
@@ -156,8 +163,7 @@ class Ledger:
         if not self.can_reserve(account, amount):
             return False
         c = Entry(key, account, "committed", float(amount), purpose, extra)
-        self.entries[key] = c
-        self._add(c, +1)
+        self._insert(c)
         self.events.append(("commit", key, account, amount))
         return True
 
@@ -198,8 +204,7 @@ class Ledger:
         c.amount -= take
         self._add(c, +1)
         e = Entry(action_key, c.account, "new", float(amount), purpose, extra or c.extra, predicted=amount)
-        self.entries[action_key] = e
-        self._add(e, +1)
+        self._insert(e)
         self.events.append(("draw", action_key, c.account, amount))
         return True
 
@@ -212,6 +217,8 @@ class Ledger:
             raise ValueError(f"cannot release {e.state} entry {key}")
         self._add(e, -1)
         del self.entries[key]
+        if e.extra:
+            del self._extras[key]
         self.events.append(("release", key, e.account, e.amount))
         return e.amount
 

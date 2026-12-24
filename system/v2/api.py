@@ -433,7 +433,12 @@ def run_config(cfg, *, out_dir=None, data: TaskData | None = None, catalog: Cata
                 for src in catalog.sources:
                     if src != "cold_start":
                         snap._verified_path(src.split(":")[1])
-    _, cm = make_backend(backend, data)
+    if backend.get("kind", "wave_surface") == "wave_surface" and "instance" not in backend:
+        # The contract needs only pricing. Construct the actual replay index
+        # once in run_query, avoiding a second copy of every action and score.
+        cm = CostModel(surface=surface, mode="surface", reference_w=int(backend.get("reference_w", 32)))
+    else:
+        _, cm = make_backend(backend, data)
     contract = contract_from(cfg.get("query", {}), data, cm)
     strat = cfg.get("strategy", {"name": "optimizer"})
     if isinstance(strat, str):

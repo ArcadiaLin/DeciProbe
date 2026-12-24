@@ -53,6 +53,7 @@ class OptimizerPolicy:
         self._up_cache: dict[str, tuple] = {}
         self._gptr: dict = {}
         self._wcache: dict = {}
+        self._group_facts: dict = {}
 
     # ================================================================== entry
     def propose(self, E: Engine, rec) -> Proposal:
@@ -965,6 +966,15 @@ class OptimizerPolicy:
         key = (b, kind, t, k)
         i = self._gptr.get(key, 0)
         out, scanned = [], 0
+        # A new scan often overlaps most of the prior window. Only reuse
+        # one-wave-old facts about the same frozen members, when none was
+        # touched. Current locks and conflicts are always rechecked below.
+        prev_wave, version, prior = self._group_facts.get(key, (-1, None, {}))
+        if prev_wave != E.wave - 1 or version != E.map_version:
+            prior = {}
+        facts = {}
+        self._group_facts[key] = (E.wave, E.map_version, facts)
+
         def dead(g):  # used, non-dispatchable, or fewer than two members can ever need a same-tier judgment
             if g.key in E.used_groups or not E.costs.dispatchable(g):
                 return True
@@ -978,7 +988,9 @@ class OptimizerPolicy:
                     and (it.best is None or E.store.rank[it.best] < r_t)
                 ):
                     live += 1
-            return live < 2
+                    if live == 2:
+                        return False
+            return True
 
         while i < len(lst) and dead(lst[i]):
             i += 1
@@ -991,16 +1003,26 @@ class OptimizerPolicy:
                 continue
             scanned += 1
             seen_members.update(g.members)
-            if kind == "S1" and E.group_known_positive(g, t):
-                continue  # an existing same-tier positive already opens the group: price members directly
-            fr = E.fresh_positions(g, t)
-            if len(fr) < 2 or any(g.members[x] in covered or g.members[x] in E.locked_cids for x in fr):
+            if g.key in prior and E.touched_wave.isdisjoint(g.members):
+                facts[g.key] = prior[g.key]
+            else:
+                facts[g.key] = None
+                if kind == "S1" and E.group_known_positive(g, t):
+                    continue  # price known-positive groups directly
+                fr = E.fresh_positions(g, t)
+                if len(fr) < 2:
+                    continue
+                cd = [E.c_dir(t, g.members[x]) for x in fr]
+                if inf in cd:
+                    continue
+                cg = E.costs.call(g, E.P.reference_w)
+                if cg >= E.P.valuation.rho_max * sum(cd):
+                    continue
+                facts[g.key] = (fr, cg, cd)
+            if facts[g.key] is None:
                 continue
-            cd = [E.c_dir(t, g.members[x]) for x in fr]
-            if any(c == inf for c in cd):
-                continue
-            cg = E.costs.call(g, E.P.reference_w)
-            if cg >= E.P.valuation.rho_max * sum(cd):
+            fr, cg, cd = facts[g.key]
+            if any(g.members[x] in covered or g.members[x] in E.locked_cids for x in fr):
                 continue
             covered.update(g.members[x] for x in fr)
             out.append((g, fr, cg, cd))
@@ -1469,6 +1491,10 @@ class OptimizerPolicy:
                     break
         up_units = self._upgrade_units(E, mu) if E.m.upgrades else {}
         for u, hull in up_units.items():
+            # Tiny positive gains can be dominated by DEFER at hull precision.
+            # This unit then has no paid upgrade, even with a frozen price.
+            if len(hull) < 2:
+                continue
             best = max(hull[1:], key=lambda pt: (pt.G - lam * pt.C, -pt.C))
             if best.G - lam * best.C >= 0:
                 reqs.append(Request(E.point[best.tier, u[3:]], "upgrade", gain=best.G, predicted=best.C, reason=f"frozen:{best.name}"))

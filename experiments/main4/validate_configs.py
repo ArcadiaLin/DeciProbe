@@ -136,7 +136,10 @@ def validate_all(*, check_local_manifest: bool = True) -> dict[str, Any]:
             raise ValueError(f"workload inventory SHA-256 mismatch: protocol={wa['inventory_sha256']} vs manifest={inv}")
         if man["total_test_candidates"] != wa["total_test_candidates"] or man["total_cal_candidates"] != wa["total_cal_candidates"]:
             raise ValueError("candidate count mismatch against workload-a-v1/manifest.json")
-        if man["max_verified_prompt_tokens"] if "max_verified_prompt_tokens" in man else man["context_validation"]["max_prompt_tokens"] != wa["max_verified_prompt_tokens"]:
+        maximum = man.get("max_verified_prompt_tokens")
+        if maximum is None:
+            maximum = man["context_validation"]["max_prompt_tokens"]
+        if maximum != wa["max_verified_prompt_tokens"]:
             raise ValueError("max_verified_prompt_tokens mismatch against workload-a-v1/manifest.json")
         manifest_verified = True
 

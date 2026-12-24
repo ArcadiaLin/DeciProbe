@@ -213,6 +213,9 @@ class StaticReductionPolicy:
                     )
                 )
                 covered.update(g.members)
+                # The remaining groups only constrain fallback S0 slots.
+                if len(reqs) == self.w:
+                    break
             else:
                 future_grouped.update(g.members[x] for x in fr)
 

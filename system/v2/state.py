@@ -156,6 +156,8 @@ class EvidenceStore:
         r = self.rank[tier]
         if it.best is not None and self.rank[it.best] >= r:
             return True
+        if not it.inflight:
+            return False
         return any(self.rank[t] >= r for t in it.inflight if t in self.rank)
 
     def needs_tier(self, cid: str, tier: str) -> bool:

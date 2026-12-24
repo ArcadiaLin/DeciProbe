@@ -26,6 +26,10 @@ def settled_by_unit(ledger: dict, budgets: dict) -> dict[str, float]:
 
 
 def _clean(x):
+    if x is None or type(x) in (str, int, bool):
+        return x
+    if type(x) is float and isfinite(x):
+        return x
     if isinstance(x, np.ndarray):
         x = x.tolist()
     elif isinstance(x, np.generic):

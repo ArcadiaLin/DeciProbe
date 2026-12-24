@@ -586,3 +586,26 @@ def test_eval_fields_tail_guard_window_and_map_fit_extreme_logits():
 
     fit = map_fit(np.array([-1e4, 1e4]), np.array([0.0, 1.0]), np.zeros(2), np.eye(2))
     assert np.all(np.isfinite(fit.theta))
+
+
+def test_frozen_execution_skips_defer_only_upgrade(monkeypatch):
+    from system.v2.frontier import DEFER, PlanPoint, upper_hull
+
+    bundle, _ = make_bundle(12, seed=17)
+    policy = OptimizerPolicy(freeze_after_waves=3)
+    eng = Engine(
+        contract(exec=15.0), make_catalog(), bundle, ReplayBackend(bundle), policy=policy,
+        mechanisms=Mechanisms(upgrades=True, rewave=False), cost_model=CostModel(mode="static"),
+    )
+    policy.frozen = {"choices": {}, "lam": 0.0}
+    up = "up:c000"
+    tiny = upper_hull([PlanPoint(up, "tiny", G=1e-16, C=1.0, tier=REF)], up)
+    assert len(tiny) == 1 and tiny[0].name == DEFER
+    units = {up: tiny}
+    monkeypatch.setattr(policy, "_upgrade_units", lambda *_: units)
+    assert policy._execute_frozen(eng, {}).stop == "no_positive_gain"
+    up2 = "up:c001"
+    units[up2] = upper_hull([PlanPoint(up2, "useful", G=0.2, C=1.0, tier=REF)], up2)
+    proposal = policy._execute_frozen(eng, {})
+    assert proposal.stop is None
+    assert [r.action.members for r in proposal.requests] == [("c001",)]

@@ -227,8 +227,13 @@ class Engine:
 
     def _unlock_groups(self):
         self.groups_all = []
+        # Visibility is a function of the bucket and current payments. Refresh
+        # on every materialization, sharing the decision only within this pass.
+        unlocked: dict[str, bool] = {}
         for a in self._frozen_groups:
-            if self.group_unlocked(a):
+            if a.bucket not in unlocked:
+                unlocked[a.bucket] = self.group_unlocked(a)
+            if unlocked[a.bucket]:
                 self.actions[a.key] = a
                 if len(a.members) >= 2:
                     self.groups_all.append(a)
@@ -334,15 +339,18 @@ class Engine:
         return parts[1] if len(parts) >= 2 and parts[1] else None
 
     def _index_groups(self) -> None:
-        bucket_of = {c: self.store.items[c].bucket for c in self.cands}
         self.group_index: dict[tuple[str, str, str, int], list[ActionSpec]] = defaultdict(list)
         allowed = {(k, n) for k, n in self.m.groups}
-        present_schemes = {s for a in self.groups_all if (s := self._group_scheme(a.bucket)) is not None}
+        if not allowed or not self.groups_all:
+            return
+        bucket_of = {c: self.store.items[c].bucket for c in self.cands}
+        schemes = {name: self._group_scheme(name) for name in {a.bucket for a in self.groups_all}}
+        present_schemes = set(schemes.values()) - {None}
         strict_scheme = self.scheme.name in present_schemes or len(present_schemes) > 1
         for a in self.groups_all:
-            if (a.kind, a.k) not in allowed or a.tier not in self.tiers or not self.group_unlocked(a):
+            if (a.kind, a.k) not in allowed or a.tier not in self.tiers:
                 continue
-            if strict_scheme and self._group_scheme(a.bucket) != self.scheme.name:
+            if strict_scheme and schemes[a.bucket] != self.scheme.name:
                 continue  # multi-scheme bundles never reuse another partition's approximate groups
             bs = {bucket_of[c] for c in a.members}
             if len(bs) != 1:
@@ -350,7 +358,7 @@ class Engine:
             self.group_index[next(iter(bs)), a.kind, a.tier, a.k].append(a)
         for key, lst in self.group_index.items():
             B = self.buckets[key[0]]
-            pos = {c: i for i, c in enumerate(B.order)}
+            pos = B.order_pos
             lst.sort(key=lambda a: (min(pos.get(c, 1 << 30) for c in a.members), a.key))
 
     def remove_from_pool(self, cid: str) -> None:
@@ -762,7 +770,7 @@ class Engine:
     def _plan_wave(self, obligations, prop: Proposal, anchors, gamma: float, alpha_cap: float, count_tune: bool):
         obl = list(obligations)
         anc = list(anchors)
-        seen = {r.action.key for r in obl} | self.dispatched
+        seen = {r.action.key for r in obl}
         rejected: list[tuple[str, str]] = []
         locked = {c for ob in self.obligations.values() for c in ob["members"]}
         grouped: dict[str, str] = {}
@@ -772,7 +780,7 @@ class Engine:
         normal: list[Request] = []
         overflow_normal: list[Request] = []
         for r in prop.requests:
-            if r.extra or r.action.key in seen:
+            if r.extra or r.action.key in seen or r.action.key in self.dispatched:
                 continue
             if r.action.kind in ("S1", "S2") and self.actions.get(r.action.key) != r.action:
                 rejected.append((r.action.key, "unpaid_group"))
@@ -813,11 +821,11 @@ class Engine:
                  or any(grouped.get(c) == r.action.tier or c in locked for c in r.action.members))
         }
         needed = paired_members(
-            r for r in prop.requests if r.extra and r.action.key not in seen and r.action.key not in blocked_probes
+            r for r in prop.requests if r.extra and r.action.key not in seen and r.action.key not in self.dispatched and r.action.key not in blocked_probes
         )
         probes: list[Request] = []
         for r in prop.requests:
-            if not r.extra or r.action.key in seen:
+            if not r.extra or r.action.key in seen or r.action.key in self.dispatched:
                 continue
             if r.action.kind in ("S1", "S2") and self.actions.get(r.action.key) != r.action:
                 rejected.append((r.action.key, "unpaid_group"))
@@ -830,7 +838,7 @@ class Engine:
             seen.add(r.action.key)
             probes.append(r)
         anc = [
-            r for r in anc if r.action.key not in seen and r.action.members[0] not in locked
+            r for r in anc if r.action.key not in seen and r.action.key not in self.dispatched and r.action.members[0] not in locked
             and grouped.get(r.action.members[0]) != r.action.tier
         ]
         new = probes + normal

@@ -1,0 +1,43 @@
+# Supplement approved after the main A and D results were seen.
+# The original primary comparison and correction family stay unchanged.
+schema_version: main4-adaptive-pointwise-v1
+status: frozen
+frozen_date: "2026-12-22"
+workload: workload_a
+primary_identity: 0fa631566ff34972388ac38ec4a743808cfffee5e036f96abdf0672068ed9aab
+objective: U_bal
+backend: primary_wave_surface
+inherit: [tasks, splits, reference, budgets, limits, seeds, calibration_catalog, accounting, audit]
+pointwise_pool: cal_selected_primary_baseline.candidate_pool
+selection: independent_cal_5seed_reference_then_exec_then_pool_order
+expected_per_split: 31590
+# Prefix of the existing strategy's proposed queue. No new exploration or reordering.
+batch:
+  adaptive: true
+  fixed: 32
+  sizes: [1, 4, 8, 16, 32, 64]
+  beta0: 0.005
+  beta_uncertain: 2.0
+  beta_close: 2.0
+  beta_boundary: 2.0
+  uncertain_rel_sd: 0.5
+  close_ratio: 0.1
+batch_rule: choose_wave_size_with_optimizer_execute_inputs_on_existing_single_bucket
+# B_A uses the adaptive version of the arm A chose, without reselection.
+comparisons:
+  A: primary_cal_selected_pointwise
+  B: adaptive_cal_selected_pointwise
+  B_A: adaptive_version_of_A_selection
+  C: abl_fixed_batch_w32
+  D: main_optimizer
+  primary: D-B
+  descriptive: [D-A, B-A, B_A-A, B-B_A, C-A, D-C, "(D-B)-(C-A)"]
+inference:
+  family: D-B_reference_18_cells_only
+  cluster: source
+  replicates: 1000
+  seed: 20261213
+  ci: 0.95
+  bh_fdr: 0.05
+  require_ci_excluding_zero: true
+  descriptive: [external_labels, across_cap_means, mechanisms, cost, remaining_contrasts]

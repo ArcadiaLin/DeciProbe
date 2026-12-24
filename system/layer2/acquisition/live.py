@@ -10,6 +10,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
+from xml.etree import ElementTree
 
 from ...contracts import ActionSpec
 from ..backends.measured import EncodedRequest, LocalDM
@@ -88,7 +89,28 @@ def _check_port_free(port):
         sock.bind(("127.0.0.1", port))
 
 
-def check_gpu_exclusive(gpu, *, max_used_mib=512, max_util_pct=5):
+def _pinned_idle(gpu, used, baseline):
+    """Validate an explicitly authorized device baseline, including graphics clients."""
+    if not baseline or used != baseline.get("mib") or gpu != baseline.get("gpu"):
+        return False
+    raw = subprocess.check_output(["nvidia-smi", "-q", "-x", f"--id={gpu}"], text=True)
+    card = ElementTree.fromstring(raw).find("gpu")
+    if card is None or not baseline.get("uuid"):
+        return False
+    processes = card.find("processes")
+    return (
+        card.findtext("uuid") == baseline["uuid"]
+        and card.findtext("fb_memory_usage/used") == f"{used} MiB"
+        and card.findtext("bar1_memory_usage/used") == f"{used} MiB"
+        and processes is not None
+        and not len(processes)
+        and not (processes.text or "").strip()
+        and card.findtext("utilization/gpu_util") == "0 %"
+        and card.findtext("utilization/memory_util") == "0 %"
+    )
+
+
+def check_gpu_exclusive(gpu, *, max_used_mib=512, max_util_pct=5, idle_baseline=None):
     out = subprocess.check_output(
         [
             "nvidia-smi",
@@ -102,6 +124,8 @@ def check_gpu_exclusive(gpu, *, max_used_mib=512, max_util_pct=5):
     if len(lines) != 1:
         raise ValueError(f"unexpected nvidia-smi output for GPU {gpu}: {out!r}")
     used, total, util = (int(x.strip()) for x in lines[0].split(","))
+    if used > max_used_mib and util == 0 and _pinned_idle(gpu, used, idle_baseline):
+        return
     if used > max_used_mib or util > max_util_pct:
         raise RuntimeError(
             f"GPU {gpu} is not exclusive/idle ({used}/{total} MiB used, {util}% util)"
@@ -109,21 +133,22 @@ def check_gpu_exclusive(gpu, *, max_used_mib=512, max_util_pct=5):
 
 
 @contextmanager
-def local_executor(tier, meta, runtime):
+def local_executor(tier, meta, runtime, *, idle_baseline=None):
     port = int(runtime.get("port", 30012))
     gpu = int(runtime.get("gpu", 0))
     concurrency = int(runtime.get("concurrency", 32))
     if gpu < 0 or not 0 < port < 65536 or concurrency < 1:
         raise ValueError("invalid service parameters")
     _check_port_free(port)
-    check_gpu_exclusive(gpu)
+    idle_options = {"idle_baseline": idle_baseline} if idle_baseline else {}
+    check_gpu_exclusive(gpu, **idle_options)
     name = "T-Decision-1-" + MODELS[tier]
     model = (Path(runtime.get("model_root", "/srv/models/t-tech")) / name).resolve()
     if checkpoint_hash(model) != meta["checkpoints"][tier]:
         raise ValueError(f"changed model or tokenizer {model}")
     encoder = Encoder(model)
     _check_port_free(port)
-    check_gpu_exclusive(gpu)
+    check_gpu_exclusive(gpu, **idle_options)
     serving = meta["serving"]
     client = build_opener(ProxyHandler({}))
     signals = [signal.SIGTERM] + ([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])
