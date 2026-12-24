@@ -61,6 +61,7 @@ provide no estimate of speedup or accuracy on real workloads.
 | Entry | What you can inspect |
 |---|---|
 | [V3 prototype](system/v3/README.md) | Conditional plan values, optional baseline protection, paid requests and trace checks |
+| [V3 paired replay](system/v3/PILOT.md) | Four-tier allocation and grouping on two development workloads with recorded model responses and A800 v2 batch pricing |
 | [V2 implementation](system/v2/README.md) | Catalog, partitioning, calibration, grouped calls, cascades, batch pricing and execution |
 | [V3 tests](tests/v3/) | Exact finite examples, failure paths and comparisons with two V2 policies |
 | [Workload design](docs/designs/experimental-workloads.md) | Candidate domains, predicates, sources and evaluation scope |

@@ -45,6 +45,27 @@ class Unsupported(Exception):
     """An event needed for valuation has no declared statistic."""
 
 
+def select_programs(scores: list[tuple[Fraction | float | int | None, bool]]) -> tuple[int, int]:
+    """Return nominal and protected indices, giving the incumbent priority on ties.
+
+    A missing or inadmissible objective is represented by None. The second
+    coordinate declares compliance with the caller's explicit protection test.
+    """
+    if not scores:
+        raise ValueError("supply an incumbent")
+    if scores[0][0] is None:
+        return 0, 0
+    nominal = protected = 0
+    for i, (value, safe) in enumerate(scores):
+        if value is None:
+            continue
+        if value > scores[nominal][0]:
+            nominal = i
+        if safe and value > scores[protected][0]:
+            protected = i
+    return nominal, protected
+
+
 def _response(records: dict[str, Observation], key: str) -> Observation:
     if key not in records:
         raise Unsupported(f"missing response for {key}")
@@ -171,7 +192,6 @@ def review(
     base = _assess(task, h, current, laws, None)
     options = [base]
     omitted = 0
-    nominal = protected = base
     remaining = tuple(k for k in current.keys if k not in h.used)
     for plan in propose(task, h):
         if (
@@ -186,13 +206,10 @@ def review(
         plan.validate(task, h)
         alt = _assess(task, h, plan, laws, base)
         options.append(alt)
-        if alt.issues or base.issues:
-            continue
-        value = alt.values[0].score(task)
-        if value > nominal.values[0].score(task):
-            nominal = alt
-        if not alt.protection and value > protected.values[0].score(task):
-            protected = alt
+    i, j = select_programs(
+        [(None if a.issues else a.values[0].score(task), not a.protection) for a in options]
+    )
+    nominal, protected = options[i], options[j]
     chosen = protected if task.risk == "protected" else nominal
     if h.pending or h.unfulfilled or (task.full and h.receipts):
         reason = "committed_completion"
