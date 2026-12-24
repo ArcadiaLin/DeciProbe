@@ -81,6 +81,17 @@ def test_dependency_direction():
         ("system.v2.catalog_build", "system.layer2.acquisition.snapshot"): {"Snapshot"},
         ("system.v2.data", "system.layer2.acquisition.snapshot"): {"Snapshot"},
         ("system.v2.certify", "system.layer3.certification"): {"count_interval"},
+        # V3 shares the contract, pure group gates and static replay transport.
+        # Only the examples and the execution host may see the backend type.
+        ("system.v3.examples", "system.v2.contract"): {
+            "Budgets",
+            "QueryContract",
+            "ReferenceProtocol",
+        },
+        ("system.v3.model", "system.v2.contract"): {"QueryContract"},
+        ("system.v3.model", "system.v2.gates"): {"existence", "witness_gate"},
+        ("system.v3.examples", "system.layer2.backends.replay"): {"ReplayBackend"},
+        ("system.v3.session", "system.layer2.backends.replay"): {"ReplayBackend"},
     }
     for file in root.rglob("*.py"):
         module = "system." + ".".join(file.relative_to(root).with_suffix("").parts)
