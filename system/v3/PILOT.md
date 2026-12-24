@@ -1,6 +1,6 @@
 # 四档排批与原组约简的配对回放
 
-[运行入口](../../experiments/v3_pilot.py) · [分配器](allocation.py) · [校准统计](estimates.py) · [逐波定价](waves.py) · [有限精确示例](README.md)
+[开发回放结果](PILOT_RESULTS.md) · [运行入口](../../experiments/v3_pilot.py) · [分配器](allocation.py) · [校准统计](estimates.py) · [逐波定价](waves.py) · [有限精确示例](README.md)
 
 ## 先定下要回答的问题
 

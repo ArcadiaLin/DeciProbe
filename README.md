@@ -56,6 +56,19 @@ python -m system.v3 --json
 These examples check decisions and accounting on constructed inputs. They
 provide no estimate of speedup or accuracy on real workloads.
 
+## What changed on recorded model responses?
+
+In a [two-workload development replay](system/v3/PILOT_RESULTS.md), a four-tier
+scan gained 47.2 reference utility units over the calibration-selected
+adaptive baseline on AG News. A follow-up check kept the baseline's queue
+and used batches of up to 64. That simple change gained 60.6 units over the
+same baseline. On BioDEX the wider queue also led on reference utility, while
+the four-tier scan scored higher against the external annotations.
+
+These are five-seed averages at one budget and one loss function, using
+recorded decisions and A800 v2 batch prices. The follow-up was motivated by
+the first results. No live speedup or general advantage is established.
+
 ## Code and evidence
 
 | Entry | What you can inspect |
