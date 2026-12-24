@@ -54,7 +54,7 @@
   primaryClass = {cs.DB},
   version = {2},
   url = {https://arxiv.org/abs/2610.08089v2},
-  note = {支撑 docs/designs/2026-11-23-decision-model-semantic-join-probabilistic-optimization.md 的输出质量、校准变化和连接错误贡献传播建模。}
+  note = {支撑 docs/designs/2026-11-23-decision-model-semantic-join-probabilistic-optimization.md 的输出质量、校准变化和连接错误贡献传播建模；同时其成本–质量联合优化形式化、拉格朗日乘子分解、未评分实例跳过上界与计算复杂度分析直接对照 DeciProbe 的查询契约、动作估值与质量约束。}
 }
 
 @article{2026-FDJ,
@@ -141,4 +141,43 @@
   primaryClass = {cs.DB},
   url = {https://arxiv.org/abs/2611.35595},
   note = {用于 Related Work 划定“全表代理预打分 + 无硬预算上限的单表两阈值过滤级联精度保证调优”与本文“硬预算约束下多档位多物理算子（过滤与连接、全额与 LIMIT K）效用最大化”的对偶边界；同时其对 LOTUS/ScaleDoc 统计违约的审计、随时有效序贯检验与有限样本护栏、以及稀疏负载方差敏感采样与边际 VOI 早停直接规范并启发了本文可选扩展 B_audit 与 B_tune。}
+}
+
+@article{2009-OptimalVOI,
+  title = {Optimal Value of Information in Graphical Models},
+  author = {Krause, Andreas and Guestrin, Carlos},
+  journal = {Journal of Artificial Intelligence Research},
+  year = {2009},
+  volume = {35},
+  pages = {557--591},
+  doi = {10.1613/jair.2737},
+  url = {https://doi.org/10.1613/jair.2737},
+  note = {用于定位信息价值（VOI）与条件观测规划的计算复杂性边界（链式结构可动态规划求解，朴素贝叶斯下 VOI 计算为 #P-complete，polytree 上条件规划为 NP^PP-hard），支撑 DeciProbe 对单次探测价值评估及条件物理计划复杂度的理论界定。}
+}
+
+@inproceedings{2012-ActiveSearch,
+  title = {Bayesian Optimal Active Search and Surveying},
+  author = {Garnett, Roman and Krishnamurthy, Yamuna and Xiong, Xuehan and Schneider, Jeff and Mann, Richard},
+  booktitle = {Proceedings of the 29th International Conference on Machine Learning (ICML 2012)},
+  year = {2012},
+  pages = {1239--1246},
+  publisher = {Omnipress},
+  eprint = {1206.6406},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://icml.cc/2012/papers/618.pdf},
+  note = {用于定位近视与前瞻序贯搜索的理论差距（更长前瞻策略可比短前瞻策略好任意倍），支撑 DeciProbe 说明逐波一步贪心即便掌握准确概率仍可能次优，并对照判组延后执行与多步前瞻的动机。}
+}
+
+@inproceedings{2017-NonmyopicActiveSearch,
+  title = {Efficient Nonmyopic Active Search},
+  author = {Jiang, Shali and Malkomes, Gustavo and Converse, Geoff and Shofner, Alyssa and Moseley, Benjamin and Garnett, Roman},
+  booktitle = {Proceedings of the 34th International Conference on Machine Learning},
+  series = {Proceedings of Machine Learning Research},
+  volume = {70},
+  year = {2017},
+  pages = {1714--1723},
+  publisher = {PMLR},
+  url = {https://proceedings.mlr.press/v70/jiang17d.html},
+  note = {用于定位黑箱条件概率模型下主动搜索的不可近似边界（多项式时间策略无法获得一般性的常数因子近似保证），支撑 DeciProbe 界定为何需要额外问题结构（如分区独立性、已知组误差结构或成本可加假设）来恢复可近似性与可计算的在线规划。}
 }
