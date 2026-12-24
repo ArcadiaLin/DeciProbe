@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580" role="img" aria-labelledby="title desc">
+<title id="title">全额查询中 DeciProbe 相对逐项基线的参考效用差</title>
+<desc id="desc">左图列出各预算下默认优化器 D 相对固定批量 A 和自适应批量 B 的差值及 95% 区间。D 相对 A 六档均为正，相对 B 仅最高档为正。右图为十二个来源上 D 相对 B 的六档均值，五个来源为正。</desc>
+<rect width="1200" height="580" fill="#ffffff"/>
+<g font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif">
+<text x="25.00" y="36.00" text-anchor="start" fill="#162c40" font-size="22" font-weight="700">各档预算下的参考效用差</text>
+<text x="625.00" y="36.00" text-anchor="start" fill="#162c40" font-size="22" font-weight="700">各来源的 D − B 参考效用差</text>
+<circle cx="32.00" cy="65.00" r="5.5" fill="#2559a6"/>
+<text x="47.00" y="71.00" text-anchor="start" fill="#2559a6" font-size="16" font-weight="600">D − A  固定批量基线</text>
+<rect x="239.00" y="60.00" width="10" height="10" fill="#b24417"/>
+<text x="259.00" y="71.00" text-anchor="start" fill="#b24417" font-size="16" font-weight="600">D − B  自适应批量基线</text>
+<text x="625.00" y="71.00" text-anchor="start" fill="#476070" font-size="16" font-weight="400">六档预算等权平均，按差值从高到低排列</text>
+<path d="M601.00 19.00 L601.00 524.00" stroke="#dce4eb" stroke-width="1"/>
+<rect x="16.00" y="108.00" width="570.00" height="64" fill="#f5f8fa"/>
+<rect x="615.00" y="172.00" width="569.00" height="64" fill="#f5f8fa"/>
+<rect x="16.00" y="236.00" width="570.00" height="64" fill="#f5f8fa"/>
+<rect x="615.00" y="300.00" width="569.00" height="64" fill="#f5f8fa"/>
+<rect x="16.00" y="364.00" width="570.00" height="64" fill="#f5f8fa"/>
+<rect x="615.00" y="428.00" width="569.00" height="64" fill="#f5f8fa"/>
+<path d="M151.00 108.00 L151.00 492.00" stroke="#d9e3e9" stroke-width="1"/>
+<text x="151.00" y="516.00" text-anchor="middle" fill="#476070" font-size="15" font-weight="400">−0.2</text>
+<path d="M214.50 108.00 L214.50 492.00" stroke="#d9e3e9" stroke-width="1"/>
+<text x="214.50" y="516.00" text-anchor="middle" fill="#476070" font-size="15" font-weight="400">−0.1</text>
+<path d="M278.00 108.00 L278.00 492.00" stroke="#758898" stroke-width="1.55"/>
+<text x="278.00" y="516.00" text-anchor="middle" fill="#476070" font-size="15" font-weight="400">0</text>
+<path d="M341.50 108.00 L341.50 492.00" stroke="#d9e3e9" stroke-width="1"/>
+<text x="341.50" y="516.00" text-anchor="middle" fill="#476070" font-size="15" font-weight="400">+0.1</text>
+<path d="M405.00 108.00 L405.00 492.00" stroke="#d9e3e9" stroke-width="1"/>
+<text x="405.00" y="516.00" text-anchor="middle" fill="#476070" font-size="15" font-weight="400">+0.2</text>
+<path d="M468.50 108.00 L468.50 492.00" stroke="#d9e3e9" stroke-width="1"/>
+<text x="468.50" y="516.00" text-anchor="middle" fill="#476070" font-size="15" font-weight="400">+0.3</text>
+<path d="M763.50 108.00 L763.50 492.00" stroke="#d9e3e9" stroke-width="1"/>
+<text x="763.50" y="516.00" text-anchor="middle" fill="#476070" font-size="15" font-weight="400">−0.3</text>
+<path d="M843.00 108.00 L843.00 492.00" stroke="#d9e3e9" stroke-width="1"/>
+<text x="843.00" y="516.00" text-anchor="middle" fill="#476070" font-size="15" font-weight="400">−0.2</text>
+<path d="M922.50 108.00 L922.50 492.00" stroke="#d9e3e9" stroke-width="1"/>
+<text x="922.50" y="516.00" text-anchor="middle" fill="#476070" font-size="15" font-weight="400">−0.1</text>
+<path d="M1002.00 108.00 L1002.00 492.00" stroke="#758898" stroke-width="1.55"/>
+<text x="1002.00" y="516.00" text-anchor="middle" fill="#476070" font-size="15" font-weight="400">0</text>
+<path d="M1081.50 108.00 L1081.50 492.00" stroke="#d9e3e9" stroke-width="1"/>
+<text x="1081.50" y="516.00" text-anchor="middle" fill="#476070" font-size="15" font-weight="400">+0.1</text>
+<text x="26.00" y="100.00" text-anchor="start" fill="#476070" font-size="14" font-weight="400">预算</text>
+<text x="572.00" y="100.00" text-anchor="end" fill="#476070" font-size="14" font-weight="400">均值差</text>
+<text x="625.00" y="100.00" text-anchor="start" fill="#476070" font-size="14" font-weight="400">数据来源</text>
+<text x="1173.00" y="100.00" text-anchor="end" fill="#476070" font-size="14" font-weight="400">均值差</text>
+<text x="26.00" y="145.00" text-anchor="start" fill="#162c40" font-size="16" font-weight="600">0.15×</text>
+<path d="M222.12 127.00 L410.87 127.00" stroke="#2559a6" stroke-width="2"/>
+<path d="M222.12 123.00 L222.12 131.00" stroke="#2559a6" stroke-width="1.6"/>
+<path d="M410.87 123.00 L410.87 131.00" stroke="#2559a6" stroke-width="1.6"/>
+<circle cx="323.87" cy="127.00" r="5.5" fill="#2559a6"/>
+<text x="572.00" y="132.00" text-anchor="end" fill="#2559a6" font-size="16" font-weight="600">+0.072</text>
+<path d="M165.05 153.00 L306.62 153.00" stroke="#b24417" stroke-width="2"/>
+<path d="M165.05 149.00 L165.05 157.00" stroke="#b24417" stroke-width="1.6"/>
+<path d="M306.62 149.00 L306.62 157.00" stroke="#b24417" stroke-width="1.6"/>
+<rect x="239.18" y="148.00" width="10" height="10" fill="#b24417"/>
+<text x="572.00" y="158.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">−0.053</text>
+<text x="26.00" y="209.00" text-anchor="start" fill="#162c40" font-size="16" font-weight="600">0.30×</text>
+<path d="M181.63 191.00 L453.79 191.00" stroke="#2559a6" stroke-width="2"/>
+<path d="M181.63 187.00 L181.63 195.00" stroke="#2559a6" stroke-width="1.6"/>
+<path d="M453.79 187.00 L453.79 195.00" stroke="#2559a6" stroke-width="1.6"/>
+<circle cx="317.46" cy="191.00" r="5.5" fill="#2559a6"/>
+<text x="572.00" y="196.00" text-anchor="end" fill="#2559a6" font-size="16" font-weight="600">+0.062</text>
+<path d="M123.83 217.00 L285.49 217.00" stroke="#b24417" stroke-width="2"/>
+<path d="M123.83 213.00 L123.83 221.00" stroke="#b24417" stroke-width="1.6"/>
+<path d="M285.49 213.00 L285.49 221.00" stroke="#b24417" stroke-width="1.6"/>
+<rect x="207.19" y="212.00" width="10" height="10" fill="#b24417"/>
+<text x="572.00" y="222.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">−0.104</text>
+<text x="26.00" y="273.00" text-anchor="start" fill="#162c40" font-size="16" font-weight="600">0.60×</text>
+<path d="M256.04 255.00 L486.15 255.00" stroke="#2559a6" stroke-width="2"/>
+<path d="M256.04 251.00 L256.04 259.00" stroke="#2559a6" stroke-width="1.6"/>
+<path d="M486.15 251.00 L486.15 259.00" stroke="#2559a6" stroke-width="1.6"/>
+<circle cx="370.80" cy="255.00" r="5.5" fill="#2559a6"/>
+<text x="572.00" y="260.00" text-anchor="end" fill="#2559a6" font-size="16" font-weight="600">+0.146</text>
+<path d="M178.30 281.00 L292.41 281.00" stroke="#b24417" stroke-width="2"/>
+<path d="M178.30 277.00 L178.30 285.00" stroke="#b24417" stroke-width="1.6"/>
+<path d="M292.41 277.00 L292.41 285.00" stroke="#b24417" stroke-width="1.6"/>
+<rect x="234.09" y="276.00" width="10" height="10" fill="#b24417"/>
+<text x="572.00" y="286.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">−0.061</text>
+<text x="26.00" y="337.00" text-anchor="start" fill="#162c40" font-size="16" font-weight="600">1.00×</text>
+<path d="M241.43 319.00 L336.00 319.00" stroke="#2559a6" stroke-width="2"/>
+<path d="M241.43 315.00 L241.43 323.00" stroke="#2559a6" stroke-width="1.6"/>
+<path d="M336.00 315.00 L336.00 323.00" stroke="#2559a6" stroke-width="1.6"/>
+<circle cx="289.06" cy="319.00" r="5.5" fill="#2559a6"/>
+<text x="572.00" y="324.00" text-anchor="end" fill="#2559a6" font-size="16" font-weight="600">+0.017</text>
+<path d="M219.40 345.00 L292.90 345.00" stroke="#b24417" stroke-width="2"/>
+<path d="M219.40 341.00 L219.40 349.00" stroke="#b24417" stroke-width="1.6"/>
+<path d="M292.90 341.00 L292.90 349.00" stroke="#b24417" stroke-width="1.6"/>
+<rect x="252.71" y="340.00" width="10" height="10" fill="#b24417"/>
+<text x="572.00" y="350.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">−0.032</text>
+<text x="26.00" y="401.00" text-anchor="start" fill="#162c40" font-size="16" font-weight="600">2.00×</text>
+<path d="M264.81 383.00 L326.10 383.00" stroke="#2559a6" stroke-width="2"/>
+<path d="M264.81 379.00 L264.81 387.00" stroke="#2559a6" stroke-width="1.6"/>
+<path d="M326.10 379.00 L326.10 387.00" stroke="#2559a6" stroke-width="1.6"/>
+<circle cx="296.20" cy="383.00" r="5.5" fill="#2559a6"/>
+<text x="572.00" y="388.00" text-anchor="end" fill="#2559a6" font-size="16" font-weight="600">+0.029</text>
+<path d="M256.37 409.00 L293.13 409.00" stroke="#b24417" stroke-width="2"/>
+<path d="M256.37 405.00 L256.37 413.00" stroke="#b24417" stroke-width="1.6"/>
+<path d="M293.13 405.00 L293.13 413.00" stroke="#b24417" stroke-width="1.6"/>
+<rect x="270.07" y="404.00" width="10" height="10" fill="#b24417"/>
+<text x="572.00" y="414.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">−0.005</text>
+<text x="26.00" y="465.00" text-anchor="start" fill="#162c40" font-size="16" font-weight="600">3.50×</text>
+<path d="M284.96 447.00 L325.62 447.00" stroke="#2559a6" stroke-width="2"/>
+<path d="M284.96 443.00 L284.96 451.00" stroke="#2559a6" stroke-width="1.6"/>
+<path d="M325.62 443.00 L325.62 451.00" stroke="#2559a6" stroke-width="1.6"/>
+<circle cx="302.69" cy="447.00" r="5.5" fill="#2559a6"/>
+<text x="572.00" y="452.00" text-anchor="end" fill="#2559a6" font-size="16" font-weight="600">+0.039</text>
+<path d="M285.69 473.00 L328.61 473.00" stroke="#b24417" stroke-width="2"/>
+<path d="M285.69 469.00 L285.69 477.00" stroke="#b24417" stroke-width="1.6"/>
+<path d="M328.61 469.00 L328.61 477.00" stroke="#b24417" stroke-width="1.6"/>
+<rect x="299.96" y="468.00" width="10" height="10" fill="#b24417"/>
+<text x="572.00" y="478.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">+0.042</text>
+<text x="625.00" y="129.00" text-anchor="start" fill="#162c40" font-size="15" font-weight="500">ESCI</text>
+<rect x="1002.00" y="117.00" width="88.70" height="14" fill="#b24417"/>
+<text x="1173.00" y="129.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">+0.112</text>
+<text x="625.00" y="161.00" text-anchor="start" fill="#162c40" font-size="15" font-weight="500">FEVER</text>
+<rect x="1002.00" y="149.00" width="57.55" height="14" fill="#b24417"/>
+<text x="1173.00" y="161.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">+0.072</text>
+<text x="625.00" y="193.00" text-anchor="start" fill="#162c40" font-size="15" font-weight="500">BioDEX</text>
+<rect x="1002.00" y="181.00" width="36.80" height="14" fill="#b24417"/>
+<text x="1173.00" y="193.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">+0.046</text>
+<text x="625.00" y="225.00" text-anchor="start" fill="#162c40" font-size="15" font-weight="500">Movie</text>
+<rect x="1002.00" y="213.00" width="18.18" height="14" fill="#b24417"/>
+<text x="1173.00" y="225.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">+0.023</text>
+<text x="625.00" y="257.00" text-anchor="start" fill="#162c40" font-size="15" font-weight="500">PubMedQA</text>
+<rect x="1002.00" y="245.00" width="14.11" height="14" fill="#b24417"/>
+<text x="1173.00" y="257.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">+0.018</text>
+<text x="625.00" y="289.00" text-anchor="start" fill="#162c40" font-size="15" font-weight="500">AG News</text>
+<rect x="986.18" y="277.00" width="15.82" height="14" fill="#b24417"/>
+<text x="1173.00" y="289.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">−0.020</text>
+<text x="625.00" y="321.00" text-anchor="start" fill="#162c40" font-size="15" font-weight="500">GoEmotions</text>
+<rect x="984.43" y="309.00" width="17.57" height="14" fill="#b24417"/>
+<text x="1173.00" y="321.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">−0.022</text>
+<text x="625.00" y="353.00" text-anchor="start" fill="#162c40" font-size="15" font-weight="500">BANKING77</text>
+<rect x="962.16" y="341.00" width="39.84" height="14" fill="#b24417"/>
+<text x="1173.00" y="353.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">−0.050</text>
+<text x="625.00" y="385.00" text-anchor="start" fill="#162c40" font-size="15" font-weight="500">Amazon–Google</text>
+<rect x="947.87" y="373.00" width="54.13" height="14" fill="#b24417"/>
+<text x="1173.00" y="385.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">−0.068</text>
+<text x="625.00" y="417.00" text-anchor="start" fill="#162c40" font-size="15" font-weight="500">DBLP–Scholar</text>
+<rect x="946.73" y="405.00" width="55.27" height="14" fill="#b24417"/>
+<text x="1173.00" y="417.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">−0.070</text>
+<text x="625.00" y="449.00" text-anchor="start" fill="#162c40" font-size="15" font-weight="500">MultiEURLEX</text>
+<rect x="845.69" y="437.00" width="156.31" height="14" fill="#b24417"/>
+<text x="1173.00" y="449.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">−0.197</text>
+<text x="625.00" y="481.00" text-anchor="start" fill="#162c40" font-size="15" font-weight="500">Enron</text>
+<rect x="788.04" y="469.00" width="213.96" height="14" fill="#b24417"/>
+<text x="1173.00" y="481.00" text-anchor="end" fill="#b24417" font-size="16" font-weight="600">−0.269</text>
+<path d="M18.00 534.00 L1182.00 534.00" stroke="#dce4eb" stroke-width="1"/>
+<text x="25.00" y="561.00" text-anchor="start" fill="#476070" font-size="15" font-weight="400">横线表示按来源聚簇重采样的 95% 区间。全额查询中两组比较均无预算格通过 BH 校正。</text>
+<text x="1175.00" y="561.00" text-anchor="end" fill="#162c40" font-size="15" font-weight="600">正值表示默认 DeciProbe（D）更高</text>
+</g>
+</svg>
