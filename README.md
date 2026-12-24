@@ -1,14 +1,17 @@
 # DeciProbe
 
-**Physical planning for semantic filters and joins.** Given a fixed set of rows
-or pairs, which model call should come next? DeciProbe compares scanning a new
-candidate, verifying an earlier decision, testing a group and stopping. The
-answer depends on the evidence required for admission, the cost of mistakes,
-the shared budget and the number of remaining result slots.
+**Physical planning for semantic filters and joins.** Given a query contract,
+decision model primitives, semantic uncertainty, and resource constraints,
+how can a database system derive, select, and adapt physical execution plans
+that optimize the contracted objective?
+
+DeciProbe treats deployable baselines as candidate plans. A useful outcome
+can be a proof that a fixed scan is already optimal, that a group test is
+unsafe, or that another observation cannot improve the decision.
 
 DeciProbe 研究语义过滤与语义连接的物理优化。下面的 CPU 示例可以直接观察同一条已付回执下，效用、名额、基线保护和预算如何改变下一步选择。
 
-[Run the V3 example](system/v3/README.md) · [V2 optimizer](system/v2/README.md) · [研究问题](paper/method-narrative-draft.md) · [查询契约与公式](paper/优化器系统描述.md)
+[研究原则与验收](RESEARCH.md) · [Run the V3 example](system/v3/README.md) · [V2 optimizer](system/v2/README.md) · [论文叙事](paper/method-narrative-draft.md) · [查询契约与公式](paper/优化器系统描述.md)
 
 ## Try a decision
 

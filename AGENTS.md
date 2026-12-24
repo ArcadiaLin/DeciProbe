@@ -3,23 +3,47 @@
 ## Project Context
 
 This project studies physical optimization of **Semantic Filter** and **Semantic
-Join** over a fixed candidate domain, for exhaustive queries and `LIMIT K`.
-Join covers ordinary two-table pairs. Self-joins are a special case. Maximize
-expected final-result utility under the query's resource caps, or minimize
-cost subject to a utility floor. `LIMIT K` allows up to K results.
+Join** over a fixed candidate domain. Join covers ordinary two-table pairs.
+Self-joins are a special case. The query contract determines what is legal,
+what to optimize and when the query is complete. `LIMIT K` allows up to K
+results. Exact and minimum counts need separate clauses.
 
-- Start with `paper/method-narrative-draft.md` for the research claims,
+- Start with [the research principles](RESEARCH.md) for new optimizer work.
+  Use `paper/method-narrative-draft.md` for the research claims,
   comparisons and evidence. Use `paper/优化器系统描述.md` for the formal
   contract, formulas, assumptions and scope of each mechanism.
-- Develop the current optimizer in `system/v2/`. Read `system/v2/README.md`
-  for the implementation map, approximations and known limits. Check actual
-  defaults in `system/v2/configs/` and code. Call out discrepancies explicitly.
+- Develop the current V2 optimizer in `system/v2/`. For V3 work, check
+  `system/v3/README.md` for the scope of each prototype. Read the applicable
+  implementation guide and check actual defaults in configs and code.
+  Call out discrepancies explicitly.
 - Keep historical reproduction on the corresponding frozen code, configs and
   snapshots. The original runner and `system/layer3/vnext.py` support earlier
   experiments. Reuse shared acquisition, backends and cost infrastructure.
 - Distinguish proposed designs, implemented behavior, CPU replay evidence and
   measured live results. `experiments/v2-smoke/README.md` records development
   checks. Trace audits check consistency. Comparative experiments measure gains.
+
+## Research and mechanism acceptance
+
+- Preserve the dependencies in [RESEARCH.md](RESEARCH.md) from Query Contract
+  to Optimization Problem, Physical Plan Space, Mechanism Analysis, Physical
+  Optimizer and Adaptive Execution. Agents may change internal modules,
+  solvers and compiled plans. The V2 layers below describe one implementation.
+- State the contract and environment separately. Derive admission, completion,
+  costs and comparisons before choosing an algorithm. Scenario names and
+  workload profiles are test cases. Route on authorized inputs and paid
+  feedback. Never hard-code a winner by task or use hidden test statistics.
+  Keep a pilot's fixed assumptions local to that pilot.
+- Include deployable baselines as complete plans under the same requirements
+  and information rules. When testing a mechanism, reoptimize the remaining
+  alternatives where possible. State any restriction on the comparison.
+- For each mechanism, give the scope, evidence and decision rule for necessity,
+  strict or conditional advantage, equivalence or dominance. Report unresolved
+  cases and missing evidence explicitly. A justified decision to keep a simple
+  plan or stop searching is a valid result.
+- Distinguish opportunities in the plan space, selection error and realized
+  results including overhead. Isolate contract changes from environment
+  changes and check combinations. A valid outcome may keep the same plan.
 
 ## V2 Execution and Evidence
 
@@ -171,10 +195,11 @@ the user has already explicitly authorized without asking for confirmation again
 | `docs/designs/operators/` | Historical per-operator design documents (`OP-xx`, now mapped onto the three-layer architecture in `paper/method-narrative-draft.md`) |
 | `docs/experiments/` | Experimental protocols, results, and limitations |
 | `experiments/` | Tracked experiment code, configurations, and analysis scripts |
+| `system/v3/` | V3 finite examples, physical allocation and wave replay components |
 | `system/v2/` | Current optimizer, query contracts, policies, CLI, trace checks and configuration examples |
 | `system/acquisition.py`, `system/layer2/` | Acquisition planning, snapshots, shared replay and execution backends |
 | `eval/` | Offline evaluation, external answers and statistics |
-| `tests/v2/`, `tests/` | V2 tests and shared or historical regressions |
+| `tests/v3/`, `tests/v2/`, `tests/` | V3 and V2 tests, shared and historical regressions |
 | `infra/` | Local model-serving configurations and runtime infrastructure |
 | `references/` | External material metadata and local copies; see its README |
 | `.agents/skills/` | Single source of truth for project skills |
