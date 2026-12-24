@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 
 from experiments import v3_pilot as pilot
+from experiments.v3_pilot_check import overlap
 from system.hardware_cost import HardwareCostSurface, TierCostTable
 from system.v2.audit import audit_result
 from system.v2.data import TaskData
@@ -138,3 +139,23 @@ def test_selection_cannot_see_test_or_maximize_each_test_seed():
     assert report["paired_deltas"]["O-P"]["reference"] == [5, -1, -1, -1, -1]
     with pytest.raises(ValueError, match="incomplete"):
         pilot.diagnostics(test[:-1], choice)
+
+
+def test_overlap_uses_paid_direct_sets_and_rejects_incompatible_results():
+    def record(calls, returned):
+        requests = [{"kind": "S0", "tier": t, "members": [c]} for c, t in calls]
+        return {"waves": [{"requests": requests}], "returned": returned}
+
+    left = record([("a", "high"), ("b", "low")], ["a", "b"])
+    right = record([("a", "low"), ("c", "low")], ["c"])
+    labels = {"a": 1, "b": 0, "c": 1}
+    assert overlap(left, right, labels) == {
+        "shared": 1,
+        "changed_tier": 1,
+        "shared_delta": 2,
+        "other_delta": -3,
+    }
+    with pytest.raises(ValueError, match="incompatible"):
+        overlap(left, record([("a", "high")], []), labels)
+    with pytest.raises(ValueError, match="one direct"):
+        overlap(left, record([("c", "low"), ("c", "high")], ["c"]), labels)
