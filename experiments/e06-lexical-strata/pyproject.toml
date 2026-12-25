@@ -1,8 +1,0 @@
-[project]
-name = "lexical-strata-exploration"
-version = "0.1.0"
-requires-python = ">=3.12,<3.13"
-dependencies = [
-  "numpy>=2.0", "pandas>=2.2", "pyarrow>=18", "scipy>=1.14",
-  "scikit-learn>=1.6", "nltk>=3.9", "matplotlib>=3.9",
-]

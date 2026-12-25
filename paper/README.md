@@ -1,4 +1,10 @@
-# paper/ — 论文撰写与 arXiv 打包
+# 论文与排版
+
+从[中文通读稿](draft.zh.md)进入。正文保留待验证项，最后一节的证据入口指向[理论](../theory/README.md)、[系统](../system/README.md)和[各阶段报告](../docs/experiments/README.md)。[讨论期间的案例与数据拆解](../docs/experiments/unified/paper-synthesis.md)保留提议时的表号，引用前应核对稿件版本。
+
+[英文写作稿](draft.md)和 [LaTeX 工程](main.tex)是另一写作版本，未随中文稿自动同步。早期三层控制器的[叙事和公式](../archive/method/README.md)用于读旧实验。
+
+## arXiv 打包
 
 默认采用 **arXiv 预印本配置**（`acmart` 的 `sigconf,nonacm` 双栏，非双盲，保留页码，
 无会议页眉与版权占位）：
@@ -7,8 +13,7 @@
 - `make arxiv`：生成可直接上传 arXiv 的 `arxiv.tar.gz`。
 - `make check`：核对正文页数（从 `\label{endofbody}` 读取，默认上限 12 页）与 PDF 体积（≤ 10 MB）。
 
-同目录下现有的中文草稿与系统规格文档（`introduction-draft.md`、`method-narrative-draft.md`、
-`优化器系统描述.md`）保持原位，不参与 LaTeX 编译。
+[中文写作稿](draft.zh.md)和[旧版系统规格](../archive/method/README.md)均不参与 LaTeX 编译。
 
 ## 为什么有 vendor/acmart/
 

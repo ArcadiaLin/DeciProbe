@@ -1,6 +1,0 @@
-[project]
-name = "semantic-physical-cost-lab"
-version = "0.1.0"
-description = "Auditable physical-call cost experiments and restricted planning algorithms"
-requires-python = ">=3.12,<3.13"
-dependencies = ["numpy>=2.0", "pandas>=2.2", "pyarrow>=18.0"]

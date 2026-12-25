@@ -5,97 +5,41 @@ decision model primitives, semantic uncertainty, and resource constraints,
 how can a database system derive, select, and adapt physical execution plans
 that optimize the contracted objective?
 
-DeciProbe treats deployable baselines as candidate plans. A useful outcome
-can be a proof that a fixed scan is already optimal, that a group test is
-unsafe, or that another observation cannot improve the decision.
+DeciProbe 研究固定候选域上的语义过滤与连接。查询契约决定什么结果合法、何时完成、优先优化什么。系统在预算内比较逐项扫描、跨档级联、分组约简和利用已付观测调整的计划。简单扫描可能已经最合适。
 
-DeciProbe 研究语义过滤与语义连接的物理优化。下面的 CPU 示例可以直接观察同一条已付回执下，效用、名额、基线保护和预算如何改变下一步选择。
+[中文论文稿](paper/draft.zh.md) · [研究原则](RESEARCH.md) · [系统](system/README.md) · [实验报告](docs/experiments/README.md) · [理论](theory/README.md) · [历史复现](archive/README.md)
 
-[研究原则与验收](RESEARCH.md) · [Run the V3 example](system/v3/README.md) · [V2 optimizer](system/v2/README.md) · [论文叙事](paper/method-narrative-draft.md) · [查询契约与公式](paper/优化器系统描述.md)
+## 想先解决哪个问题
 
-## Try a decision
-
-Run from the checkout root with Python 3.12+. The V3 demo uses the standard
-library, a small synthetic response model and fixed replay prices. It needs
-no downloads, API keys, datasets, model weights or GPU.
-
-```bash
-python -m system.v3
-mkdir -p outputs
-python -m system.v3 --html > outputs/deciprobe-v3-demo.html
-python -m system.v3 choice
-python -m system.v3 choice --loss 5
-```
-
-Open `outputs/deciprobe-v3-demo.html` locally to switch between twelve scenarios. The page
-shows the model estimates, which request was chosen and the actual replay
-charges. It works offline without a web server or JavaScript.
-
-There is one slot and enough budget for one reference call. Candidate `x`
-already has a paid low-tier judgment. A new candidate `y` has no direct
-evidence yet. The table shows the expected admission gain of each continuation.
-
-| False-positive loss | Stop | Verify `x` | Scan `y` | Selected request |
-|---|---:|---:|---:|---|
-| 1 | 1.10 | 1.40 | **1.55** | `ref:y` |
-| 5 | 0.00 | **1.40** | 1.00 | `ref:x` |
-
-Two more comparisons separate model-based preferences from hard feasibility.
-
-```bash
-python -m system.v3 feedback --protect
-python -m system.v3 coverage --budget 8
-python -m system.v3 coverage --budget 10 --open
-python -m system.v3 --json
-```
-
-- **Feedback.** The nominal model favors `z` after a first hit. A second model
-  favors `y`. Requiring both models to preserve the current plan's expected
-  value changes the next request to `y`.
-- **Coverage.** A group test costs 4 in expectation and 10 on the most
-  expensive branch. At a cap of 8 the planner selects direct scans. At 10
-  the group can run, with the entire verification cost reserved before dispatch.
-
-These examples check decisions and accounting on constructed inputs. They
-provide no estimate of speedup or accuracy on real workloads.
-
-## What changed on recorded model responses?
-
-In a [two-workload development replay](system/v3/PILOT_RESULTS.md), a four-tier
-scan gained 47.2 reference utility units over the calibration-selected
-adaptive baseline on AG News. A follow-up check kept the baseline's queue
-and used batches of up to 64. That simple change gained 60.6 units over the
-same baseline. On BioDEX the wider queue also led on reference utility, while
-the four-tier scan scored higher against the external annotations.
-
-These are five-seed averages at one budget and one loss function, using
-recorded decisions and A800 v2 batch prices. The follow-up was motivated by
-the first results. No live speedup or general advantage is established.
-
-## Code and evidence
-
-| Entry | What you can inspect |
+| 问题 | 入口 |
 |---|---|
-| [V3 prototype](system/v3/README.md) | Conditional plan values, optional baseline protection, paid requests and trace checks |
-| [V3 paired replay](system/v3/PILOT.md) | Four-tier allocation and grouping on two development workloads with recorded model responses and A800 v2 batch pricing |
-| [V2 implementation](system/v2/README.md) | Catalog, partitioning, calibration, grouped calls, cascades, batch pricing and execution |
-| [V3 tests](tests/v3/) | Exact finite examples, failure paths and comparisons with two V2 policies |
-| [Workload design](docs/designs/experimental-workloads.md) | Candidate domains, predicates, sources and evaluation scope |
-| [Main4 report](docs/experiments/main4/final-report.md) | Historical results under their recorded code, protocols and cost assumptions |
+| 论文提出了哪些主张，证据到哪一步 | [论文导读](paper/README.md) · [统一比较](docs/experiments/unified/RESULTS.md) · [按问题查报告及交互图](docs/experiments/README.md) |
+| 换契约、模型或统计信号会怎样 | [契约定义](docs/designs/query-contracts.md) · [选档](docs/experiments/unified/MODEL_CHOICE.md) · [机会与精度](experiments/diagnostics/opportunity/README.md) · [跨家族教师](experiments/diagnostics/gemini/README.md) |
+| 在哪改执行逻辑，怎样核对 | [运行时地图](system/README.md) · [统一调用](system/optimizer/README.md) · [测试](tests/) · [实验代码与输入](experiments/README.md) |
+| 哪些结论有证明，适用条件是什么 | [七个问题](theory/README.md) · [T0–T169 定位](theory/index.md) · [机制短证明与实测](docs/experiments/mechanisms/README.md) |
+| 早期研究、阶段结果和临时核查在哪里 | [逐篇目录](docs/experiments/catalog.md) · [讨论](docs/discussions/README.md) · [来源与摘要](archive/evidence.csv) · [旧版代码](archive/README.md) |
 
-For development, use the [locked environment](uv.lock). These commands run CPU
-tests and show the V2 interface. Real workload runs require separate inputs
-described in the V2 guide.
+### 如何理解当前结果
 
-```bash
+[27 谓词开发回放](docs/experiments/unified/RESULTS.md)里，四档池、30% 预算下有 21 题因效用或名额变化而更换档位集合。相比同池预选强基线，均衡外部效用有 15 胜、3 平、9 负。质量达标省费仍有明显缺口，逻辑和逐项全覆盖分别只有 8 题、9 题实际达标，对手各有 12 题。该比较使用已阅数据、冻结的模型读出和 A800 v2 回放价。它不能证明新数据上的稳定收益或实机加速。
+
+## 在本机看一次决策
+
+在根目录用 Python 3.12+ 和 [uv 锁定环境](uv.lock)运行。下面只用合成输入和 CPU，运行示例不需要数据、模型或密钥。已有采集环境同步依赖时保留 `--extra collect`。
+
+~~~bash
 uv sync --locked
-uv run --locked python -m pytest -q tests/v3
-uv run --locked python -m pytest -q tests/v2
-uv run --locked python -m system.v2 --help
-```
+uv run --locked python -m system unified
+uv run --locked python -m system choice
+uv run --locked python -m system choice --loss 5
+uv run --locked python -m pytest -q
+~~~
 
-If your Python executable has a different name, use it in place of `python`.
-For an existing collection environment, preserve `--extra collect` when syncing.
-The V2 and V3 test directories run on a clean checkout. Some historical
-integration tests outside them depend on local data under `runs/`, including
-the original hardware cost surface and frozen group manifests.
+第一条查询调用[实际优化入口](system/optimizer/example.py)，用 4 个模拟纳秒处理两项，返回 `a`。后两条使用[有限精确参照](system/reference/)检查一个剩余名额的选择。`x` 已有低档判决，`y` 还没有直接证据。预算只够再做一次参考判决。
+
+| 误报损失 | 立即停 | 核验 x | 扫描 y | 选择 |
+|---|---:|---:|---:|---|
+| 1 | 1.10 | 1.40 | **1.55** | 扫描 y |
+| 5 | 0.00 | **1.40** | 1.00 | 核验 x |
+
+运行 `uv run --locked python -m system --html > demo.html` 可离线查看全部 12 个小例。实测和回放的输入边界见[实验说明](experiments/README.md)。当前开发入口只有 `system/` 中的一套优化器。报告里的 V1、V2、V3 是相应阶段的名称。旧版系统及早期实验可[在独立目录恢复](archive/README.md)。

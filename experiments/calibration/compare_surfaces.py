@@ -18,9 +18,9 @@ import numpy as np
 import pandas as pd
 from matplotlib.colors import TwoSlopeNorm
 
-from experiments.main2.plot import BLUE, GOLD, GREY, INK, RED, STYLE, TEAL
-from system.hardware_cost import HardwareCostSurface
-from system.layer2.acquisition.snapshot import Snapshot
+from experiments.calibration.support import BLUE, GOLD, GREY, INK, RED, STYLE, TEAL
+from system.dm.acquisition.snapshot import Snapshot
+from system.physical.hardware_cost import HardwareCostSurface
 
 V1_DIR = Path("runs/calibration/hardware-cost-surface-v1")
 V2_DIR = Path("runs/calibration/hardware-cost-surface-v2")
@@ -59,7 +59,9 @@ def _load_v1_audit(v1_dir: Path, surf_v1: HardwareCostSurface) -> pd.DataFrame:
     for tier, table in surf_v1.tables.items():
         for w in table.waves:
             for length in table.lengths:
-                avail = [ww for ww in table.waves if ww <= w and (tier, length, ww) in grouped.groups]
+                avail = [
+                    ww for ww in table.waves if ww <= w and (tier, length, ww) in grouped.groups
+                ]
                 w_eff = max(avail)
                 vals = grouped.get_group((tier, length, w_eff)).tolist()
                 med_ms = float(np.median(vals)) * 1e3
@@ -246,7 +248,7 @@ def compute_main4_budget_impact(
 ) -> pd.DataFrame:
     """Compute how 1x budget (0.8B w=32 full scan) and w=32->64 apparent discount shift on Main4."""
     snap_dir = Path("runs/main4/workload-a-v1/snapshot")
-    proto_path = Path("experiments/main4/configs/protocol.yaml")
+    proto_path = Path("experiments/workloads/protocol.yaml")
     if not snap_dir.exists() or not proto_path.exists():
         return pd.DataFrame()
     import yaml
@@ -314,9 +316,7 @@ def compute_main3_live_check(
     snap = Snapshot(Path("runs/main4/workload-a-v1/snapshot"))
     bundle = snap.bundle("movie_negative", "test")
     actions = (
-        list(bundle.actions.values())
-        if isinstance(bundle.actions, dict)
-        else list(bundle.actions)
+        list(bundle.actions.values()) if isinstance(bundle.actions, dict) else list(bundle.actions)
     )
     toks = [a.tokens for a in actions if a.kind == "S0" and a.tier == "tdec_0p8b"]
     v1_c32 = sum(surf_v1.call_cost("tdec_0p8b", "S0", tok, 32) for tok in toks)
@@ -358,7 +358,9 @@ def plot_fig1_heatmap(df: pd.DataFrame, dest: Path) -> Path:
         im = ax.imshow(mat, cmap=cmap, norm=norm, aspect="auto")
         ax.set_title(f"{TIER_LABELS[tier]}", loc="left", fontsize=13)
         ax.set_xticks(range(len(lengths)))
-        ax.set_xticklabels([str(x) if x < 10000 else f"{x // 1024}k" for x in lengths], fontsize=9.5)
+        ax.set_xticklabels(
+            [str(x) if x < 10000 else f"{x // 1024}k" for x in lengths], fontsize=9.5
+        )
         ax.set_yticks(range(len(waves)))
         ax.set_yticklabels([f"W={w}" for w in waves], fontsize=10)
         for wi in range(len(waves)):
@@ -549,17 +551,22 @@ def plot_fig3_w32_64_and_ucurve(
     lengths = np.geomspace(96, 28672, 180)
     for tier in TIERS:
         col = TIER_COLORS[tier]
-        y_v1 = [
-            surf_v1.call_cost(tier, "S0", round(float(lv)), 32) / (lv / 1e6) for lv in lengths
-        ]
-        y_v2 = [
-            surf_v2.call_cost(tier, "S0", round(float(lv)), 32) / (lv / 1e6) for lv in lengths
-        ]
+        y_v1 = [surf_v1.call_cost(tier, "S0", round(float(lv)), 32) / (lv / 1e6) for lv in lengths]
+        y_v2 = [surf_v2.call_cost(tier, "S0", round(float(lv)), 32) / (lv / 1e6) for lv in lengths]
         ax2.plot(lengths, y_v1, color=col, ls="--", lw=1.7, alpha=0.65)
-        ax2.plot(lengths, y_v2, color=col, ls="-", lw=2.3, label=f"{TIER_SHORT[tier]} (v2 实线 / v1 虚线)")
+        ax2.plot(
+            lengths,
+            y_v2,
+            color=col,
+            ls="-",
+            lw=2.3,
+            label=f"{TIER_SHORT[tier]} (v2 实线 / v1 虚线)",
+        )
     ax2.set_xscale("log")
     ax2.set_xticks([96, 160, 320, 640, 1280, 2560, 5120, 10240, 28672])
-    ax2.set_xticklabels(["96", "160", "320", "640", "1.3k", "2.6k", "5.1k", "10k", "28k"], fontsize=9)
+    ax2.set_xticklabels(
+        ["96", "160", "320", "640", "1.3k", "2.6k", "5.1k", "10k", "28k"], fontsize=9
+    )
     ax2.set_ylim(0, 200)
     ax2.set_xlabel("输入长度 L (tokens，对数刻度)")
     ax2.set_ylabel("等效单位 Token 费率 (卡秒 / Mtok，W=32)")
@@ -601,12 +608,38 @@ def plot_fig4_stability_and_validation(
     ]
     y = np.arange(len(labels))
     h = 0.36
-    ax1.barh(y + h / 2, top_v1["v1_max_min_ratio"], height=h, color=RED, label="v1 重复极值比 max/min (2 次)")
-    ax1.barh(y - h / 2, top_v1["v2_max_min_ratio"], height=h, color=TEAL, label="v2 重复极值比 max/min (热身后 5 次)")
+    ax1.barh(
+        y + h / 2,
+        top_v1["v1_max_min_ratio"],
+        height=h,
+        color=RED,
+        label="v1 重复极值比 max/min (2 次)",
+    )
+    ax1.barh(
+        y - h / 2,
+        top_v1["v2_max_min_ratio"],
+        height=h,
+        color=TEAL,
+        label="v2 重复极值比 max/min (热身后 5 次)",
+    )
     ax1.axvline(1.0, color=GREY, ls=":", lw=1.1)
     for yi, r in zip(y, top_v1.itertuples(index=False), strict=True):
-        ax1.text(r.v1_max_min_ratio + 0.12, yi + h / 2, f"{r.v1_max_min_ratio:.2f}×", va="center", fontsize=8.8, color=RED)
-        ax1.text(r.v2_max_min_ratio + 0.12, yi - h / 2, f"{r.v2_max_min_ratio:.2f}×", va="center", fontsize=8.8, color=TEAL)
+        ax1.text(
+            r.v1_max_min_ratio + 0.12,
+            yi + h / 2,
+            f"{r.v1_max_min_ratio:.2f}×",
+            va="center",
+            fontsize=8.8,
+            color=RED,
+        )
+        ax1.text(
+            r.v2_max_min_ratio + 0.12,
+            yi - h / 2,
+            f"{r.v2_max_min_ratio:.2f}×",
+            va="center",
+            fontsize=8.8,
+            color=TEAL,
+        )
     ax1.set_yticks(y)
     ax1.set_yticklabels(labels, fontsize=9.3)
     ax1.set_xlim(0, max(9.6, float(top_v1["v1_max_min_ratio"].max()) * 1.15))
@@ -620,10 +653,26 @@ def plot_fig4_stability_and_validation(
     m1 = cross_check["main1_1416_batches"]
     m4 = cross_check.get("main4_collect_a", {})
     cats = [
-        ("网格外全集\n(92 实测波)", val["all_offgrid"]["v1_mape"] * 100, val["all_offgrid"]["v2_mape"] * 100),
-        ("网格外 W=32\n(24 实测波)", val["wave_32_only"]["v1_mape"] * 100, val["wave_32_only"]["v2_mape"] * 100),
-        ("短输入 W=32\n(L≤640, 12 波)", val["short_le_640_w32"]["v1_mape"] * 100, val["short_le_640_w32"]["v2_mape"] * 100),
-        ("Main1 采集\n(1,416 批)", m1["v1_mean_abs_rel_error"] * 100, m1["v2_mean_abs_rel_error"] * 100),
+        (
+            "网格外全集\n(92 实测波)",
+            val["all_offgrid"]["v1_mape"] * 100,
+            val["all_offgrid"]["v2_mape"] * 100,
+        ),
+        (
+            "网格外 W=32\n(24 实测波)",
+            val["wave_32_only"]["v1_mape"] * 100,
+            val["wave_32_only"]["v2_mape"] * 100,
+        ),
+        (
+            "短输入 W=32\n(L≤640, 12 波)",
+            val["short_le_640_w32"]["v1_mape"] * 100,
+            val["short_le_640_w32"]["v2_mape"] * 100,
+        ),
+        (
+            "Main1 采集\n(1,416 批)",
+            m1["v1_mean_abs_rel_error"] * 100,
+            m1["v2_mean_abs_rel_error"] * 100,
+        ),
     ]
     if m4:
         cats.append(

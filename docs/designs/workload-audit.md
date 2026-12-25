@@ -31,13 +31,13 @@
 | [AG News](https://huggingface.co/datasets/fancyzhx/ag_news)、[BANKING77](https://github.com/PolyAI-LDN/task-specific-datasets) | 商业新闻取来源类别，银行意图逐个与单一来源意图对照。仅传文本和待判断的类别描述 |
 | [GoEmotions](https://github.com/google-research/google-research/tree/master/goemotions)、[MultiEURLEX](https://huggingface.co/datasets/nlpaueb/multi_eurlex) | 使用发布的多标签集合成员关系。保留并列阳性，法规使用英文原文与[官方一级主题名称](https://github.com/nlpaueb/multi-eurlex/blob/master/data/eurovoc_descriptors.json)。不能把原文和译文当成独立文档 |
 | [PubMedQA](https://github.com/pubmedqa/pubmedqa) | 只用 PQA-L，yes 和 maybe 各自与 final_decision 比较。屏蔽 LONG_ANSWER、模型预测和其他派生字段 |
-| [BioDEX](../../experiments/e11-dataset-construction/README.md) | 训练侧固定 100 个反应，来源列表给出成员标记。保留历史任务并单列，未列项是来源负类，缺少独立语义排除证据 |
+| [BioDEX](../experiments/history/e11-dataset-construction/README.md) | 训练侧固定 100 个反应，来源列表给出成员标记。保留历史任务并单列，未列项是来源负类，缺少独立语义排除证据 |
 
 **拒绝自行补标。** 冻结前按候选键检查外部答案唯一、非空、类别合法和作用域一致。缺失时优先修复来源版本、映射或解析错误，仍有缺失的任务不进入完整标注主表。不从模型输出、同义词规则或未标记配对猜测答案。来源标签也可能有噪声，不能统一声称人工逐对审核。
 
 ## 3. 指令是否与任务相符
 
-[逐项 D2](../../experiments/e16-bucket-criteria/src/prompts.py) 的真假问题、[存在性及唯一见证](../../experiments/e17-operator-structure/src/structures.py) 的事件空间都能表示这些谓词。逐题检查了两成员渲染，输出分别为二选一、二选一、四选一。以下建议只影响下一次协议冻结，未修改已采模板。谓词、分组顺序、消息字节有变化均需新观测。
+[逐项 D2](../../system/dm/render/prompts.py) 的真假问题、[存在性及唯一见证](../../system/dm/render/structures.py) 的事件空间都能表示这些谓词。逐题检查了两成员渲染，输出分别为二选一、二选一、四选一。以下建议只影响下一次协议冻结，未修改已采模板。谓词、分组顺序、消息字节有变化均需新观测。
 
 1. **分组最值得改的是见证指令。** 存在性明确说每个成员分别和共享记录配对，唯一见证只问有多少项满足。Join 版建议复用存在性的配对说明，并写明逐项独立判断，再按本组满足数选 none、唯一位置或 multi。即使原任务只有一个正确意图，也可能在其他组中，当前组允许为空。多标签任务允许同组多个阳性。逐项、存在性与见证必须引用同一谓词。分数、阈值和录取策略不写进指令。
 2. **Enron 必须区分旧定义和来源定义。** 旧指令举 Raptor、LJM 两例。[Stretto 来源代码](https://github.com/DataManagementLab/stretto/blob/6a540eab0581fa7e4b2605421839bfc3dde77eae/reasondb/evaluation/benchmarks/curated.py#L189-L208)列 Raptor、Deathstar、Chewco、Fat Boy。对已用 1,000 封邮件做不区分大小写的子串检查，四名称覆盖 79 个来源阳性中的 76 个，另命中 0 个负例。旧两例覆盖 69 个阳性，另命中 1 个负例。这只说明词表关联，不能据此重标，也不等于指令收益。保留旧题回归，正式采集采用来源定义，并补同四名称的免费词法对照。

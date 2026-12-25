@@ -1,5 +1,7 @@
 # 低成本语义基数估计原型：catalog、检索统计与预算内抽样
 
+> [归档说明](../../archive/README.md)　本地输入及原始运行文件未随报告发布。
+
 日期：2026-11-26。状态：基于讨论整理的原型设计草案；未实现，未冻结正式实验配置，未验证精度或收益。
 
 ## 1. 定位与设计取舍
@@ -19,7 +21,7 @@
 
 ### 与现有文档的关系
 
-[整体优化框架](../discussions/2026-11-24-dm-semantic-query-optimization-framework.md)定义联合选择执行顺序与调用组织的研究方向；本原型提供其中的估计接口，不替代规划器或执行器。
+[整体优化框架](2026-11-24-dm-semantic-query-optimization-framework.md)定义联合选择执行顺序与调用组织的研究方向；本原型提供其中的估计接口，不替代规划器或执行器。
 
 [旧 DM primitive 原型](2026-11-23-dm-primitives-semantic-join-design.md)重点探索事件分数、联合状态、等级和兼容矩阵的聚合。本方案改用词汇、检索统计和抽样作为近期主路径，不自动采用旧文档的一次调用固定成本、理想判定等假设，也不修改旧稿。
 
@@ -194,7 +196,7 @@ $$
 
 ### 9.1 核对范围
 
-以下依据论文 *Bridging the Gap: Cardinality Estimation for Semantic Queries on Unstructured Data*，DOI `10.1145/3802024`。本地为 15 页作者稿，尚未确认与 ACM 26 页版本等同；本次没有审计作者代码或复现实验。[原文](../../references/papers/2026-SemStats/source.pdf)、[提取文本](../../references/papers/2026-SemStats/paper.txt)、[版本与来源](../../references/papers/2026-SemStats/provenance.json)。
+以下依据论文 *Bridging the Gap: Cardinality Estimation for Semantic Queries on Unstructured Data*，DOI `10.1145/3802024`。本地为 15 页作者稿，尚未确认与 ACM 26 页版本等同；本次没有审计作者代码或复现实验。[原文](../../references/README.md)、[提取文本](../../references/README.md)、[版本与来源](../../references/README.md)。
 
 ### 9.2 操作与简化
 
@@ -255,7 +257,7 @@ Q63 sf10 为已见开发切片，不能充当留出测试。查询家族、字�
 
 材料入口：
 
-- [SemCEB 数据与查询预览](../../references/datasets/semceb/semceb_dataset_preview.md)。本地汇总供导航，关键人口与参照需由实际文件核对。
+- SemCEB 数据与查询预览（`references/datasets/semceb/semceb_dataset_preview.md`）。本地汇总供导航，关键人口与参照需由实际文件核对。
 - [SemCEB 任务与参照澄清](../experiments/semceb-dm-small-slice-diagnostic/2026-11-24-semceb-task-data-and-reference-clarifications.md)。
 - [SemCEB 官方仓库](https://github.com/utndatasystems/SemCEB)，本地核验 commit `fec6bde7d1b23fc751f8701872fafda777a63942`；[固定版本抽样实现](https://github.com/utndatasystems/SemCEB/blob/fec6bde7d1b23fc751f8701872fafda777a63942/src/semceb/algorithms/extrapolated_sampling.py)。
 - [SemStats 作者 PDF](https://dbgroup.cs.tsinghua.edu.cn/ligl/papers/SIGMOD26-SemanticCE.pdf)、[DOI](https://doi.org/10.1145/3802024)。本地 PDF SHA256：`646245524042cfa6533376ab2dd1a00f2c91e04970f3e0e2896281be6097ad04`；具体比较以第 9 节版本为限。

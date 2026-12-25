@@ -9,19 +9,23 @@ what to optimize and when the query is complete. `LIMIT K` allows up to K
 results. Exact and minimum counts need separate clauses.
 
 - Start with [the research principles](RESEARCH.md) for new optimizer work.
-  Use `paper/method-narrative-draft.md` for the research claims,
-  comparisons and evidence. Use `paper/优化器系统描述.md` for the formal
-  contract, formulas, assumptions and scope of each mechanism.
-- Develop the current V2 optimizer in `system/v2/`. For V3 work, check
-  `system/v3/README.md` for the scope of each prototype. Read the applicable
-  implementation guide and check actual defaults in configs and code.
+  Use [the Chinese manuscript](paper/draft.zh.md) to locate claims and
+  [the report index](docs/experiments/README.md) to check their scope.
+  [Query contracts](docs/designs/query-contracts.md) and [theory](theory/README.md)
+  describe requirements and assumptions.
+- Develop the optimizer under [system/](system/README.md). The unified entry is
+  [Optimizer](system/optimizer/planner.py). Keep the tiny exact examples in
+  `system/reference/` separate from the development comparison. Check actual
+  defaults in code and [the frozen comparisons](experiments/unified/README.md).
   Call out discrepancies explicitly.
-- Keep historical reproduction on the corresponding frozen code, configs and
-  snapshots. The original runner and `system/layer3/vnext.py` support earlier
-  experiments. Reuse shared acquisition, backends and cost infrastructure.
+- Keep historical reproduction on the original code, configs and snapshots.
+  Follow [the archive instructions](archive/README.md) in a fresh checkout.
+  The archived V1/V2 controllers and early experiment runners are not runtime
+  dependencies. Shared acquisition and backends live under `system/dm/`.
 - Distinguish proposed designs, implemented behavior, CPU replay evidence and
-  measured live results. `experiments/v2-smoke/README.md` records development
-  checks. Trace audits check consistency. Comparative experiments measure gains.
+  measured live results. Trace audits check consistency. Comparative experiments
+  measure gains. Keep interim checks and exploratory reports traceable alongside
+  the main results, with their original status and limitations.
 
 ## Research and mechanism acceptance
 
@@ -45,7 +49,12 @@ results. Exact and minimum counts need separate clauses.
   results including overhead. Isolate contract changes from environment
   changes and check combinations. A valid outcome may keep the same plan.
 
-## V2 Execution and Evidence
+## Execution and evidence
+
+The three layers below specify the historical V2 comparison. Preserve its
+behavior in reproductions. Use the current [implementation map](system/README.md)
+and [supported scope](system/optimizer/README.md) for new work. The same access,
+evidence, cost, and frozen-output rules apply to every implementation.
 
 1. **Layer 1** provides evidence views and full-coverage partitions. Keep the
    single-partition option. Estimate selectivity and scan direction from
@@ -81,7 +90,7 @@ views (S3) were dropped. Relation closure belongs to the historical prototype.
   the frozen Catalog and observations paid for in that run. Keep undispatched
   scores, external answers and hindsight plans inaccessible. Build priors on
   the authorized calibration split. Keep updates local until a separately
-  versioned Catalog is built. Evaluate frozen outputs in `eval/v2_eval.py`.
+  versioned Catalog is built. Score frozen outputs in `eval/scoring.py` and `experiments/unified/metrics.py`.
 - Support budgets, an absolute utility floor or relative reference tolerance,
   and joint constraints. Compute realized relative utility by paired result-set
   difference so the common unknown-positive term cancels. Separate predicted
@@ -97,22 +106,24 @@ views (S3) were dropped. Relation closure belongs to the historical prototype.
 | `B_tune` | Extra reference purchases for local MAP updates, independent or reserved within a local total |
 | `B_audit` | Optional selective certification after the result is frozen, default zero |
 
-- Extra paired structure probes compete within `B_exec`. The internal cap
+- In the archived controller, extra paired structure probes compete within `B_exec`. The internal cap
   `probe_alpha` limits incremental probe cost without setting aside a fifth
   budget. Reuse ordinary execution evidence. Charge each call once to its
   initiating purpose, including actual costs of failed calls.
-- Start from frozen Platt mappings. By default, reuse eligible execution
+- For the V2 comparison, start from frozen Platt mappings and reuse eligible execution
   pairs for bucket/tier MAP after checking sample count and score coverage.
   Zero tuning funds block new purchases only. Use `calibration: false` for
   frozen-only runs. Sample extra anchors across score bands including rejected
   items. Audit sampling follows its own design.
   Reuse compatible observations with provenance. Certification must leave the
   frozen result unchanged. Run independent trace checks regardless of audit
-  budget (`system.v2.audit.audit_result`).
-- With only a local total, reserve a configurable `tune_share` and release
+  budget. Use `experiments/unified/check_path.py` for the unified comparison.
+- For historical V2 runs with only a local total, reserve a configurable `tune_share` and release
   unused tuning funds to execution under the declared rule. Explicit caps
   remain independent. Compare allocations at fixed total cost separately
   from results obtained with additional tuning resources.
+- The unified solver accepts an explicit tuning ceiling under a shared execution
+  cap. See `system/physical/menu.py`. Do not assume the V2 reserve rule.
 - Enforce each cap and any declared same-unit pool. Keep GPU-seconds, money
   and anchor counts separate unless an exchange rule was fixed in advance.
   Report CPU scheduling and end-to-end latency separately. Distinguish
@@ -189,17 +200,16 @@ the user has already explicitly authorized without asking for confirmation again
 
 | Path | Purpose |
 |---|---|
-| `paper/` | Paper drafts; `paper/method-narrative-draft.md` is the primary entry point for the research narrative |
-| `docs/discussions/` | Research discussions and comparisons of approaches |
-| `docs/designs/` | Method, system, evaluation, and prompt designs (including `prompt_structure.md`) |
-| `docs/designs/operators/` | Historical per-operator design documents (`OP-xx`, now mapped onto the three-layer architecture in `paper/method-narrative-draft.md`) |
-| `docs/experiments/` | Experimental protocols, results, and limitations |
-| `experiments/` | Tracked experiment code, configurations, and analysis scripts |
-| `system/v3/` | V3 finite examples, physical allocation and wave replay components |
-| `system/v2/` | Current optimizer, query contracts, policies, CLI, trace checks and configuration examples |
-| `system/acquisition.py`, `system/layer2/` | Acquisition planning, snapshots, shared replay and execution backends |
-| `eval/` | Offline evaluation, external answers and statistics |
-| `tests/v3/`, `tests/v2/`, `tests/` | V3 and V2 tests, shared and historical regressions |
+| `paper/` | Manuscript, evidence links and publication tooling |
+| `theory/` | Seven topics, proof index and assumptions |
+| `docs/designs/` | Query contracts, workload and prompt specifications |
+| `docs/discussions/` | Historical research discussions |
+| `docs/experiments/` | Main reports, stage checks, comparisons and limitations |
+| `experiments/` | Workloads, calibration, mechanism checks, unified host and diagnostics |
+| `system/` | Contract, DM, physical menu, statistical estimates, optimizer, execution and finite reference |
+| `eval/` | Offline scoring, label isolation, workload admission and statistics |
+| `tests/` | CPU regressions, preserved queue signatures and dependency checks |
+| `archive/` | Restoration instructions, source pins and early records |
 | `infra/` | Local model-serving configurations and runtime infrastructure |
 | `references/` | External material metadata and local copies; see its README |
 | `.agents/skills/` | Single source of truth for project skills |
@@ -228,7 +238,8 @@ according to `.gitignore`. Track source manifests, protocols, configs and code.
   side and predicate. Keep the predicate identical across direct, grouped
   and fallback requests. Vary predicate and witness wording independently.
   The instruction YAML is a design and preview registry. Acquisition needs
-  its own task config. Runtime optimizer YAML lives in `system/v2/configs/`.
+  its own task config. The current comparison is specified in
+  `experiments/unified/protocol.py` and `experiments/unified/settings.py`.
 - Follow the logical `R/E/U/G → P/B/D/O → A` contract and preserve the frozen
   renderer's physical layout. Match model, tokenizer, protocol, options,
   ordered inputs and request fingerprints before reusing observations.
@@ -281,10 +292,10 @@ environment or `uv sync --locked --extra collect` for acquisition dependencies.
 Preserve active extras when syncing. Keep standalone projects in their own
 environments.
 
-- Run `uv run --locked pytest -q tests/v2` for optimizer changes and targeted
-  shared tests for affected paths. Use `uv run --locked pytest -q` for wider
+- Run `uv run --locked python -m pytest -q tests/optimizer` for optimizer changes and targeted
+  shared tests for affected paths. Use `uv run --locked python -m pytest -q` for wider
   regression coverage. Run Ruff checks on changed Python files.
-- Use `uv run --locked python -m system.v2 --help` for CLI entry points.
+- Use `uv run --locked python -m system --help` for CLI entry points.
   Use fresh output directories and preserve frozen snapshots and traces.
 - `packages/arxiv2md/` is a standalone uv project. The close-reading wrapper
   explicitly locates and runs it. Install uv before use; the first run may

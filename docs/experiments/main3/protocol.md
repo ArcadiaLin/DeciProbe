@@ -1,6 +1,8 @@
 # 主实验三实验设计与冻结协议 · 在线成本效用估值、定额替补调度与波次联合自适应
 
-2026-12-13 · 协议预检冻结稿（已纳入验收审查全部 P0 / P1、方法说明与 YAML 完整装配） · [主实验一](../main1/README.md) · [主实验二](../main2/README.md) · [论文叙事草稿](../../../paper/method-narrative-draft.md#55-实验三条件统计量的成本与决策收益支撑-c3) · [完整冻结配置](../../../experiments/main3/development.yaml)
+> [归档说明](../../../archive/README.md)　早期代码与命令以归档版本为准。
+
+2026-12-13 · 协议预检冻结稿（已纳入验收审查全部 P0 / P1、方法说明与 YAML 完整装配） · [主实验一](../main1/README.md) · [主实验二](../main2/README.md) · [论文叙事草稿](../../../archive/method/main-claims.md#55-实验三条件统计量的成本与决策收益支撑-c3) · 完整冻结配置（`experiments/main3/development.yaml`）
 
 ---
 

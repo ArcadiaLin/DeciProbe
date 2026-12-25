@@ -1,0 +1,11 @@
+# Preserve provenance hashes, including CSV writers that used CRLF.
+docs/experiments/**/*.csv -text whitespace=cr-at-eol
+experiments/diagnostics/**/*.csv -text whitespace=cr-at-eol
+docs/experiments/**/*.json -text
+docs/experiments/**/*.html -text
+docs/experiments/**/*.svg -text
+experiments/diagnostics/**/*.json -text
+experiments/diagnostics/**/*.txt -text
+experiments/diagnostics/**/*.html -text
+system/dm/render/*.py text eol=lf
+*.gz binary

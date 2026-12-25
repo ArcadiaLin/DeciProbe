@@ -1,12 +1,14 @@
 # 语义查询物理算子设计提案汇总
 
-状态说明：本文整理 2026-11-30 讨论形成的一批候选物理算子设计（设计提案，非已验证结论）。每个候选对照总领文档 [三维语义查询优化框架](../designs/three-dimensional-semantic-query-optimization.md) 中的物理算子空间，并与既有探索记录 [语义查询物理优化设计](semantic-join-physical-optimization-design.md) 保持契约一致。
+> [归档说明](../../archive/README.md)　早期代码与命令以归档版本为准。
+
+状态说明：本文整理 2026-11-30 讨论形成的一批候选物理算子设计（设计提案，非已验证结论）。每个候选对照总领文档 [三维语义查询优化框架](../../archive/method/three-dimensional-semantic-query-optimization.md) 中的物理算子空间，并与既有探索记录 [语义查询物理优化设计](semantic-join-physical-optimization-design.md) 保持契约一致。
 
 涉及二元判断的候选沿用同一记号：目标查询谓词为 $P$，语义契约固定为 $\mathcal S$，候选记录或记录对的真实状态为 $Z$，错误代价为 $(L_{\mathrm{FP}}, L_{\mathrm{FN}})$，成本换算系数或预算约束为 $\lambda$ 或 $B$。
 
 ## 设计原则：先确定逻辑任务，再设计执行动作
 
-本文以[总领文档 §2.1](../designs/three-dimensional-semantic-query-optimization.md#211-算子类别与任务契约)的六类算子类别为任务入口。保留下文 1—22 的编号便于追踪，但这些候选不处于同一层次：有的获取证据，有的建设可复用表示，有的实现执行机制，有的是组合动作的路由策略。只有补齐读出、回退和终止规则后，才是可以与 baseline 比较的完整物理实现。
+本文以[总领文档 §2.1](../../archive/method/three-dimensional-semantic-query-optimization.md#211-算子类别与任务契约)的六类算子类别为任务入口。保留下文 1—22 的编号便于追踪，但这些候选不处于同一层次：有的获取证据，有的建设可复用表示，有的实现执行机制，有的是组合动作的路由策略。只有补齐读出、回退和终止规则后，才是可以与 baseline 比较的完整物理实现。
 
 ### 任务契约与交叉范围
 
@@ -55,7 +57,7 @@ $$
 
 ### SemCEB 开发、验证与派生任务约定
 
-本轮按已讨论的题目安排建立工作负载目录；数据来源为 [E2 的 89 题预览](../../experiments/e02-semceb-oracle/dataset_preview.md)。下文每项的 D/V 标记是共同的题目分工，不是每个算子自行重划数据。具体记录清单、分组比例、种子、模型预算和误差容忍量仍需在正式实验前冻结；本次只更新设计，不生成实验切分或运行请求。
+本轮按已讨论的题目安排建立工作负载目录；数据来源为 [E2 的 89 题预览](../experiments/history/e02-semceb-oracle/dataset_preview.md)。下文每项的 D/V 标记是共同的题目分工，不是每个算子自行重划数据。具体记录清单、分组比例、种子、模型预算和误差容忍量仍需在正式实验前冻结；本次只更新设计，不生成实验切分或运行请求。
 
 | 集合 | 用途与访问约束 |
 |---|---|
@@ -72,7 +74,7 @@ Q064/Q067 在两侧出现仅指开发记录与 V-record 的分离，不属于保
 
 **记录隔离**：先按基础实体分组再生成候选域。商品与所属评论按 `parent_asin` 同组；自连接的正反配对、对角线和共享记录不能通过随机拆 pair 混入两侧。涉及 Q093 的同用户关系时，还需检查跨侧用户重叠；若要求用户独立，应按商品—用户连通分量分组，并报告由此造成的数据规模限制。开发和验证各自生成域内笛卡尔积，跨组配对若研究则另列任务。SF10/SF100/SF1000 是嵌套切片，不能直接当作独立开发/验证集。切分清单须跨算子共用，防止某记录在一个实验开发、另一个实验验证。
 
-**历史暴露与 Agent 隔离**：[E06](../../experiments/e06-lexical-strata/RESULTS.md) 已探索全部 49 道 Filter，E04/E05 也使用过部分 Join。本轮 V 是前瞻冻结验证，不能称整个研究从未见过的独立测试。后续最终测试需新记录/任务及参考标注。开发 Agent 的工作目录应只暴露 D 数据和获准材料；V 逐项标签、原始回答及可泄露标签的历史产物由评估器保管。只写“不要读取”而仍挂载完整标签库，不构成隔离。验证题的 schema 可公开用于定义适用性，但不得利用验证答案逐题定制实现。
+**历史暴露与 Agent 隔离**：[E06](../experiments/history/e06-lexical-strata/RESULTS.md) 已探索全部 49 道 Filter，E04/E05 也使用过部分 Join。本轮 V 是前瞻冻结验证，不能称整个研究从未见过的独立测试。后续最终测试需新记录/任务及参考标注。开发 Agent 的工作目录应只暴露 D 数据和获准材料；V 逐项标签、原始回答及可泄露标签的历史产物由评估器保管。只写“不要读取”而仍挂载完整标签库，不构成隔离。验证题的 schema 可公开用于定义适用性，但不得利用验证答案逐题定制实现。
 
 **标注与统计能力**：零阳性题不能证明召回，Q089、Q028 等极少阳性题只支持有限诊断；不为凑阳性反复换切分。若分组后样本不足，报告不可估计或区间过宽。当前 Join 只有商品 100×100、商品—评论 100×100、评论 173×173 的覆盖；更大规模只能先标为外推，不能重复记录后冒充独立规模验证。预览中的全局选择率用于描述负载，不作为优化器免费取得的局部/条件统计信息。
 
@@ -161,7 +163,7 @@ Q064/Q067 在两侧出现仅指开发记录与 V-record 的分离，不属于保
 #### 实证探索与冻结验证结果（E07 / Qwen3.5-9B）
 
 - **实现、数据与冻结配置**：
-  - 实现：[op01_self_join_joint_choice.py](../../experiments/e07-operator-zoo/src/ops/op01_self_join_joint_choice.py)，冻结配置 [frozen_config.json](../../experiments/e07-operator-zoo/config/frozen_config.json)（`/srv/models/Qwen3.5-9B` revision `e8885939`，SGLang `v0.5.18` GPU 1，`enable_thinking=False, temperature=0.0`，`C_tok = uncached + 0.2*cached + 4.0*completion`），实体级切分 `frozen_splits.json`（SHA256 `414d4ce9507e4608`：`D_train` 40 商品 / 1,600 有序对，`D_cal` 20 商品 / 400 有序对，`V` 40 商品 / 1,600 有序对，按 `parent_asin` 严格隔离）。
+  - 实现：`experiments/e07-operator-zoo/src/ops/op01_self_join_joint_choice.py`，冻结配置 `experiments/e07-operator-zoo/config/frozen_config.json`（`/srv/models/Qwen3.5-9B` revision `e8885939`，SGLang `v0.5.18` GPU 1，`enable_thinking=False, temperature=0.0`，`C_tok = uncached + 0.2*cached + 4.0*completion`），实体级切分 `frozen_splits.json`（SHA256 `414d4ce9507e4608`：`D_train` 40 商品 / 1,600 有序对，`D_cal` 20 商品 / 400 有序对，`V` 40 商品 / 1,600 有序对，按 `parent_asin` 严格隔离）。
   - 闭合路径：无序非对角对 $\{a,b\}$ 一次 4 态 Choice 输出 `{A:00, B:10, C:01, D:11}`（0 解析失败），边缘化 $p_{ab}=q(10)+q(11)$ 后经 `D_train` Platt 校准；低于阈值 $\tau$ 或解析失败回退至逐对 baseline；对角对直接执行逐对判断。同步测量共享输入双分支对照（`Shared-2B`）。
 - **开发集（`D_cal`）观察**：
   - **结构与共享缓存分离**：`Q063`（780 无序对金标签 `{00:721, 10:20, 01:39, 11:0}`）和 `Q064`（`{00:52, 10:413, 01:310, 11:5}`）上，4 态单次前向耗时约 `24.3–24.9s`，约为 `Shared-2B`（`47.9–51.0s`，反方向 KV 命中率 `44.3%–49.8%`）的一半；`Shared-2B` 的 `C_tok` 仅降至 baseline 的 `0.877–0.909×`，而 `joint_4state (tau=0.50)` 降至 `0.562–0.615×`，证明 ~40% 成本下降来自联合状态结构而非单纯 KV 缓存。文本越长节省越大（`Q063` 短/中/长三档 `cost_ratio`：`0.668 → 0.613 → 0.558`）。
@@ -214,7 +216,7 @@ Q064/Q067 在两侧出现仅指开发记录与 V-record 的分离，不属于保
 #### 实证探索与冻结验证结果（E07 / Qwen3.5-9B）
 
 - **实现、数据与冻结配置**：
-  - 实现：[op02_constrained_conjunction_choice.py](../../experiments/e07-operator-zoo/src/ops/op02_constrained_conjunction_choice.py)，沿用统一冻结配置与 `frozen_splits.json`。
+  - 实现：`experiments/e07-operator-zoo/src/ops/op02_constrained_conjunction_choice.py`，沿用统一冻结配置与 `frozen_splits.json`。
   - **2a（反对称与三元约束）**：在 `Q064` 上实现 3 态 `{1>2, 2>1, Neither}` 与带吸收态 `G` 的 7 态三元组 `{6 个严格全序, G=平局/不可比/环}`（采样 200 三元组），并审计金标签结构前提。
   - **2b（合取联合状态）**：在 `D-conj = Q062∧Q083`（共享 `description_json`）与 `V-conj = Q079∧Q082`（异列 `features_json` + `description_json`）上实现 4 态 `{00, 10, 01, 11}`，同时对照**全量双谓词 baseline**与**短路执行 baseline**（先跑低选择率谓词，仅对阳性跑第二谓词）。
 - **结构前提审计（Q064 金标签）**：
@@ -263,7 +265,7 @@ Q064/Q067 在两侧出现仅指开发记录与 V-record 的分离，不属于保
 #### 实证探索与冻结验证结果（E07 / Qwen3.5-9B）
 
 - **实现、数据与冻结配置**：
-  - 实现：[op03_probabilistic_group_testing.py](../../experiments/e07-operator-zoo/src/ops/op03_probabilistic_group_testing.py)，沿用统一冻结配置。
+  - 实现：`experiments/e07-operator-zoo/src/ops/op03_probabilistic_group_testing.py`，沿用统一冻结配置。
   - **计数见证模式**（单字符标签 `0` / `A..P` / `Z`，防多 token 切分）：在开发集 `Q022`、`Q023`（稀疏评论 Filter）、`Q063`（稀疏 Join）与 `Q064`（47.1% 稠密 Join 失效对照）上扫描批大小 $k \in \{2, 4, 8, 16\}$ 与零匹配校准阈值 $\tau \in \{0.50, 0.85, 0.95, 0.99\}$；在 `D_train` 上按任务类型（Filter / Join）拟合 Platt 零块校准器，并在冻结验证集 `V-query`（`Q024`、`Q065`、`Q079`）上检验跨谓词迁移。另在 `k=8` 上对照**单层二分测试模式**（4 态 `{全无, 仅左半, 仅右半, 两半都有}`）。
 - **开发集（`D_cal`）观察（$\tau=0.95$，均衡权重 `(1,1)`）**：
   - **极稀疏 Filter（`Q022`/`Q023`，$\pi_0\approx 0.4\%$）显著获胜**：批大小最优拐点在 **`k=8`**——`Q022` `zero_commit=99%`、`FN_zero=0`、`dLoss=-0.0043` (`PASS_CI`)、**`cost_ratio=0.396×`**（节省 **60.4%**）；`Q023` `zero_commit=93%`、`FN_zero=0`、`dLoss=-0.0157` (`PASS_CI`)、**`cost_ratio=0.450×`**（节省 **55.0%**）。增至 `k=16` 后 `Q023` 回退率从 `7%` 跃升至 `25%`，成本反弹至 `0.639×`。
@@ -309,7 +311,7 @@ Q064/Q067 在两侧出现仅指开发记录与 V-record 的分离，不属于保
 #### 实证探索与冻结验证结果（E07 / Qwen3.5-9B，条件机制实验）
 
 - **实现、数据与实验性质**：
-  - 实现：[op04_subset_or_coding.py](../../experiments/e07-operator-zoo/src/ops/op04_subset_or_coding.py)，在开发集 `Q063`（`D_cal`）与冻结验证集 `Q065`（`V`）上，由评估器构造受控零匹配（$n=40$）、单匹配（$n=25/40$）与多匹配（$n=5/30$）块（$k \in \{4, 7\}$，3 个重叠二进制位子集输出 8 态 `A..H`）。**明确标注为受控条件机制诊断，不报告完整 Join 部署收益**。
+  - 实现：`experiments/e07-operator-zoo/src/ops/op04_subset_or_coding.py`，在开发集 `Q063`（`D_cal`）与冻结验证集 `Q065`（`V`）上，由评估器构造受控零匹配（$n=40$）、单匹配（$n=25/40$）与多匹配（$n=5/30$）块（$k \in \{4, 7\}$，3 个重叠二进制位子集输出 8 态 `A..H`）。**明确标注为受控条件机制诊断，不报告完整 Join 部署收益**。
 - **开发观察与冻结验证结果**：
 
 | 数据集 / 批大小 | 块类型（样本数） | 精确解码率 | 理论 OR 位串一致率 | 项级损失（Op vs Base） | 成本比 $C_{\mathrm{op}}/C_0$ |
@@ -346,7 +348,7 @@ Q064/Q067 在两侧出现仅指开发记录与 V-record 的分离，不属于保
 #### 实证探索与冻结验证结果（E07 / Qwen3.5-9B）
 
 - **实现、数据与冻结配置**：
-  - 实现：[op05_factorized_soft_attr_matrix.py](../../experiments/e07-operator-zoo/src/ops/op05_factorized_soft_attr_matrix.py)，沿用统一冻结配置。
+  - 实现：`experiments/e07-operator-zoo/src/ops/op05_factorized_soft_attr_matrix.py`，沿用统一冻结配置。
   - 区分**显式结构属性**（`Q068` 年份 8 桶、`Q080` 原产国 6 桶）与**开放语义属性**（`Q063` 材料/工具 7 类、`Q083` 用户 6 类、`Q079` 用途 7 类、`Q082` 色彩质感 6 类）：仅用 $O(n)$ 次行级 Choice 提取软分布 $q_r$，纯 CPU 计算 $q_r^\top W q_s$ 并经 Platt 校准后按 $\tau$ 决定提交或逐对回退。
   - **严格零泄漏在线 profiling（`V-query`）**：对新谓词 `Q080/Q079/Q082`，仅抽样 `150` 对调用 `Qwen3.5-9B` 自身逐对判断拟合 $W$ 与校准器（绝不读取金标签），并将该 150 对调用全额计入 $H_{\mathrm{prof}}$。
 - **开发集（`D_cal`）观察与软/硬对照**：
@@ -391,7 +393,7 @@ Q064/Q067 在两侧出现仅指开发记录与 V-record 的分离，不属于保
 #### 实证探索与冻结验证结果（E07 / Qwen3.5-9B）
 
 - **实现、数据与字段权限**：
-  - 实现：[op06_progressive_tristate_view.py](../../experiments/e07-operator-zoo/src/ops/op06_progressive_tristate_view.py)，严格仅从原题允许列中提取短视图 $D_{\mathrm{short}}$（`Q044/Q045/Q086/Q088` 取 `product_title`；`Q098` 不含标题，取允许列 `features_json` 前 240 字符 + `review_text`）。
+  - 实现：`experiments/e07-operator-zoo/src/ops/op06_progressive_tristate_view.py`，严格仅从原题允许列中提取短视图 $D_{\mathrm{short}}$（`Q044/Q045/Q086/Q088` 取 `product_title`；`Q098` 不含标题，取允许列 `features_json` 前 240 字符 + `review_text`）。
   - 对比 **三态 Choice**（`{A: 已建立, B: 明确证伪, C: 信息不足}` + Platt 校准）与 **短字段二元级联基线**（`BinCascade`，对短字段二元输出以 `P(FALSE) >= 0.95` 早退）及全量 baseline。
 - **开发观察与冻结验证结果（均衡权重 `(1,1)`）**：
 
@@ -431,7 +433,7 @@ Q064/Q067 在两侧出现仅指开发记录与 V-record 的分离，不属于保
 #### 实证探索与冻结验证结果（E07 / Qwen3.5-9B）
 
 - **实现、数据与冻结配置**：
-  - 实现：[op07_dual_evidence_noul.py](../../experiments/e07-operator-zoo/src/ops/op07_dual_evidence_noul.py)，共享原文前缀连续发送支持证据分支 `E+` 与明确反证分支 `E-`，在 `D_train` 上用含交互项 `[logit(p+), logit(p-), p+p-, (1-p+)(1-p-)]` 的 Logistic 校准器拟合后验（同题验证用逐题校准器，`V-query` 用混合校准器）。
+  - 实现：`experiments/e07-operator-zoo/src/ops/op07_dual_evidence_noul.py`，共享原文前缀连续发送支持证据分支 `E+` 与明确反证分支 `E-`，在 `D_train` 上用含交互项 `[logit(p+), logit(p-), p+p-, (1-p+)(1-p-)]` 的 Logistic 校准器拟合后验（同题验证用逐题校准器，`V-query` 用混合校准器）。
 - **开发观察与冻结验证结果（95% 实体聚簇 Bootstrap CI）**：
 
 | 验证集合 | 查询 | 均衡 `(1,1)` $\Delta\mathcal{L}$ [CI] | 召回敏感 `(1,5)` $\Delta\mathcal{L}$ | 精确率敏感 `(5,1)` $\Delta\mathcal{L}$ | 第二分支缓存命中 | 总成本比 $C_{\mathrm{op}}/C_0$ |
@@ -476,7 +478,7 @@ Q064/Q067 在两侧出现仅指开发记录与 V-record 的分离，不属于保
 #### 实证探索与冻结验证结果（E07 / Qwen3.5-9B，比较 Join 变体 8b）
 
 - **实现、数据与范围声明**：
-  - 实现：[op08_score_distribution_convolution.py](../../experiments/e07-operator-zoo/src/ops/op08_score_distribution_convolution.py)，在 `Q064`（详细程度比较自连接，仅验证 8b 比较 Join 变体；Top-K / 数值 Aggregate 暂缺独立真值不外推）上，对每条记录以固定有序标尺 $L \in \{5, 9\}$ 提取离散 Score 分布 $q_x(1..L)$（仅 $O(n)$ 次调用），纯 CPU 计算卷积概率 $P(S_x > S_y) + 0.5 P(S_x = S_y)$，经 `D_train` Platt 校准后按 $\tau$ 决定提交或逐对回退；并对照仅用期望分排序（`EXP-ONLY`）。
+  - 实现：`experiments/e07-operator-zoo/src/ops/op08_score_distribution_convolution.py`，在 `Q064`（详细程度比较自连接，仅验证 8b 比较 Join 变体；Top-K / 数值 Aggregate 暂缺独立真值不外推）上，对每条记录以固定有序标尺 $L \in \{5, 9\}$ 提取离散 Score 分布 $q_x(1..L)$（仅 $O(n)$ 次调用），纯 CPU 计算卷积概率 $P(S_x > S_y) + 0.5 P(S_x = S_y)$，经 `D_train` Platt 校准后按 $\tau$ 决定提交或逐对回退；并对照仅用期望分排序（`EXP-ONLY`）。
 - **开发观察与冻结验证结果（`Q064`，均衡权重 `(1,1)`，95% 实体聚簇 Bootstrap CI）**：
 
 | 集合 | 标尺 / 配置 | 回退率 | $\Delta\mathcal{L}$ [95% CI] | 成本比 $C_{\mathrm{op}}/C_0$ | 容忍量判定 ($\varepsilon=0.005$) |
@@ -513,7 +515,7 @@ Q064/Q067 在两侧出现仅指开发记录与 V-record 的分离，不属于保
 #### 实证探索与冻结验证结果（E07 / Qwen3.5-9B）
 
 - **实现、数据与零泄漏锚点建设**：
-  - 实现：[op09_anchor_binning_choice.py](../../experiments/e07-operator-zoo/src/ops/op09_anchor_binning_choice.py)，在 `Q064` 上测试锚点数 $m \in \{2, 4, 8\}$。锚点仅按可观察文本长度分位数从 `D_train` 抽取，并完全使用 `Qwen3.5-9B` 自身逐对比较排序（$m(m-1)$ 次调用全额计入 $H_{\mathrm{sort}}$，不读取金标签）；所有待定位记录共享同一有序锚点前缀以利用 KV 缓存。
+  - 实现：`experiments/e07-operator-zoo/src/ops/op09_anchor_binning_choice.py`，在 `Q064` 上测试锚点数 $m \in \{2, 4, 8\}$。锚点仅按可观察文本长度分位数从 `D_train` 抽取，并完全使用 `Qwen3.5-9B` 自身逐对比较排序（$m(m-1)$ 次调用全额计入 $H_{\mathrm{sort}}$，不读取金标签）；所有待定位记录共享同一有序锚点前缀以利用 KV 缓存。
 - **开发观察与冻结验证结果（`Q064`，均衡权重 `(1,1)`，95% 实体聚簇 Bootstrap CI）**：
 
 | 集合 | 锚点数 $m$ / $\tau$ | KV 命中率 | 桶倾斜 $\sum n_b^2/n^2$ | 回退率 | $\Delta\mathcal{L}$ [95% CI] | 总成本比（含锚点排序） | 容忍量判定 |
@@ -558,7 +560,7 @@ Q064/Q067 在两侧出现仅指开发记录与 V-record 的分离，不属于保
 #### 实证探索与冻结验证结果（E07 / Qwen3.5-9B，SGLang `UnifiedRadixCache`）
 
 - **实现、数据与冷/暖对照**：
-  - 实现：[op10_kv_fork_probe.py](../../experiments/e07-operator-zoo/src/ops/op10_kv_fork_probe.py)，在 `dev_products`（`Q000/Q007/Q039`，同 `description_json` 三问题）与 `val_reviews`（`Q030/Q031/Q032`，同 `review_text` 三问题）上，将文档前置为共享前缀、末尾接极短单标签后缀（单步输出 `Y`/`N`），严格对照：**暖缓存文档分组分叉**（先用 `q1` prefill 16 条文档，立即并发分叉 `q2/q3`）vs **冷缓存按查询独立执行**（查询间 `flush_cache()`）vs **标准 `<answer>TRUE</answer>` baseline**。
+  - 实现：`experiments/e07-operator-zoo/src/ops/op10_kv_fork_probe.py`，在 `dev_products`（`Q000/Q007/Q039`，同 `description_json` 三问题）与 `val_reviews`（`Q030/Q031/Q032`，同 `review_text` 三问题）上，将文档前置为共享前缀、末尾接极短单标签后缀（单步输出 `Y`/`N`），严格对照：**暖缓存文档分组分叉**（先用 `q1` prefill 16 条文档，立即并发分叉 `q2/q3`）vs **冷缓存按查询独立执行**（查询间 `flush_cache()`）vs **标准 `<answer>TRUE</answer>` baseline**。
 - **开发观察与冻结验证结果（均衡权重 `(1,1)`，95% 实体聚簇 Bootstrap CI）**：
 
 | 集合（文档数 × 分支数） | 暖 / 冷实测墙钟时间 | 真实加速比 | 暖 / 冷 KV 命中率 | 相对标准 Baseline $\Delta\mathcal{L}$ [95% CI] | 相对 Baseline $C_{\mathrm{tok}}$ 比 | 容忍量判定 |
@@ -594,7 +596,7 @@ Q064/Q067 在两侧出现仅指开发记录与 V-record 的分离，不属于保
 #### 实证探索与冻结验证结果（E07 / Qwen3.5-9B）
 
 - **实现、数据与严格列权限**：
-  - 实现：[op11_grammar_evidence_map.py](../../experiments/e07-operator-zoo/src/ops/op11_grammar_evidence_map.py)，严格按列独立物化（`details_json` 仅读取 `details_json`，`description_json` 仅读取 `description_json`），以紧凑 JSON（带显式 `null` 缺失标志，JSON 合法率 **100%**，字符压缩比 `0.52–0.79`）替代原文执行下游 Filter / Join，并精确核算单查含建设总成本、纯执行成本与摊销回本最小复用查询数 $M^*$。
+  - 实现：`experiments/e07-operator-zoo/src/ops/op11_grammar_evidence_map.py`，严格按列独立物化（`details_json` 仅读取 `details_json`，`description_json` 仅读取 `description_json`），以紧凑 JSON（带显式 `null` 缺失标志，JSON 合法率 **100%**，字符压缩比 `0.52–0.79`）替代原文执行下游 Filter / Join，并精确核算单查含建设总成本、纯执行成本与摊销回本最小复用查询数 $M^*$。
 - **开发观察与冻结验证结果（均衡权重 `(1,1)`，95% 实体聚簇 Bootstrap CI）**：
 
 | 验证集合 | 查询（任务 / 视图列） | $\Delta\mathcal{L}$ [95% CI] | 含建设总成本比 | 纯执行成本比 | 回本复用数 $M^*$ | 容忍量判定 ($\varepsilon=0.005$) |
@@ -634,7 +636,7 @@ Q064/Q067 在两侧出现仅指开发记录与 V-record 的分离，不属于保
 #### 实证探索与冻结验证结果（E07 / Qwen3.5-9B 草稿 + `thinking=True` 强校验器）
 
 - **实现、数据与计费口径**：
-  - 实现：[op12_speculative_verification.py](../../experiments/e07-operator-zoo/src/ops/op12_speculative_verification.py)，真实草稿代理为 `Qwen3.5-9B (thinking=False)`，强校验器为已批准的 `Qwen3.5-9B (thinking=True, max_tokens=1024)`（全额计费，不引入金标签），在 `Q010`、`Q063`（开发集 `D_cal` 前 200 项）与 `Q036`、`Q066`（冻结 `V-query` 前 200 项）上扫批大小 $k \in \{2, 4, 8\}$，并在 `k=4` 上执行**对抗单错注入切片**（每批随机翻转 1 项草稿）审计确认偏误。
+  - 实现：`experiments/e07-operator-zoo/src/ops/op12_speculative_verification.py`，真实草稿代理为 `Qwen3.5-9B (thinking=False)`，强校验器为已批准的 `Qwen3.5-9B (thinking=True, max_tokens=1024)`（全额计费，不引入金标签），在 `Q010`、`Q063`（开发集 `D_cal` 前 200 项）与 `Q036`、`Q066`（冻结 `V-query` 前 200 项）上扫批大小 $k \in \{2, 4, 8\}$，并在 `k=4` 上执行**对抗单错注入切片**（每批随机翻转 1 项草稿）审计确认偏误。
 - **开发观察与冻结验证结果**：
 
 | 集合 / 查询 | 批大小 $k$ | 全对接受 / 单错翻转 / 回退 | 锚定盲从率 | 相对强校验器 $\Delta\mathcal{L}$ / 成本比 | 相对小模型 $\Delta\mathcal{L}$ / 成本比 |

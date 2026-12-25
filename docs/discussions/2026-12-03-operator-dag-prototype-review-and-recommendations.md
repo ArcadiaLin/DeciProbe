@@ -1,5 +1,7 @@
 # 算子准入与受限 DAG 原型研究建议
 
+> [归档说明](../../archive/README.md)　早期代码与命令以归档版本为准。
+
 > **性质**：本轮算子与系统设计审阅的讨论稿。算子分级和实施顺序是 Agent 建议，不构成对现行设计、基线、实验配置或准入状态的修改。
 > **审阅基点**：`main@fe4b1a014703ad6d0645aae8d80ba3188fd5a084`，2026-12-03。用户已明确下一步将补齐 optimizer 缺陷并开展新一轮算子核验；具体核验配置与预算尚待冻结。
 > **陈述口径**：**观测事实**指本轮源码静态核查；**已有实验报告**指引用报告中的测量结果，本轮未重跑；**判断与建议**指对证据边界、准入和后续工作的解释。本轮未访问旧 V 或封存新保留集。
@@ -24,7 +26,7 @@
 
 ### 1.2 当前证据仍有明确边界
 
-[E10 报告 §4–§5](../experiments/2026-12-03-e10-baseline-freeze-and-prototype-v2.md) 支持在开发工作负载上继续实现原型，但不能直接支撑以下外推：
+[E10 报告 §4–§5](../experiments/history/2026-12-03-e10-baseline-freeze-and-prototype-v2.md) 支持在开发工作负载上继续实现原型，但不能直接支撑以下外推：
 
 - **跨谓词泛化**：OP-08 最强确认主要来自 Q064；单个比较谓词的成功不等于一般比较 Join 已解决。
 - **独立样本规模**：3,540 条自连接边来自 60 个实体，不能视为 3,540 个独立观测。OP-17 的 60 实体结果使用 D-all，独立于阈值开发实体的确认部分为 30 实体、870 条边；两种口径应分列。
@@ -46,7 +48,7 @@
 2. **单算子有收益**：指定配置在公平对照下是否达到冻结的效用与成本门槛。
 3. **整计划可部署**：在线能否获得所需信息，并支付建设、探针、校准、执行与回退的全部费用。
 
-本文“进入候选池”不等于每个模型均已验证，也不等于组合验证已完成。当前状态应优先参照 [算子 README 双矩阵](../designs/operators/README.md)，不能直接沿用 [00 选型总纲](../designs/operators/archive/00-operator-selection-and-hyperparameters.md) 的旧 Tier 表；后者仍保留 OP-05、OP-21 等较早的核心推荐结论。
+本文“进入候选池”不等于每个模型均已验证，也不等于组合验证已完成。当前状态应优先参照 算子 README 双矩阵（`docs/designs/operators/README.md`），不能直接沿用 00 选型总纲（`docs/designs/operators/archive/00-operator-selection-and-hyperparameters.md`） 的旧 Tier 表；后者仍保留 OP-05、OP-21 等较早的核心推荐结论。
 
 ### 2.2 建议保留的核心能力
 
@@ -62,7 +64,7 @@
 | OP-19 选模 | optimizer 的决策维度 | 应对照当前强固定小模型；选模能力必需不等于选模策略处处占优 |
 | OP-20 选择性升级 | 候选执行模板 | 估计分支可靠性和配对纠错增益；廉价模型两侧均弱时直接选其他计划 |
 
-**已有实验报告**：OP-06 跨表结果同时受益于短视图和行级复用。55 条唯一评论的判断被用于 3,300 个配对，因此不能把全部收益归于文本缩短。[实现：`run_op06_scaled`](../../experiments/e10-prototype-v2/phase3b_extended_retest.py)。
+**已有实验报告**：OP-06 跨表结果同时受益于短视图和行级复用。55 条唯一评论的判断被用于 3,300 个配对，因此不能把全部收益归于文本缩短。实现：`run_op06_scaled`（`experiments/e10-prototype-v2/phase3b_extended_retest.py`）。
 
 **已有实验报告与规则对照**：E10 OP-19 相对 Fixed-Tacit 的效用差 CI 包含零且成本更高；相对 Fixed-27B 的下界为 −0.017，也未达到 README 的 −0.01 非劣门槛，尽管报告将其列为成立。应保留原数字，并在下一轮统一裁决，不能据此宣称选模普遍优于强固定模型。
 
@@ -91,7 +93,7 @@
 | OP-20 LenBkt | 长度分桶的额外复杂度未形成可靠留出收益 |
 | OP-22 付费双神经代理或同构双采 | 代理底费与共盲未形成可靠收益 |
 
-这些建议针对当前实现和工作负载。其中 OP-04 的信息碰撞是编码本身的结构限制；其他多数为经验负结果，不能一律写成对未来模型和数据的永久不可能。OP-18 仍可保留其自然长文档与增量执行的重评条件。历史依据见 [00 总纲 §4.4](../designs/operators/archive/00-operator-selection-and-hyperparameters.md)。
+这些建议针对当前实现和工作负载。其中 OP-04 的信息碰撞是编码本身的结构限制；其他多数为经验负结果，不能一律写成对未来模型和数据的永久不可能。OP-18 仍可保留其自然长文档与增量执行的重评条件。历史依据见 00 总纲 §4.4（`docs/designs/operators/archive/00-operator-selection-and-hyperparameters.md`）。
 
 ### 2.5 默认关闭并保留机制档案的候选
 
@@ -109,7 +111,7 @@
 | OP-21 拓扑预算分配 | 多表范围下重点重验；当前不计作已确认核心 |
 | OP-22 CPU 词法增强 | 窄场景候选，暂不增加主池探针负担 |
 
-OP-21 的研究目标与最终结果效用直接相关，但历史多表结果存在零真元组、强模型零召回，以及找到更多 TP 却未胜出指定损失指标的情况。因此应重验其目标函数收益，而非只看枢纽 FP 降幅或个别 TP 恢复。[OP-21 §8](../designs/operators/archive/21-topology-fanout-mixed-allocation.md)。
+OP-21 的研究目标与最终结果效用直接相关，但历史多表结果存在零真元组、强模型零召回，以及找到更多 TP 却未胜出指定损失指标的情况。因此应重验其目标函数收益，而非只看枢纽 FP 降幅或个别 TP 恢复。OP-21 §8（`docs/designs/operators/archive/21-topology-fanout-mixed-allocation.md`）。
 
 ## 3 实测机制与文档名称需要对齐
 
@@ -124,7 +126,7 @@ OP-21 的研究目标与最终结果效用直接相关，但历史多表结果�
 | OP-20 VOI | E10 测量分数型升级策略，原设计为无 logit 两分支经验级联 | 两种策略应分别注册，不能共享全部准入结果 |
 | 摘要版 OP-13a | E10 测量特征压缩，而原 OP-13a 是 CPU 规则编译 | 摘要销毁比较信号不能用来淘汰 CPU 规则编译 |
 
-源码入口：[Phase 3b](../../experiments/e10-prototype-v2/phase3b_extended_retest.py)、[Phase 4 候选构造](../../experiments/e10-prototype-v2/phase4_run_optimizer.py)。设计对照：[OP-03](../designs/operators/OP-03.md)、[OP-14](../designs/operators/OP-14.md)、[OP-15](../designs/operators/OP-15.md)、[OP-20](../designs/operators/OP-20.md)、[OP-13](../designs/operators/OP-13.md)。
+源码入口：Phase 3b（`experiments/e10-prototype-v2/phase3b_extended_retest.py`）、Phase 4 候选构造（`experiments/e10-prototype-v2/phase4_run_optimizer.py`）。设计对照：OP-03（`docs/designs/operators/OP-03.md`）、OP-14（`docs/designs/operators/OP-14.md`）、OP-15（`docs/designs/operators/OP-15.md`）、OP-20（`docs/designs/operators/OP-20.md`）、OP-13（`docs/designs/operators/OP-13.md`）。
 
 建议在下一轮冻结前建立变体到源码、提示词、读出、模型与实验结果的明确映射；历史数据保留原标签，同时补充准确机制名。无需为统一名称而重写或覆盖原结果。
 
@@ -132,7 +134,7 @@ OP-21 的研究目标与最终结果效用直接相关，但历史多表结果�
 
 ### 4.1 四层编译约束可以保留
 
-[系统架构 §4](../designs/system-architecture-overview.md) 采用有限四层模板，能控制候选数与探针支出。问题在执行语义：图中的 `L2 主执行 → L3 OP-17` 不能被实现为先跑完全部 B0，再做闭包；此时模型费用已经发生，无法通过后处理免查。
+系统架构 §4（`docs/designs/system-architecture-overview.md`） 采用有限四层模板，能控制候选数与探针支出。问题在执行语义：图中的 `L2 主执行 → L3 OP-17` 不能被实现为先跑完全部 B0，再做闭包；此时模型费用已经发生，无法通过后处理免查。
 
 OP-17 应持有图状态，主动请求少量 B0 比较，用结果决定后续调用。可以继续保留四层编译约束，但图推理策略必须能够按需驱动底层裁判。OP-19 属于选型过程，OP-20 是内部包含路由的执行模板，OP-17 是有状态主动查询策略，三者不应当作同类串联节点。
 
@@ -165,7 +167,7 @@ flowchart TD
 
 ### 4.3 均摊成本不能直接作为探针购买价格
 
-**观测事实**：[optimizer 的 `PlanData`](../../experiments/e10-prototype-v2/optimizer_v2.py) 主要提供逐项概率与逐项实际成本数组；Phase 3b 将 OP-17 整图调用成本均摊到全部边后导入扩展池。OP-08、单侧视图与群组建设也存在跨项依赖。
+**观测事实**：optimizer 的 `PlanData`（`experiments/e10-prototype-v2/optimizer_v2.py`） 主要提供逐项概率与逐项实际成本数组；Phase 3b 将 OP-17 整图调用成本均摊到全部边后导入扩展池。OP-08、单侧视图与群组建设也存在跨项依赖。
 
 | 实现 | 真正的付费与复用单位 |
 |---|---|
@@ -202,7 +204,7 @@ $$
 
 在线改用强模型作参考时，估计目标会变成对参考的一致性，并受到参考盲区影响；改用人工标签则必须说明获取条件与费用。候选模型推理费已入账，不代表 E2 真值的获取也已得到实现。
 
-此外，[Phase 4 OP-05 构造](../../experiments/e10-prototype-v2/phase4_collect_scaled_pool.py) 使用全查询其他折金标拟合后导出 OOF 概率。OOF 避免单项直接自拟合，但这些训练标签并非当前小探针提供，不能据此视为可在线冷启动的候选。应将离线有标注画像与在线小探针两个设定分开。
+此外，Phase 4 OP-05 构造（`experiments/e10-prototype-v2/phase4_collect_scaled_pool.py`） 使用全查询其他折金标拟合后导出 OOF 概率。OOF 避免单项直接自拟合，但这些训练标签并非当前小探针提供，不能据此视为可在线冷启动的候选。应将离线有标注画像与在线小探针两个设定分开。
 
 ### 5.3 预算与召回约束需要可执行的不可行状态
 
@@ -228,7 +230,7 @@ $$
 | 少量复合模板 | 规则与主动图、必要条件预筛与精判、代理预筛与群组判断等 | 是否胜过最佳单算子，新增一级是否值得 |
 | 在线选择闭环 | 包含依赖执行、参考获取与完整账本的 optimizer | 选择收益能否覆盖统计获取费，预算与质量约束是否兑现 |
 
-当前主力已切换为 T-Decision-1-2B 与 T-Decision-1-9B，已有新 DM 的 B0 结果不能替代算子核验。更强 B0 可能缩小结构算子的质量增益；更便宜的 2B 也可能使代理预筛与级联难以回本。模型原语能力属于外部条件，条件误差、展开率和执行费用仍需重新测量。[模型目录](../designs/model-cost-catalog.md)。
+当前主力已切换为 T-Decision-1-2B 与 T-Decision-1-9B，已有新 DM 的 B0 结果不能替代算子核验。更强 B0 可能缩小结构算子的质量增益；更便宜的 2B 也可能使代理预筛与级联难以回本。模型原语能力属于外部条件，条件误差、展开率和执行费用仍需重新测量。[模型目录](../../archive/method/model-cost-catalog.md)。
 
 每个核心变体应覆盖适用区和失效区，并核验门控能否正确选择，而非事后按题号归纳优势。固定规则短路、自动规则编译、共享批装和联合 Choice 均需保留各自公平对照；严格单模型与异构模型池分别报告归因。
 
@@ -236,13 +238,13 @@ $$
 
 组合验收至少应包含完整计划、最佳单算子、去掉每一级的版本，以及相同候选池下不同选择器的对照。原池与扩展池的事后最优前沿也应分别列出，避免把前沿变化全部归功于选择器。
 
-**已有实验报告**：E10 Phase 4c 扩展池使主配置惩罚遗憾从 0.1325 降至 0.1261，但均匀序贯版从 0.0942 略升至 0.0950，违约率由 3.0% 升至 4.8%。因此，候选增多的效果依赖选择过程，不能仅用一组改善概括。[Phase 4c 结果](../experiments/2026-12-03-e10-baseline-freeze-and-prototype-v2.md)。
+**已有实验报告**：E10 Phase 4c 扩展池使主配置惩罚遗憾从 0.1325 降至 0.1261，但均匀序贯版从 0.0942 略升至 0.0950，违约率由 3.0% 升至 4.8%。因此，候选增多的效果依赖选择过程，不能仅用一组改善概括。[Phase 4c 结果](../experiments/history/2026-12-03-e10-baseline-freeze-and-prototype-v2.md)。
 
 总成本应包括建设、代理、参考获取、探针、校准、残差执行、回退、CPU 处理和结果组装。离线等价 token、实测 GPU 卡秒、云端费用和端到端延迟分别保留；参数化价格只能作为明确配置的成本口径，不能冒充实测价格优势。
 
 ### 6.3 新工作负载的覆盖与标签边界
 
-已有 [E11 数据构造](../../experiments/e11-dataset-construction/README.md) 可支持跨领域 Filter、条件合取和部分 Join 核验，但不能自动覆盖一维比较、等价自连接以及非空真元组的多表任务。需要按研究范围确认覆盖，而非以数据集数量代替算子前提覆盖。
+已有 [E11 数据构造](../experiments/history/e11-dataset-construction/README.md) 可支持跨领域 Filter、条件合取和部分 Join 核验，但不能自动覆盖一维比较、等价自连接以及非空真元组的多表任务。需要按研究范围确认覆盖，而非以数据集数量代替算子前提覆盖。
 
 E11 尚未冻结 calibration/evaluation 划分和运行预算；来源标签与新谓词真值也需区分。Enron 条件阶段标签不支持任意重排，Rotowire 外键候选不能证明完整笛卡尔积召回，BioDEX 未标注反应不等同于已确认语义负例。新增评测应保留 unknown 与原始候选域边界。
 
@@ -262,7 +264,7 @@ E11 尚未冻结 calibration/evaluation 划分和运行预算；来源标签与�
 
 ## 7 核查来源与版本
 
-主要设计依据为 [系统总领架构](../designs/system-architecture-overview.md)、[optimizer 设计](../designs/optimizer-design.md)、[算子规范与验证矩阵](../designs/operators/README.md)、[提示词结构](../designs/prompt_structure.md) 及各算子设计。历史证据来自 [E09 对账](../experiments/2026-12-02-reconciliation-and-optimizer-minimal-loop.md) 与 [E10 报告](../experiments/2026-12-03-e10-baseline-freeze-and-prototype-v2.md)。
+主要设计依据为 系统总领架构（`docs/designs/system-architecture-overview.md`）、optimizer 设计（`docs/designs/optimizer-design.md`）、算子规范与验证矩阵（`docs/designs/operators/README.md`）、[提示词结构](../designs/prompt_structure.md) 及各算子设计。历史证据来自 [E09 对账](../experiments/history/2026-12-02-reconciliation-and-optimizer-minimal-loop.md) 与 [E10 报告](../experiments/history/2026-12-03-e10-baseline-freeze-and-prototype-v2.md)。
 
 以下为本轮核查文件的 SHA-256 前 16 位，用于后续区分源码修复与当前讨论所指版本：
 

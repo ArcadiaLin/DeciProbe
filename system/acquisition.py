@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-from .layer2.acquisition.engine import run
+from system.dm.acquisition.engine import run
 
 
 def main(argv=None):

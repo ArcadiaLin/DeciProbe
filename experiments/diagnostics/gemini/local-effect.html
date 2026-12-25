@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-Hans"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>DeciProbe · 离线教师与本地效用</title>
+<style>
+:root { --foreground:#163442; --muted-foreground:#526974; --secondary:#e9f2f4; --secondary-foreground:#112e37;
+        --green:#06725b; --red:#bc4c31; --border:#b8c9cf; }
+body { max-width:65rem; margin:3vw auto; padding:0 2vw; font:16px/1.45 system-ui,sans-serif; }
+h3 { font-size:1.5rem; margin-bottom:0; }
+.viz-controls { display:flex; flex-wrap:wrap; gap:12px; margin-block:1em; }
+select,button { font:inherit; background:white; color:var(--foreground); border:1px solid var(--border); border-radius:.35rem; padding:.4em .65em; cursor:pointer; }
+button[aria-pressed=true] { background:#103e50; color:white; }
+table { border-collapse:collapse; width:100%; text-align:left; }
+th,td { font-size:.9rem; border-bottom:1px solid #dce5e8; padding:.5rem .25rem; }
+.text-end { text-align:right; }
+.text-muted { color:var(--muted-foreground); }
+.text-small { font-size:.9rem; }
+.dg-track { background:#f3f6f6; }
+</style></head><body>
+<!-- begin original -->
+<div id="dg-local-students" lang="zh-Hans">
+  <style>
+    #dg-local-students{container-type:inline-size;color:var(--foreground);font-variant-numeric:tabular-nums}
+    #dg-local-students .dg-heading{margin-bottom:14px;padding-inline-end:72px}
+    #dg-local-students .dg-tag{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:15px 0 9px}
+    #dg-local-students .dg-name{font-weight:500;text-align:left}
+    #dg-local-students .dg-track{height:10px;position:relative;flex:1;min-width:0}
+    #dg-local-students .dg-track:before{position:absolute;left:50%;width:1px;top:-3px;bottom:-3px;background:var(--border);content:""}
+    #dg-local-students .dg-bar{position:absolute;top:0;height:100%}
+    #dg-local-students .dg-main{display:flex;justify-content:flex-end;align-items:center;gap:5px}
+    #dg-local-students .dg-main span{min-width:4.7em;font-weight:500}
+    #dg-local-students .dg-axis{width:35%}
+    #dg-local-students .dg-plans{white-space:nowrap}
+    #dg-local-students .dg-label{display:block;font-size:12px;color:var(--muted-foreground)}
+    #dg-local-students .dg-note{margin-top:8px}
+    #dg-local-students .dg-all{background:var(--secondary);color:var(--secondary-foreground)}
+    #dg-local-students .dg-phone{display:none}
+    @container (max-width:570px){
+      #dg-local-students .dg-plans{display:none}
+      #dg-local-students .dg-phone{display:block}
+      #dg-local-students .dg-axis{width:41%}
+    }
+    @container (max-width:435px){
+      #dg-local-students .dg-part{display:none}
+      #dg-local-students .dg-axis{width:53%}
+      #dg-local-students .dg-fold{display:block}
+    }
+    @container (min-width:436px){
+      #dg-local-students .dg-fold{display:none}
+    }
+  </style>
+  <div class="dg-heading">
+    <h3>更换校准与估值教师后的本地效用变化</h3>
+    <p class="text-small text-muted">11 个谓词 · 每题 256 个配对锚点 · 冻结后外部金标</p>
+  </div>
+  <div class="viz-controls">
+    <label class="form-label">查询契约
+      <select class="form-select" id="dg-contract">
+        <option value="bal-30">均衡 · 30% 预算</option>
+        <option selected value="hp-30">高精 · 30% 预算</option>
+        <option value="limit-60">LIMIT K · 60% 预算</option>
+      </select>
+    </label>
+    <label class="form-label">离线教师
+      <select class="form-select" id="dg-teacher">
+        <option value="G1H">Gemini Decision 1 · 二值</option>
+        <option selected value="G2H">Gemini Decision 2 · 二值</option>
+        <option value="G1S">Gemini Decision 1 · 连续</option>
+        <option value="G2S">Gemini Decision 2 · 连续</option>
+      </select>
+    </label>
+  </div>
+  <div class="viz-controls" role="group" aria-label="9B 对照">
+    <button class="btn" type="button" data-ref="matched" aria-pressed="true">等量 9B</button>
+    <button class="btn" type="button" data-ref="catalog" aria-pressed="false">原 9B Catalog</button>
+  </div>
+  <div class="dg-tag" aria-live="polite">
+    <span id="dg-units"></span><span class="text-small" id="dg-tally"></span>
+  </div>
+  <table class="table table-sm">
+    <thead>
+      <tr>
+        <th scope="col">谓词</th>
+        <th scope="col" class="text-end dg-axis">总增益</th>
+        <th scope="col" class="text-end dg-part">固定计划</th>
+        <th scope="col" class="text-end dg-part">改选</th>
+        <th scope="col" class="text-end dg-plans">执行档位 · B</th>
+      </tr>
+    </thead>
+    <tbody id="dg-list"></tbody>
+  </table>
+  <p class="text-small text-muted dg-note" id="dg-key"></p>
+  <script type="application/json" id="dg-data">{"catalog/bal-30/G1H":[["movie_negative",0.0,0.0,"lexical-0","lexical-0"],["movie_opposite",-62.893700787,-62.893700787,"random-0","random-0"],["fever_supports",-0.600060006,-0.600060006,"lexical-0","lexical-0"],["fever_refutes",-4.710471047,-4.710471047,"random-0","random-0"],["ag_business",-11.473684211,-11.473684211,"lexical-0","lexical-0"],["esci_exact",10.43874735,10.43874735,"lexical-0","lexical-0"],["esci_irrelevant",-5.391353038,-5.391353038,"random-1","random-1"],["esci_complement",-0.999880014,-0.999880014,"lexical-1","lexical-1"],["dblp_scholar",82.201323581,82.201323581,"lexical-1","lexical-1"],["amazon_google",0.872219799,0.872219799,"lexical-1","lexical-1"],["eurlex_100148",-7.8,-7.8,"lexical-0","lexical-0"]],"catalog/bal-30/G1S":[["movie_negative",2.96,2.96,"lexical-0","lexical-0"],["movie_opposite",-53.272637795,-53.272637795,"random-0","random-0"],["fever_supports",0.750075008,0.750075008,"lexical-0","lexical-0"],["fever_refutes",-4.710471047,-4.710471047,"random-0","random-0"],["ag_business",-13.026315789,-13.026315789,"lexical-0","lexical-0"],["esci_exact",15.598128225,15.598128225,"lexical-0","lexical-0"],["esci_irrelevant",-17.33391993,-17.33391993,"random-1","random-1"],["esci_complement",-3.599568052,-3.599568052,"lexical-1","lexical-1"],["dblp_scholar",87.948450017,87.948450017,"lexical-1","lexical-1"],["amazon_google",2.616659398,2.616659398,"lexical-1","lexical-1"],["eurlex_100148",-0.7,-0.7,"lexical-0","lexical-0"]],"catalog/bal-30/G2H":[["movie_negative",-1.12,-1.12,"lexical-0","lexical-0"],["movie_opposite",-20.226377953,-20.226377953,"random-0","random-0"],["fever_supports",-0.450045005,-0.450045005,"lexical-0","lexical-0"],["fever_refutes",-2.370237024,-2.370237024,"random-0","random-0"],["ag_business",-0.921052632,-0.921052632,"lexical-0","lexical-0"],["esci_exact",10.43874735,10.43874735,"lexical-0","lexical-0"],["esci_irrelevant",-7.439107307,-7.439107307,"random-1","random-1"],["esci_complement",-2.959644843,-2.959644843,"lexical-1","lexical-1"],["dblp_scholar",87.251828631,87.251828631,"lexical-1","lexical-1"],["amazon_google",0.872219799,0.872219799,"lexical-1","lexical-1"],["eurlex_100148",8.9,-34.7,"lexical-0","lexical-1"]],"catalog/bal-30/G2S":[["movie_negative",1.96,1.96,"lexical-0","lexical-0"],["movie_opposite",-12.475393701,-12.475393701,"random-0","random-0"],["fever_supports",0.300030003,0.300030003,"lexical-0","lexical-0"],["fever_refutes",-2.370237024,-2.370237024,"random-0","random-0"],["ag_business",-5.289473684,-5.289473684,"lexical-0","lexical-0"],["esci_exact",14.278286606,14.278286606,"lexical-0","lexical-0"],["esci_irrelevant",-13.622365316,-13.622365316,"random-1","random-1"],["esci_complement",-3.399592049,-3.399592049,"lexical-1","lexical-1"],["dblp_scholar",94.218042494,94.218042494,"lexical-1","lexical-1"],["amazon_google",2.180549498,2.180549498,"lexical-1","lexical-1"],["eurlex_100148",-23.1,-9.2,"lexical-0","lexical-2"]],"catalog/hp-30/G1H":[["movie_negative",-2.64,-2.64,"lexical-1","lexical-1"],["movie_opposite",-27.878937008,-20.152559055,"random-1","random-2"],["fever_supports",-1.500150015,-1.500150015,"lexical-0","lexical-0"],["fever_refutes",-3.03030303,-3.03030303,"random-0","random-0"],["ag_business",-59.789473684,-59.789473684,"lexical-0","lexical-0"],["esci_exact",0.239971203,0.239971203,"lexical-0","lexical-0"],["esci_irrelevant",-8.430988281,7.61508619,"random-3","random-1"],["esci_complement",-10.078790545,-10.078790545,"lexical-1","lexical-1"],["dblp_scholar",54.33646813,22.814350401,"lexical-2","lexical-1"],["amazon_google",-1.744439599,-1.744439599,"lexical-1","lexical-1"],["eurlex_100148",-41.1,75.0,"lexical-1","lexical-0"]],"catalog/hp-30/G1S":[["movie_negative",-3.08,-3.08,"lexical-1","lexical-1"],["movie_opposite",-19.143700787,-26.968503937,"random-1","random-0"],["fever_supports",-1.500150015,-1.500150015,"lexical-0","lexical-0"],["fever_refutes",-13.141314131,-13.141314131,"random-0","random-0"],["ag_business",11.736842105,11.736842105,"lexical-0","lexical-0"],["esci_exact",-9.998800144,-9.998800144,"lexical-0","lexical-0"],["esci_irrelevant",10.990681118,13.374395073,"random-3","random-1"],["esci_complement",8.638963324,8.638963324,"lexical-1","lexical-1"],["dblp_scholar",43.190525949,8.359456635,"lexical-2","lexical-1"],["amazon_google",21.805494985,21.805494985,"lexical-1","lexical-1"],["eurlex_100148",58.0,57.0,"lexical-1","lexical-2"]],"catalog/hp-30/G2H":[["movie_negative",6.8,1.32,"lexical-1","lexical-0"],["movie_opposite",3.592519685,3.592519685,"random-1","random-1"],["fever_supports",-3.300330033,-3.300330033,"lexical-0","lexical-0"],["fever_refutes",-2.190219022,-2.190219022,"random-0","random-0"],["ag_business",5.052631579,5.052631579,"lexical-0","lexical-0"],["esci_exact",4.479462465,4.479462465,"lexical-0","lexical-0"],["esci_irrelevant",-4.223493181,5.735311763,"random-3","random-1"],["esci_complement",-9.678838539,-9.678838539,"lexical-1","lexical-1"],["dblp_scholar",55.555555556,26.123301985,"lexical-2","lexical-1"],["amazon_google",-3.924989097,-3.924989097,"lexical-1","lexical-1"],["eurlex_100148",60.0,60.0,"lexical-1","lexical-2"]],"catalog/hp-30/G2S":[["movie_negative",7.88,-2.88,"lexical-1","lexical-0"],["movie_opposite",-0.123031496,-0.123031496,"random-1","random-1"],["fever_supports",-1.200120012,-1.200120012,"lexical-0","lexical-0"],["fever_refutes",-4.410441044,-4.410441044,"random-0","random-0"],["ag_business",38.605263158,38.605263158,"lexical-0","lexical-0"],["esci_exact",0.239971203,0.239971203,"lexical-0","lexical-0"],["esci_irrelevant",-2.143742751,7.839059313,"random-3","random-1"],["esci_complement",1.719793625,1.719793625,"lexical-1","lexical-1"],["dblp_scholar",54.162312783,26.123301985,"lexical-2","lexical-1"],["amazon_google",3.488879198,3.488879198,"lexical-1","lexical-1"],["eurlex_100148",57.0,57.0,"lexical-1","lexical-3"]],"catalog/limit-60/G1H":[["movie_negative",28.8,23.4,"random-3","lexical-2"],["movie_opposite",0.0,0.0,"lexical-3","random-2"],["fever_supports",-3.0,-3.0,"lexical-3","lexical-2"],["fever_refutes",1.8,0.0,"lexical-2","random-2"],["ag_business",71.4,72.0,"lexical-3","lexical-2"],["esci_exact",18.0,18.0,"lexical-3","lexical-3"],["esci_irrelevant",152.4,3.0,"lexical-3","random-1"],["esci_complement",36.8,5.0,"random-3","lexical-1"],["dblp_scholar",0.0,0.0,"lexical-2","lexical-2"],["amazon_google",0.0,30.0,"lexical-3","lexical-2"],["eurlex_100148",0.0,0.0,"lexical-2","lexical-2"]],"catalog/limit-60/G1S":[["movie_negative",28.8,23.4,"random-3","lexical-2"],["movie_opposite",-1.8,0.0,"lexical-3","random-0"],["fever_supports",-3.0,-3.0,"lexical-3","lexical-2"],["fever_refutes",1.8,0.0,"lexical-2","random-2"],["ag_business",72.0,72.0,"lexical-3","lexical-3"],["esci_exact",42.0,18.0,"lexical-3","lexical-1"],["esci_irrelevant",152.4,3.0,"lexical-3","random-1"],["esci_complement",36.8,5.0,"random-3","lexical-1"],["dblp_scholar",0.0,0.0,"lexical-2","lexical-2"],["amazon_google",0.0,30.0,"lexical-3","lexical-2"],["eurlex_100148",-94.8,0.0,"lexical-2","lexical-0"]],"catalog/limit-60/G2H":[["movie_negative",28.8,23.4,"random-3","lexical-2"],["movie_opposite",-1.8,0.0,"lexical-3","random-0"],["fever_supports",-3.0,-3.0,"lexical-3","lexical-2"],["fever_refutes",1.8,0.0,"lexical-2","random-2"],["ag_business",71.4,72.0,"lexical-3","lexical-2"],["esci_exact",42.0,18.0,"lexical-3","lexical-1"],["esci_irrelevant",120.6,3.0,"lexical-3","random-3"],["esci_complement",36.8,5.0,"random-3","lexical-1"],["dblp_scholar",0.0,0.0,"lexical-2","lexical-2"],["amazon_google",0.0,30.0,"lexical-3","lexical-2"],["eurlex_100148",-98.0,-98.0,"lexical-2","lexical-2"]],"catalog/limit-60/G2S":[["movie_negative",28.8,23.4,"random-3","lexical-2"],["movie_opposite",-1.8,0.0,"lexical-3","random-0"],["fever_supports",-3.0,-3.0,"lexical-3","lexical-2"],["fever_refutes",1.8,0.0,"lexical-2","random-2"],["ag_business",71.4,72.0,"lexical-3","lexical-2"],["esci_exact",42.0,18.0,"lexical-3","lexical-1"],["esci_irrelevant",152.4,3.0,"lexical-3","random-1"],["esci_complement",36.8,5.0,"random-3","lexical-1"],["dblp_scholar",0.0,0.0,"lexical-2","lexical-2"],["amazon_google",0.0,30.0,"lexical-3","lexical-2"],["eurlex_100148",-98.0,-98.0,"lexical-2","lexical-2"]],"matched/bal-30/G1H":[["movie_negative",-1.52,-1.52,"lexical-0","lexical-0"],["movie_opposite",-60.900590551,-60.900590551,"random-0","random-0"],["fever_supports",-2.550255026,-2.550255026,"lexical-0","lexical-0"],["fever_refutes",-3.510351035,-3.510351035,"random-0","random-0"],["ag_business",-8.052631579,-8.052631579,"lexical-0","lexical-0"],["esci_exact",12.278526577,12.278526577,"lexical-0","lexical-0"],["esci_irrelevant",-4.911410631,-4.911410631,"random-1","random-1"],["esci_complement",-0.599928009,-0.599928009,"lexical-1","lexical-1"],["dblp_scholar",77.15081853,77.15081853,"lexical-1","lexical-1"],["amazon_google",1.308329699,1.308329699,"lexical-1","lexical-1"],["eurlex_100148",-6.3,-6.3,"lexical-0","lexical-0"]],"matched/bal-30/G1S":[["movie_negative",2.52,2.52,"lexical-0","lexical-0"],["movie_opposite",-57.627952756,-57.627952756,"random-0","random-0"],["fever_supports",-0.600060006,-0.600060006,"lexical-0","lexical-0"],["fever_refutes",-4.140414041,-4.140414041,"random-0","random-0"],["ag_business",-9.605263158,-9.605263158,"lexical-0","lexical-0"],["esci_exact",12.158540975,12.158540975,"lexical-0","lexical-0"],["esci_irrelevant",-13.18241811,-13.18241811,"random-1","random-1"],["esci_complement",-2.639683238,-2.639683238,"lexical-1","lexical-1"],["dblp_scholar",86.032741205,86.032741205,"lexical-1","lexical-1"],["amazon_google",0.872219799,0.872219799,"lexical-1","lexical-1"],["eurlex_100148",2.4,2.4,"lexical-0","lexical-0"]],"matched/bal-30/G2H":[["movie_negative",-2.64,-2.64,"lexical-0","lexical-0"],["movie_opposite",-18.233267717,-18.233267717,"random-0","random-0"],["fever_supports",-2.400240024,-2.400240024,"lexical-0","lexical-0"],["fever_refutes",-1.170117012,-1.170117012,"random-0","random-0"],["ag_business",2.5,2.5,"lexical-0","lexical-0"],["esci_exact",12.278526577,12.278526577,"lexical-0","lexical-0"],["esci_irrelevant",-6.9591649,-6.9591649,"random-1","random-1"],["esci_complement",-2.559692837,-2.559692837,"lexical-1","lexical-1"],["dblp_scholar",82.201323581,82.201323581,"lexical-1","lexical-1"],["amazon_google",1.308329699,1.308329699,"lexical-1","lexical-1"],["eurlex_100148",10.4,-33.2,"lexical-0","lexical-1"]],"matched/bal-30/G2S":[["movie_negative",1.52,1.52,"lexical-0","lexical-0"],["movie_opposite",-16.830708661,-16.830708661,"random-0","random-0"],["fever_supports",-1.050105011,-1.050105011,"lexical-0","lexical-0"],["fever_refutes",-1.800180018,-1.800180018,"random-0","random-0"],["ag_business",-1.868421053,-1.868421053,"lexical-0","lexical-0"],["esci_exact",10.838699356,10.838699356,"lexical-0","lexical-0"],["esci_irrelevant",-9.470863496,-9.470863496,"random-1","random-1"],["esci_complement",-2.439707235,-2.439707235,"lexical-1","lexical-1"],["dblp_scholar",92.302333682,92.302333682,"lexical-1","lexical-1"],["amazon_google",0.4361099,0.4361099,"lexical-1","lexical-1"],["eurlex_100148",-20.0,-6.1,"lexical-0","lexical-2"]],"matched/hp-30/G1H":[["movie_negative",-2.76,-2.76,"lexical-1","lexical-1"],["movie_opposite",-24.630905512,-16.904527559,"random-1","random-2"],["fever_supports",-3.150315032,-3.150315032,"lexical-0","lexical-0"],["fever_refutes",-1.620162016,-1.620162016,"random-0","random-0"],["ag_business",-40.526315789,-40.526315789,"lexical-0","lexical-0"],["esci_exact",-3.959524857,-3.959524857,"lexical-0","lexical-0"],["esci_irrelevant",1.551813782,1.551813782,"random-1","random-1"],["esci_complement",0.199976003,0.199976003,"lexical-1","lexical-1"],["dblp_scholar",45.977011494,14.454893765,"lexical-2","lexical-1"],["amazon_google",-1.308329699,-1.308329699,"lexical-1","lexical-1"],["eurlex_100148",-33.6,82.5,"lexical-1","lexical-0"]],"matched/hp-30/G1S":[["movie_negative",-2.32,-2.32,"lexical-1","lexical-1"],["movie_opposite",-20.866141732,-28.690944882,"random-1","random-0"],["fever_supports",-0.300030003,-0.300030003,"lexical-0","lexical-0"],["fever_refutes",-13.261326133,-13.261326133,"random-0","random-0"],["ag_business",-10.263157895,-10.263157895,"lexical-0","lexical-0"],["esci_exact",-3.199616046,-3.199616046,"lexical-0","lexical-0"],["esci_irrelevant",3.183617966,3.183617966,"random-1","random-1"],["esci_complement",8.638963324,8.638963324,"lexical-1","lexical-1"],["dblp_scholar",28.90978753,28.90978753,"lexical-1","lexical-1"],["amazon_google",1.308329699,1.308329699,"lexical-1","lexical-1"],["eurlex_100148",-14.0,-15.0,"lexical-1","lexical-2"]],"matched/hp-30/G2H":[["movie_negative",6.68,1.2,"lexical-1","lexical-0"],["movie_opposite",6.840551181,6.840551181,"random-1","random-1"],["fever_supports",-4.95049505,-4.95049505,"lexical-0","lexical-0"],["fever_refutes",-0.780078008,-0.780078008,"random-0","random-0"],["ag_business",24.315789474,24.315789474,"lexical-0","lexical-0"],["esci_exact",0.279966404,0.279966404,"lexical-0","lexical-0"],["esci_irrelevant",5.759308883,5.759308883,"random-1","random-1"],["esci_complement",0.599928009,0.599928009,"lexical-1","lexical-1"],["dblp_scholar",47.19609892,17.76384535,"lexical-2","lexical-1"],["amazon_google",-3.488879198,-3.488879198,"lexical-1","lexical-1"],["eurlex_100148",67.5,67.5,"lexical-1","lexical-2"]],"matched/hp-30/G2S":[["movie_negative",8.64,-2.12,"lexical-1","lexical-0"],["movie_opposite",-1.845472441,-1.845472441,"random-1","random-1"],["fever_supports",0.0,0.0,"lexical-0","lexical-0"],["fever_refutes",-4.530453045,-4.530453045,"random-0","random-0"],["ag_business",16.605263158,16.605263158,"lexical-0","lexical-0"],["esci_exact",7.039155301,7.039155301,"lexical-0","lexical-0"],["esci_irrelevant",-9.950805903,-9.950805903,"random-1","random-1"],["esci_complement",1.719793625,1.719793625,"lexical-1","lexical-1"],["dblp_scholar",39.881574364,39.881574364,"lexical-1","lexical-1"],["amazon_google",-17.008286088,-17.008286088,"lexical-1","lexical-1"],["eurlex_100148",-15.0,-15.0,"lexical-1","lexical-3"]],"matched/limit-60/G1H":[["movie_negative",0.0,0.0,"lexical-3","lexical-2"],["movie_opposite",1.8,0.0,"random-0","random-2"],["fever_supports",0.0,0.0,"lexical-3","lexical-2"],["fever_refutes",-0.6,0.0,"random-1","random-2"],["ag_business",-0.6,0.0,"lexical-3","lexical-2"],["esci_exact",0.0,0.0,"lexical-3","lexical-3"],["esci_irrelevant",31.8,0.0,"random-3","random-1"],["esci_complement",-15.0,0.0,"lexical-2","lexical-1"],["dblp_scholar",0.0,0.0,"lexical-2","lexical-2"],["amazon_google",0.0,0.0,"lexical-2","lexical-2"],["eurlex_100148",0.0,0.0,"lexical-2","lexical-2"]],"matched/limit-60/G1S":[["movie_negative",0.0,0.0,"lexical-3","lexical-2"],["movie_opposite",0.0,0.0,"random-0","random-0"],["fever_supports",0.0,0.0,"lexical-3","lexical-2"],["fever_refutes",1.8,0.0,"random-3","random-2"],["ag_business",0.0,0.0,"lexical-3","lexical-3"],["esci_exact",24.0,0.0,"lexical-3","lexical-1"],["esci_irrelevant",31.8,0.0,"random-3","random-1"],["esci_complement",0.0,0.0,"lexical-1","lexical-1"],["dblp_scholar",0.0,0.0,"lexical-2","lexical-2"],["amazon_google",-30.0,0.0,"lexical-3","lexical-2"],["eurlex_100148",-94.8,0.0,"lexical-2","lexical-0"]],"matched/limit-60/G2H":[["movie_negative",0.0,0.0,"lexical-3","lexical-2"],["movie_opposite",0.0,0.0,"random-0","random-0"],["fever_supports",0.0,0.0,"lexical-3","lexical-2"],["fever_refutes",-0.6,0.0,"random-1","random-2"],["ag_business",-0.6,0.0,"lexical-3","lexical-2"],["esci_exact",24.0,0.0,"lexical-3","lexical-1"],["esci_irrelevant",0.0,0.0,"random-3","random-3"],["esci_complement",-15.0,0.0,"lexical-2","lexical-1"],["dblp_scholar",0.0,0.0,"lexical-2","lexical-2"],["amazon_google",0.0,0.0,"lexical-2","lexical-2"],["eurlex_100148",-98.0,-98.0,"lexical-2","lexical-2"]],"matched/limit-60/G2S":[["movie_negative",0.0,0.0,"lexical-3","lexical-2"],["movie_opposite",0.0,0.0,"random-0","random-0"],["fever_supports",0.0,0.0,"lexical-3","lexical-2"],["fever_refutes",1.8,0.0,"random-3","random-2"],["ag_business",-0.6,0.0,"lexical-3","lexical-2"],["esci_exact",24.0,0.0,"lexical-3","lexical-1"],["esci_irrelevant",31.8,0.0,"random-3","random-1"],["esci_complement",0.0,0.0,"lexical-1","lexical-1"],["dblp_scholar",0.0,0.0,"lexical-2","lexical-2"],["amazon_google",-30.0,0.0,"lexical-3","lexical-2"],["eurlex_100148",-98.0,-98.0,"lexical-2","lexical-2"]]}</script>
+  <script>
+    (function(){
+      const root=document.getElementById("dg-local-students");
+      const el=k=>root.querySelector("#dg-"+k);
+      const data=JSON.parse(el("data").textContent);
+      const contract=el("contract"),teacher=el("teacher");
+      const buttons=[...root.querySelectorAll("button[data-ref]")];
+      const tier=["0.8","2","4","9"];
+      const display={movie_negative:"影评 · 负面",movie_opposite:"影评 · 相反",fever_supports:"FEVER · 支持",fever_refutes:"FEVER · 反驳",ag_business:"AG · 商业",esci_exact:"ESCI · 精确",esci_irrelevant:"ESCI · 无关",esci_complement:"ESCI · 互补",dblp_scholar:"DBLP 匹配",amazon_google:"商品匹配",eurlex_100148:"欧盟法规"};
+      let ref="matched";
+      const sign=x=>Math.abs(x)<0.005?"0.00":(x>0?"+":"−")+Math.abs(x).toFixed(2);
+      const prog=x=>tier[Number(x.slice(-1))]+(x[0]==="r"?" 随":" 词");
+      function put(row,tag,cls,text){
+        const a=document.createElement(tag);a.className=cls;
+        if(text!==undefined)a.textContent=text;
+        row.append(a);return a;
+      }
+      function draw(){
+        const c=contract.value,teacherKey=teacher.value;
+        const rows=data[[ref,c,teacherKey].join("/")].slice().sort((a,b)=>b[1]-a[1]);
+        const mean=i=>rows.reduce((v,r)=>v+r[i],0)/rows.length;
+        const max=Math.max(0.01,...rows.map(r=>Math.abs(r[1])));
+        const win=rows.filter(r=>r[1]>0).length,lose=rows.filter(r=>r[1]<0).length;
+        const change=rows.filter(r=>r[3]!==r[4]).length;
+        el("tally").textContent=win+" 胜 · "+(11-win-lose)+" 平 · "+lose+" 负";
+        el("units").textContent=c==="limit-60"?"每查询效用差":"每千个候选的效用差";
+        buttons.forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.ref===ref)));
+        const list=el("list");list.replaceChildren();
+        for(const [id,v,f,p0,p1] of [["mean",mean(1),mean(2),null,null],...rows]){
+          const tr=put(list,"tr",id==="mean"?"dg-all":"");
+          const label=put(tr,"th","dg-name",id==="mean"?"题目均值":display[id]);
+          label.scope="row";
+          const route=p0?(p0===p1?prog(p0):prog(p0)+" → "+prog(p1)):change+" 题改选";
+          put(label,"span","dg-phone dg-label",route);
+          const metric=put(tr,"td","text-end");
+          const group=put(metric,"div","dg-main");
+          const track=put(group,"div","dg-track");
+          track.setAttribute("aria-hidden","true");
+          const bar=put(track,"div","dg-bar");
+          bar.style.background=v>0?"var(--green)":"var(--red)";
+          bar.style.left=(50+Math.min(0,v/max*50))+"%";
+          bar.style.width=Math.abs(v/max*50)+"%";
+          put(group,"span","",sign(v));
+          put(metric,"span","dg-fold dg-label","固定 "+sign(f)+" · 改选 "+sign(v-f));
+          put(tr,"td","text-end dg-part",sign(f));
+          put(tr,"td","text-end dg-part",sign(v-f));
+          put(tr,"td","text-end dg-plans",route);
+        }
+        el("key").textContent=(ref==="matched"?"9B 与 Gemini 共用锚点及监督形式":"原 Catalog 使用完整 9B 二值参考")+" · 词为 BM25，随为随机顺序";
+      }
+      function restore(state){
+        const s=state?.modelContent||state||{};
+        if([...contract.options].some(o=>o.value===s.contract))contract.value=s.contract;
+        if([...teacher.options].some(o=>o.value===s.teacher))teacher.value=s.teacher;
+        if(["matched","catalog"].includes(s.ref))ref=s.ref;
+        draw();
+      }
+      function apply(){
+        draw();
+        window.openai?.setWidgetState?.({modelContent:{contract:contract.value,teacher:teacher.value,ref}})?.catch(()=>{});
+      }
+      contract.addEventListener("change",apply);
+      teacher.addEventListener("change",apply);
+      buttons.forEach(b=>b.addEventListener("click",()=>{ref=b.dataset.ref;apply()}));
+      window.addEventListener("openai:set_globals",evt=>{if(evt.detail?.globals?.widgetState)restore(evt.detail.globals.widgetState)});
+      restore(window.openai?.widgetState);
+    })();
+  </script>
+</div>
+<!-- end original -->
+</body></html>

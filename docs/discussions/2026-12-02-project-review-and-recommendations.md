@@ -1,5 +1,7 @@
 # 项目阶段性评审与建议（2026-12-02）
 
+> [归档说明](../../archive/README.md)　早期代码与命令以归档版本为准。
+
 > **性质**：一次对话式评审的整理稿，由 agent 撰写。内容是 agent 的判断与建议，不是已验证结论，也不是已达成的决定。用户已表态的事项在 §9 单列。
 > **评审基点**：`main@97ca9fb`。本文不修改任何实验配置、基线或算子分级。
 
@@ -9,7 +11,7 @@
 
 | 来源 | 范围 | 可信程度 |
 |---|---|---|
-| agent 本人通读 | [三维框架](../designs/three-dimensional-semantic-query-optimization.md)、[优化层次与原语](../designs/query-optimization-correspondence.md)、[算子规范 README](../designs/operators/README.md)、[选型总纲](../designs/operators/archive/00-operator-selection-and-hyperparameters.md)、[计划选择草案](2026-12-01-utility-cost-plan-selection.md)、[基数原型](2026-11-26-cardinality-prototype.md)、[E08 记录](../experiments/2026-12-01-operator-zoo-independent.md)、[实验总览](../experiments/experiments.md)、[算子提案](2026-11-30-physical-operator-zoo.md)的协议部分；Stretto 正文主体；CADENZA demo 论文全文 | 较高 |
+| agent 本人通读 | [三维框架](../../archive/method/three-dimensional-semantic-query-optimization.md)、优化层次与原语（`docs/designs/query-optimization-correspondence.md`）、算子规范 README（`docs/designs/operators/README.md`）、选型总纲（`docs/designs/operators/archive/00-operator-selection-and-hyperparameters.md`）、[计划选择草案](2026-12-01-utility-cost-plan-selection.md)、[基数原型](2026-11-26-cardinality-prototype.md)、[E08 记录](../experiments/history/2026-12-01-operator-zoo-independent.md)、[实验总览](../experiments/history/experiments.md)、[算子提案](2026-11-30-physical-operator-zoo.md)的协议部分；Stretto 正文主体；CADENZA demo 论文全文 | 较高 |
 | 三个子代理全文审计 | 22 篇算子文档（`01`–`22`）及 E07/E08 代码目录 | 中。下文凡涉及具体算子的数字、行号、跨文档不一致，均出自子代理报告，**agent 未逐条复核** |
 | 网络检索摘要 | 相关工作的存在性与概要 | 低。仅 Stretto 与 CADENZA 之后做了精读 |
 
@@ -103,7 +105,7 @@
 3. **验证后修改。** OP-06 的门限从 0.65 改为 0.45；OP-16 从 0.15 改为 0.40；OP-13a 的 $\tilde P_{\mathrm{probe}}\ge 3$ 守卫是在 Q080 失败后加入的，按新守卫其头条结果 Q093 本身不满足；OP-20 的优势区间与守卫在云端回填时被改写；OP-17 偏离了预注册的题目清单。按[提案协议](2026-11-30-physical-operator-zoo.md)自己的规定，“根据验证结果修改方法，该轮变为开发证据”。
 4. **基线数字跨文档不一致。** 同一模型、同一题、同一切分的 B0 在不同算子文档中不同。例：Q064 `D_cal` 上 Qwen3.5-9B 的 F1 在 OP-17 为 0.269，在 OP-19 / OP-16 为 0.758；Tacit-9B 为 0.722 对 0.872。Q066 上 gemini 的 Shared-4B 在 OP-10 与 OP-12 中方向相反。
 5. **成本口径。** 只有 token 或按参数量加权的 `EqTok`，云端 DM 的折算系数在不同文档取值不同；没有美元，墙钟基本缺失。
-6. **两条实验线结论相反（agent 本人读到）。** [E08](../experiments/2026-12-01-operator-zoo-independent.md) 采用标签隔离、真实配对计时与确定性审计，对 OP-22 的结论是：D 上没有准入区域，单查询冷启动反而慢 4–11 秒，BGE 在选择域退化为常量，且 `temperature=0` 加固定种子并非逐位确定。主线文档把 `OP-22(CPU+9B)` 列为 Tier 3 且未引用 E08。E08 的流程是其余算子应达到的标准。
+6. **两条实验线结论相反（agent 本人读到）。** [E08](../experiments/history/2026-12-01-operator-zoo-independent.md) 采用标签隔离、真实配对计时与确定性审计，对 OP-22 的结论是：D 上没有准入区域，单查询冷启动反而慢 4–11 秒，BGE 在选择域退化为常量，且 `temperature=0` 加固定种子并非逐位确定。主线文档把 `OP-22(CPU+9B)` 列为 Tier 3 且未引用 E08。E08 的流程是其余算子应达到的标准。
 7. **优势区间多为题号列表。** 多数准入门槛（探针 AUC、全序率、“子方面型”）要么依赖金标签，要么是验证后划的线，没有作为预测规则在样本外检验。唯一真正在未见谓词上执行了可部署选择规则并计入探针成本的是 OP-20 的 Probe64。
 8. **理论是记账。** 各文档的形式内容是回本不等式与调用数公式。有两处公式与实测对得上（OP-06 的 $1-e+c_s/c_0$、OP-18 的上界），一处被自己的实测打破（OP-03 的 $0.56\times$ 下界对实测 $0.49\times$）。没有误差模型或界。
 9. **新颖性与对照。** OP-08 的收益本质是“逐点打分替代逐对比较”，其自身的 `Exp-L*` 消融显示卷积无额外收益，且只有 Q064 一题；OP-10 胜出的机制就是公平对照本身；OP-14 的极性改写不优于对原谓词分数取反；OP-19–22 没有与 FrugalGPT、LOTUS 级联等对比；OP-21 的头条“FP 降 73%–100%”来自所有方法 TP 均为 0 的 D 集，在 V 上按自身损失指标不敌 `UncOnly`。
@@ -155,7 +157,7 @@
 
 ### 4.1 枚举矩阵
 
-已写入 [算子规范 README 第三节](../designs/operators/README.md)：六行机制（A 判断单位重组、B 行级表示与因子化、C 输入视图缩减、D 候选预筛与单侧早退、E 模型选择级联与预算分配、F 关系结构推理）× 六列原语（DM、LLM 读出、LLM 生成、Reranker、Embedding、CPU）。状态标记沿用总纲分级，未写入本次评审的降级判断。个别算子的归属（OP-11 同时登记在 B 与 C，OP-07、OP-12 归入 A）建议用户过目。
+已写入 算子规范 README 第三节（`docs/designs/operators/README.md`）：六行机制（A 判断单位重组、B 行级表示与因子化、C 输入视图缩减、D 候选预筛与单侧早退、E 模型选择级联与预算分配、F 关系结构推理）× 六列原语（DM、LLM 读出、LLM 生成、Reranker、Embedding、CPU）。状态标记沿用总纲分级，未写入本次评审的降级判断。个别算子的归属（OP-11 同时登记在 B 与 C，OP-07、OP-12 归入 A）建议用户过目。
 
 矩阵的作用是把说法从“试了 22 个”变成“按机制 × 原语系统构造候选”，并显式标出空白。
 
@@ -208,7 +210,7 @@
 1. **核心是效用，而效用关乎真实错误。** Stretto 的目标是“与黄金计划一致的前提下省时间”，一致性本身即目标。本项目对 FP 与 FN 分开计价，参考标签若有系统性偏向，最优阈值与前沿形状会跟着偏。
 2. **同族模型会被系统性高估。** 参考是 Qwen 27B 时，Qwen 9B 与它的错误更相关，一致率天然偏高，会使模型选择类算子偏向同族。这正是“多模型、跨参数量”卖点的核心实验。
 3. **“小模型超过强模型”在相对口径下无法表述。** OP-19 的相关措辞只能写成“与思考版 27B 的一致率更高”。
-4. **审稿人知道 SemCEB 有官方标签。** [实验总览](../experiments/experiments.md)已说明官方标签在客观题上有错标，但这只证明官方标签有问题，没有证明 27B 的更好。
+4. **审稿人知道 SemCEB 有官方标签。** [实验总览](../experiments/history/experiments.md)已说明官方标签在客观题上有错标，但这只证明官方标签有问题，没有证明 27B 的更好。
 
 **建议：结合，以相对优势为主，加一个小规模人工校验作为效度检查。** 做法参照 Stretto 附录（15 个人工标注查询检验黄金计划是否为合格代理）：
 

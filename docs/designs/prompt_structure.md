@@ -22,9 +22,9 @@
 
 ## 2. 现有记录的物理格式
 
-[E16 实际配置](../../experiments/e16-bucket-criteria/config/active_e02_semceb.yaml)与 [E17 配置](../../experiments/e17-operator-structure/config/default.yaml)对四档均使用 `D2_famB_g5`，包括 9B。旧协议表中的 9B D1 适用于相应历史实验。重放时须核对记录的协议、结构模板和输入哈希。
+E16 实际配置（`experiments/e16-bucket-criteria/config/active_e02_semceb.yaml`）与 [E17 配置](../../system/dm/render/default.yaml)对四档均使用 `D2_famB_g5`，包括 9B。旧协议表中的 9B D1 适用于相应历史实验。重放时须核对记录的协议、结构模板和输入哈希。
 
-[逐项渲染器](../../experiments/e16-bucket-criteria/src/prompts.py)采用 `oss-new256-ascii-v1`。D2 单条 user 消息的实际顺序如下，尖括号表示渲染结果。
+[逐项渲染器](../../system/dm/render/prompts.py)采用 `oss-new256-ascii-v1`。D2 单条 user 消息的实际顺序如下，尖括号表示渲染结果。
 
 ```text
 Decide using the state below. Return only the label of the best option.
@@ -47,7 +47,7 @@ D2 把字段绑定和正文放在 `State`，把问题与谓词放在 `Question`�
 
 ## 3. 结构与事件的对应
 
-[E17 结构渲染器](../../experiments/e17-operator-structure/src/structures.py)为 `e17_structures_v3`。组内每个成员沿用同一逐项谓词。Join 共享同一实体时只渲染一次共享侧，调整展示顺序不能改变谓词方向。
+[E17 结构渲染器](../../system/dm/render/structures.py)为 `e17_structures_v3`。组内每个成员沿用同一逐项谓词。Join 共享同一实体时只渲染一次共享侧，调整展示顺序不能改变谓词方向。
 
 | 结构 | 事件与顺序 | 读出边界 |
 |---|---|---|
@@ -62,7 +62,7 @@ D2 把字段绑定和正文放在 `State`，把问题与谓词放在 `Question`�
 
 ## 4. 模板变更与可比性
 
-重放可以改变路由阈值和复核范围。更改指令、选项内容或顺序、字段绑定、组内成员、标尺或读出协议时，须重新核对动作身份。已采集的概率只能回答原输入对应的问题。新请求要记录模型与 tokenizer 版本、渲染器、模板哈希、实际输入哈希、标签映射、推理参数及[成本](model-cost-catalog.md)。
+重放可以改变路由阈值和复核范围。更改指令、选项内容或顺序、字段绑定、组内成员、标尺或读出协议时，须重新核对动作身份。已采集的概率只能回答原输入对应的问题。新请求要记录模型与 tokenizer 版本、渲染器、模板哈希、实际输入哈希、标签映射、推理参数及[成本](../../archive/method/model-cost-catalog.md)。
 
 <a id="v2-instructions"></a>
 
@@ -109,7 +109,7 @@ else:
     anchor = record(shared, 1) if shared else None
     members = [record(member, i) for i in range(1, n + 1)]
     build = {"S1": ST.build_group_existence_item, "S2": ST.build_count_witness_item}
-    state, _, _ = build[kind](meta, anchor, members)
+    state, _, _ = buildkind（`docs/designs/meta, anchor, members`）
     n = len(members)
     if kind == "S2":
         template = template[sel["witness_version"]]
@@ -134,4 +134,4 @@ print(cfg["protocol"]["user"].format(
 
 <a id="31-llm"></a>
 
-[历史提示词规范](archive/prompt_structure.md)保留了外部模型对照和旧接口模板。早期算子文档引用的自回归模板见[归档 §3.1](archive/prompt_structure.md#31-llm)。
+历史提示词规范（`docs/designs/archive/prompt_structure.md`）保留了外部模型对照和旧接口模板。早期算子文档引用的自回归模板见归档 §3.1（`docs/designs/archive/prompt_structure.md`）。

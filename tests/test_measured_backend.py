@@ -1,18 +1,17 @@
 from dataclasses import replace
 from math import log
+from types import SimpleNamespace
 
 import pytest
 
-from system.contracts import ActionSpec, Candidate, Observation, QueryContract, ReplayBundle
-from system.layer2.backends.measured import (
+from system.dm.backends.measured import (
     BoundedDM,
     CapturedPath,
     EncodedRequest,
     LocalDM,
     captured_bundle,
 )
-from system.layer3.policies import StaticS0
-from system.runner import audit_trace, run
+from system.dm.records import ActionSpec, Candidate, Observation, ReplayBundle
 
 TIER = "tdec_2b"
 
@@ -64,16 +63,21 @@ def test_measured_single_card_batch_failure_and_no_duplicate():
 
 def test_measured_cost_survives_capture():
     b = public_bundle()
-    q = QueryContract(budget=3, wave_size=2)
-    live = run(q, StaticS0(TIER), b, backend=fake_backend(b))
-    assert live.cost == 2.5 and live.budget_mode == "measured_predictive"
-    assert live.returned == ("0", "2")
+    backend = fake_backend(b)
+    waves = tuple(
+        SimpleNamespace(dispatched=batch, observations=backend.execute(batch))
+        for batch in (b.actions[:2], b.actions[2:])
+    )
+    live = SimpleNamespace(traces=waves, budget_mode=backend.budget_mode)
     cap = captured_bundle(b, live)
-    assert audit_trace(live, cap).actual_settled_total == 2.5
-    replay = run(q, StaticS0(TIER), cap, backend=CapturedPath(live))
-    assert replay.cost == live.cost and replay.traces == live.traces
+    assert cap.actions == b.actions and len(cap.observations) == 3
+    assert sum(o.card_seconds for o in cap.observations) == 2.5
+    path = CapturedPath(live)
+    assert path.budget_mode == "measured_predictive"
+    for wave in waves:
+        assert path.execute(wave.dispatched) == wave.observations
     with pytest.raises(PermissionError):
-        run(replace(q, wave_size=1), StaticS0(TIER), cap, backend=CapturedPath(live))
+        CapturedPath(live).execute(b.actions[:1])
 
 
 def test_enforced_bound_is_distinct_from_predictive_settlement():
@@ -83,20 +87,14 @@ def test_enforced_bound_is_distinct_from_predictive_settlement():
         assert cap == len(actions)
         return [Observation(a.key, (0.1, 0.9), card_seconds=0.5) for a in actions]
 
-    q = QueryContract(budget=2, wave_size=1)
-    r = run(q, StaticS0(TIER), b, backend=BoundedDM(exec_capped, "fixture"))
-    assert r.cost == 1.5 and r.budget_mode == "measured_bounded"
-    with pytest.raises(ValueError):
-        run(
-            q,
-            StaticS0(TIER),
-            b,
-            backend=BoundedDM(exec_capped, "fixture"),
-            curves={(TIER, "S0"): lambda x: 0.1},
-        )
+    bounded = BoundedDM(exec_capped, "fixture")
+    assert bounded.budget_mode == "measured_bounded"
+    assert sum(o.card_seconds for o in bounded.execute(b.actions)) == 1.5
+    assert not bounded.breached
     breach = BoundedDM(
         lambda acts, cap: [Observation(acts[0].key, (0.9, 0.1), card_seconds=cap + 0.1)], "fixture"
     )
-    r = run(q, StaticS0(TIER), b, backend=breach)
-    assert r.cost == 1.1 and r.predicted_feasible is False and len(r.traces) == 1
-    assert r.stop_reason == "bound violated"
+    assert breach.execute(b.actions[:1])[0].card_seconds == 1.1
+    assert breach.breached
+    with pytest.raises(RuntimeError, match="breached"):
+        breach.execute(b.actions[1:])

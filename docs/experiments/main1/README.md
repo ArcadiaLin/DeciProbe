@@ -1,6 +1,6 @@
 # 主实验一 · 成本效益核算、`noul` 基准与回退风险
 
-2026-12-13 · 开发集报告 · **[外部人工金标版（剔除 SemCEB）](external-gold/README.md)** · [主实验二](../main2/README.md) · [论文 C1](../../../paper/method-narrative-draft.md#53-实验一成本效益核算noul-基准与回退风险支撑-c1) · [核算代码](../../../experiments/main1/README.md)
+2026-12-13 · 开发集报告 · **[外部人工金标版（剔除 SemCEB）](external-gold/README.md)** · [主实验二](../main2/README.md) · [论文 C1](../../../archive/method/main-claims.md#53-实验一成本效益核算noul-基准与回退风险支撑-c1) · [核算代码](../history/main1/README.md)
 
 **先定怎样记账和录取，再测逐项 `noul` 的基础性价比，最后把“低档向高档回退”和“粗结构向 `noul` 回退”的成本、效用转移与风险统计一次算清。** 四档 `T-Decision-1` 的校准 `noul` 在天然金标六任务上构成有竞争力的成本–效用前沿；任何两步回退路径都必须同时计入前置沉没费和非对称错判转移，向后续实验移交实测风险统计量与候选门控，而非未经观测的硬性禁令。
 

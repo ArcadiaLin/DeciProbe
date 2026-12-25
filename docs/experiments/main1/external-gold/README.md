@@ -1,6 +1,8 @@
 # 主实验一（外部人工金标版）· 成本效益核算、`noul` 基准与回退风险
 
-2026-12-15 · **事后开发集子集分析** · [原版混合口径报告](../README.md) · [主实验二（外部金标版）](../../main2/external-gold/README.md) · [vNext 计划](../../main3/vnext-optimization-plan.md) · [重整代码](../../../../experiments/main1/external_gold.py)
+> [归档说明](../../../../archive/README.md)　早期代码与命令以归档版本为准。
+
+2026-12-15 · **事后开发集子集分析** · [原版混合口径报告](../README.md) · [主实验二（外部金标版）](../../main2/external-gold/README.md) · [vNext 计划](../../main3/vnext-optimization-plan.md) · 重整代码（`experiments/main1/external_gold.py`）
 
 **本报告严格剔除采用 LLM 参考标签的 9 道 SemCEB 查询，仅在外部人工金标开发子集上重新聚合主实验一的全部统计量与配图，重点核对原有结论哪些延续、哪些改变、哪些证据仍不足。** 原版报告、配图、冻结配置与 `runs/main1/audited/` 目录保持原封不动；封存确认集全程未触碰。
 

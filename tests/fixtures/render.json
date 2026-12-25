@@ -1,0 +1,46 @@
+{
+  "filter/original": {
+    "calls": 17,
+    "model": "a9e3775dfca2eccbfded4488ba2bd1e09b0f8d7cc56def330b727f799bedd05e",
+    "ordered": "242b9b11e1b36b6932f3a9314e8ec1123012c1d49487eddc73a04aade1fc776b",
+    "templates": {
+      "S0": "072e9efa36a33ca55a4e4686baa545a160b92c12a3f0cce36f326fd02c94ef97",
+      "S1": "7163ff903bec687397a1e5be3639d67aa1cec061a1cdb2096ccecb8f2949c9a4",
+      "S2": "dfc488bd8466df01cfe51192b19f39572f8bd03ff6a942da9fb970fecb1ed629",
+      "S4": "d879d40b675b9b5c88fabc07af7db0eca13be4d6a32b1034b597fcbd6041c845"
+    }
+  },
+  "filter/scoped": {
+    "calls": 17,
+    "model": "a9e3775dfca2eccbfded4488ba2bd1e09b0f8d7cc56def330b727f799bedd05e",
+    "ordered": "84bdedc23eae05556fd321256785ea47eee164232b75eb4a972b6d03ec88224c",
+    "templates": {
+      "S0": "072e9efa36a33ca55a4e4686baa545a160b92c12a3f0cce36f326fd02c94ef97",
+      "S1": "7163ff903bec687397a1e5be3639d67aa1cec061a1cdb2096ccecb8f2949c9a4",
+      "S2": "28a6b7bdc05dd550e582093c323421e0d1ccf920b059714124d4242c2a366856",
+      "S4": "d879d40b675b9b5c88fabc07af7db0eca13be4d6a32b1034b597fcbd6041c845"
+    }
+  },
+  "join/original": {
+    "calls": 17,
+    "model": "a9e3775dfca2eccbfded4488ba2bd1e09b0f8d7cc56def330b727f799bedd05e",
+    "ordered": "4a2d913fb6a084159be435879738595e9dd68ae39d8b460245a209f94fd85081",
+    "templates": {
+      "S0": "072e9efa36a33ca55a4e4686baa545a160b92c12a3f0cce36f326fd02c94ef97",
+      "S1": "7163ff903bec687397a1e5be3639d67aa1cec061a1cdb2096ccecb8f2949c9a4",
+      "S2": "dfc488bd8466df01cfe51192b19f39572f8bd03ff6a942da9fb970fecb1ed629",
+      "S4": "d879d40b675b9b5c88fabc07af7db0eca13be4d6a32b1034b597fcbd6041c845"
+    }
+  },
+  "join/scoped": {
+    "calls": 17,
+    "model": "a9e3775dfca2eccbfded4488ba2bd1e09b0f8d7cc56def330b727f799bedd05e",
+    "ordered": "74bfcf03d47c88cc6a1852a0d1a5ab4ab0bbdf3657a1815a976f1e5578892ae2",
+    "templates": {
+      "S0": "072e9efa36a33ca55a4e4686baa545a160b92c12a3f0cce36f326fd02c94ef97",
+      "S1": "7163ff903bec687397a1e5be3639d67aa1cec061a1cdb2096ccecb8f2949c9a4",
+      "S2": "28a6b7bdc05dd550e582093c323421e0d1ccf920b059714124d4242c2a366856",
+      "S4": "d879d40b675b9b5c88fabc07af7db0eca13be4d6a32b1034b597fcbd6041c845"
+    }
+  }
+}

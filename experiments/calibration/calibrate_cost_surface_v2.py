@@ -36,12 +36,12 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-from experiments.main3.provenance import git_commit
-from system.contracts import ActionSpec
-from system.hardware_cost import HardwareCostSurface
-from system.layer2.acquisition.live import check_gpu_exclusive, local_executor
-from system.layer2.acquisition.snapshot import Snapshot
-from system.layer2.backends.measured import EncodedRequest, LocalDM
+from experiments.calibration.support import git_commit
+from system.dm.acquisition.live import check_gpu_exclusive, local_executor
+from system.dm.acquisition.snapshot import Snapshot
+from system.dm.backends.measured import EncodedRequest, LocalDM
+from system.dm.records import ActionSpec
+from system.physical.hardware_cost import HardwareCostSurface
 
 DEFAULT_V2_DIR = Path("runs/calibration/hardware-cost-surface-v2")
 SNAPSHOT_META_SOURCE = Path("runs/main4/workload-a-v1/snapshot")
@@ -269,9 +269,7 @@ def _benchmark_one_tier(
                 continue
             n_warm = 2 if length <= 640 else 1
             for wi in range(n_warm):
-                acts, reqs = _make_wave_batch(
-                    rng, tier, "S0", length, w, label_ids, f"cwarm_{wi}"
-                )
+                acts, reqs = _make_wave_batch(rng, tier, "S0", length, w, label_ids, f"cwarm_{wi}")
                 sec, seg = _measure_wave(tier, port, concurrency, acts, reqs)
                 warmups.append(
                     {
@@ -290,9 +288,7 @@ def _benchmark_one_tier(
             n_rep = repeats if (length <= 2560 or (length == 5120 and w <= 16)) else long_repeats
             cell_pcs: list[float] = []
             for rep in range(n_rep):
-                acts, reqs = _make_wave_batch(
-                    rng, tier, "S0", length, w, label_ids, f"noul_r{rep}"
-                )
+                acts, reqs = _make_wave_batch(rng, tier, "S0", length, w, label_ids, f"noul_r{rep}")
                 sec, seg = _measure_wave(tier, port, concurrency, acts, reqs)
                 pc = sec / w
                 cell_pcs.append(pc)
@@ -679,9 +675,7 @@ def _cross_check(out_dir: Path, df_val: pd.DataFrame) -> dict[str, Any]:
             )
             entry["v1_long_gt_8k_total_bias"] = round(
                 float(
-                    b[b["mean_length"] > 8000]["v1_pred"].sum()
-                    / long_sub["seconds"].sum()
-                    - 1.0
+                    b[b["mean_length"] > 8000]["v1_pred"].sum() / long_sub["seconds"].sum() - 1.0
                 ),
                 5,
             )
@@ -777,7 +771,9 @@ def _run_coordinator(args: argparse.Namespace) -> None:
     quad_path = out_dir / "quadratic_fits.csv"
     audit_path = out_dir / "grid_audit.csv"
 
-    surf_path.write_text(json.dumps(surface_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    surf_path.write_text(
+        json.dumps(surface_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
     df_raw.to_csv(raw_path, index=False)
     df_warm.to_csv(warm_path, index=False)
     df_val.to_csv(val_path, index=False)
@@ -798,8 +794,7 @@ def _run_coordinator(args: argparse.Namespace) -> None:
         "grid_audit.csv": audit_path,
     }
     artifacts = {
-        name: hashlib.sha256(path.read_bytes()).hexdigest()
-        for name, path in artifact_paths.items()
+        name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in artifact_paths.items()
     }
     manifest = {
         "schema": "hardware-cost-surface-v2",

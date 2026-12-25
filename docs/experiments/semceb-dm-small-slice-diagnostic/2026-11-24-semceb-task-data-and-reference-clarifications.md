@@ -1,10 +1,12 @@
 # SemCEB：任务、数据范围、参考答案与 baseline 的认识澄清
 
+> [归档说明](../../../archive/README.md)　本地输入及原始运行文件未随报告发布。
+
 日期：2026-11-24。性质：讨论记录，不是新实验协议或研究结论。
 
 本记录整理 Q63 小切片诊断之后的讨论，重点澄清“benchmark 要我们输出什么”“每道查询使用什么数据”“官方成立数代表什么”。本次没有启动新的模型实验。
 
-证据基于本地论文 [source.md](../../../references/papers/2026-SemCEB/source.md) 和官方仓库 [utndatasystems/SemCEB](https://github.com/utndatasystems/SemCEB)，核验版本为 `fec6bde7d1b23fc751f8701872fafda777a63942`。2026-11-24 通过 GitHub API 核对的远端 main 与此版本一致。以下事实描述以该版本为限。
+证据基于本地论文 [source.md](../../../references/README.md) 和官方仓库 [utndatasystems/SemCEB](https://github.com/utndatasystems/SemCEB)，核验版本为 `fec6bde7d1b23fc751f8701872fafda777a63942`。2026-11-24 通过 GitHub API 核对的远端 main 与此版本一致。以下事实描述以该版本为限。
 
 ## 1. SemCEB 评测的是数量估计，而非找出全部匹配记录
 
@@ -30,7 +32,7 @@ SemCEB 并不是为每道 Q 单独准备一组配对。基本结构是：
 
 本地 `products_filtered_with_embeddings.parquet` 经读取 Parquet 元数据核实，共有 **45,693 条商品记录**。这指 SemCEB 提供的处理后商品表，不是原始 Amazon 数据全集。
 
-官方 [DataLoader](../../../references/repos/SemCEB/src/semceb/data/loader.py) 使用固定随机种子 42 打乱商品行，再按规模取前若干行。相同数据与加载规则下，sf10 对应固定的 10 件商品，sf100 对应同一排列的前 100 件。它们不是为 Q63 特意筛选的材料或工具。
+官方 DataLoader（`references/repos/SemCEB/src/semceb/data/loader.py`） 使用固定随机种子 42 打乱商品行，再按规模取前若干行。相同数据与加载规则下，sf10 对应固定的 10 件商品，sf100 对应同一排列的前 100 件。它们不是为 Q63 特意筛选的材料或工具。
 
 | 商品规模 | 商品自连接候选有序配对数 | 含义 |
 | --- | ---: | --- |
@@ -67,7 +69,7 @@ Q63 的英文条件是：
 
 官方配置要求模型根据给定上下文判断陈述，按 `Answer: True` 或 `Answer: False` 输出。Q63 提供原查询条件及两条商品描述；代码通过 LOTUS `sem_join` 执行连接，统计返回结果的行数并缓存。论文说明连接真值使用嵌套循环计算，避免近似连接优化改变结果。
 
-证据：[官方配置](../../../references/repos/SemCEB/config.toml)、[LotusBackend](../../../references/repos/SemCEB/src/semceb/llm_backends/lotus_backend.py)、论文任务定义与实现部分。这里描述的是公开协议和代码；没有拿到当时生成 Q63 缓存的全部原始模型响应，不能逐条审计那次运行。
+证据：官方配置（`references/repos/SemCEB/config.toml`）、LotusBackend（`references/repos/SemCEB/src/semceb/llm_backends/lotus_backend.py`）、论文任务定义与实现部分。这里描述的是公开协议和代码；没有拿到当时生成 Q63 缓存的全部原始模型响应，不能逐条审计那次运行。
 
 目前未发现额外的人工标注手册来规定“蜡笔属于材料还是工具”“收纳包是否属于可用于材料的工具”“信息不足时如何处理”等细节；这些边界主要由查询自然语言、提示与模型共同决定。
 
@@ -138,7 +140,7 @@ Q-error 越接近 1 越好。Q63 sf10 中估计 39 对对应约 1.33，估计 5 
 - Semantic Histograms 的误差总体高于甚至 1% 抽样；平均估计约 6 秒，1% 抽样约 5 秒，并有 KV-cache 开销。该实现没有 KV-cache 压缩，也未评测原方法的 Specificity Model 和 ensemble，不能把结果概括为原方法所有版本的能力。
 - SemStats 因作者写作时未获得实现，没有纳入该比较。
 
-证据：[论文 §4](../../../references/papers/2026-SemCEB/source.md)、[官方抽样实现](../../../references/repos/SemCEB/src/semceb/algorithms/extrapolated_sampling.py)。
+证据：[论文 §4](../../../references/README.md)、官方抽样实现（`references/repos/SemCEB/src/semceb/algorithms/extrapolated_sampling.py`）。
 
 ## 9. 对后续研究的当前含义
 

@@ -7,15 +7,13 @@ from contextlib import contextmanager
 import pytest
 import yaml
 
-from eval.loaders import load_custom_bundle, load_e16_e17_bundle
-from system.contracts import QueryContract
-from system.layer2.acquisition.common import ROOT, file_hash
-from system.layer2.acquisition.engine import run
-from system.layer2.acquisition.live import Live
-from system.layer2.acquisition.snapshot import Snapshot
-from system.layer2.backends.measured import EncodedRequest
-from system.layer3.policies import StaticS0
-from system.runner import run as replay
+from eval.loaders import load_custom_bundle
+from system.dm.acquisition.common import ROOT, file_hash
+from system.dm.acquisition.engine import run
+from system.dm.acquisition.live import Live
+from system.dm.acquisition.snapshot import Snapshot
+from system.dm.backends.measured import EncodedRequest
+from system.dm.backends.replay import ReplayBackend
 
 
 class Simulated:
@@ -115,9 +113,19 @@ def test_resume_ledger_and_freeze(config):
     with pytest.raises(ValueError, match="requested split"):
         load_custom_bundle(labels, snapshot=config["snapshot"], split="cal")
     assert len(bundle.actions) == 9
-    first = replay(QueryContract(), StaticS0("tdec_4b"), bundle)
-    second = replay(QueryContract(), StaticS0("tdec_4b"), bundle)
-    assert first.cost == second.cost == 1.5
+    # Exact same requests, twice on independent handles. A handle cannot reveal an unpaid receipt.
+    direct = tuple(a for a in bundle.actions if a.kind == "S0")
+    results = []
+    for _ in range(2):
+        handle = ReplayBackend(bundle)
+        with pytest.raises(PermissionError):
+            handle.read(direct[0].key)
+        results.append(handle.execute(direct))
+        assert handle.read(direct[0].key) == results[-1][0]
+        with pytest.raises(PermissionError):
+            handle.execute(direct)
+    assert results[0] == results[1]
+    assert sum(a.cost for a in direct) == pytest.approx(1.5)
     f = config["snapshot"] / "foo.jsonl"
     f.write_text(f.read_text() + "\n")
     with pytest.raises(ValueError, match="checksum"):
@@ -166,17 +174,12 @@ def test_development_overlay(tmp_path):
     # A fake 4B S4 endpoint is the only service that should be required.
     assert run(cfg, "collect", executor=gpu)["collected"] == 59
     run(cfg, "freeze")
-    old, _ = load_e16_e17_bundle("semceb_Q068", tiers=cfg["models"])
-    new, _ = load_e16_e17_bundle("semceb_Q068", tiers=cfg["models"], snapshot=cfg["snapshot"])
-    assert {o.key: o.probabilities for o in old.observations} == {
-        o.key: o.probabilities for o in new.observations
-    }
-    assert sorted(old.calibration) == sorted(new.calibration)
-    assert {a.key: a.cost for a in old.actions} == {a.key: a.cost for a in new.actions}
-    b, y = load_e16_e17_bundle("semceb_Q064", tiers=cfg["models"], snapshot=cfg["snapshot"])
-    assert len(Snapshot(cfg["snapshot"]).bundle("semceb_Q064").candidates) == 870
-    assert len(y.labels) == 870
+    snapshot = Snapshot(cfg["snapshot"])
+    snapshot.verify()
+    b = snapshot.bundle("semceb_Q064")
+    assert len(b.candidates) == 870
     assert sum(a.kind == "S4" and a.tier == "tdec_4b" for a in b.actions) == 30
+    assert len(snapshot.bundle("semceb_Q068").observations) > 0
 
 
 def test_custom_expansion_reuses_score_and_rejects_label_fields(config):
@@ -205,8 +208,8 @@ def test_owned_server_cleanup_and_wrong_endpoint(monkeypatch, config):
     from contextlib import nullcontext
     from unittest.mock import MagicMock
 
-    from system.layer2.acquisition import live
-    from system.layer2.acquisition.engine import settings
+    from system.dm.acquisition import live
+    from system.dm.acquisition.engine import settings
 
     meta = settings(config)[1]
     monkeypatch.setattr(live, "checkpoint_hash", lambda model: meta["checkpoints"]["tdec_4b"])
@@ -241,8 +244,8 @@ def test_server_crash_captures_logs_without_masking_error(monkeypatch, config):
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
-    from system.layer2.acquisition import live
-    from system.layer2.acquisition.engine import settings
+    from system.dm.acquisition import live
+    from system.dm.acquisition.engine import settings
 
     meta = settings(config)[1]
     monkeypatch.setattr(live, "checkpoint_hash", lambda model: meta["checkpoints"]["tdec_4b"])
@@ -277,8 +280,8 @@ def test_gpu_exclusivity_rejects_busy_cards_before_hashing(monkeypatch, config):
     from contextlib import nullcontext
     from unittest.mock import MagicMock
 
-    from system.layer2.acquisition import live
-    from system.layer2.acquisition.engine import settings
+    from system.dm.acquisition import live
+    from system.dm.acquisition.engine import settings
 
     meta = settings(config)[1]
     monkeypatch.setattr(live.socket, "socket", lambda: nullcontext(MagicMock()))
@@ -307,8 +310,8 @@ def test_port_check_and_proxy_bypass(monkeypatch):
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
-    from system.layer2.acquisition.live import _check_port_free
-    from system.layer2.backends.measured import _post
+    from system.dm.acquisition.live import _check_port_free
+    from system.dm.backends.measured import _post
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))

@@ -26,17 +26,19 @@ from pathlib import Path
 
 import yaml
 
-from system.layer2.acquisition.common import MODELS, P, file_hash
-from system.layer2.acquisition.custom import Custom
-from system.layer2.acquisition.live import Encoder
-from system.v2.data import guard_sealed
+from eval.access import guard_sealed
+from system.dm.acquisition.common import MODELS, P, file_hash
+from system.dm.acquisition.custom import Custom
+from system.dm.acquisition.live import Encoder
 
 FORBIDDEN_FIELD_RE = re.compile(
     r"truth|label|target|verdict|^y$|witness|prob|overflow|invalid|score|gold|predict|model_output|answer",
     re.IGNORECASE,
 )
 DEFAULT_TOKENIZER_PATH = Path("/srv/models/t-tech/T-Decision-1-0.8B")
-DEFAULT_INSTRUCTIONS_YAML = Path(__file__).resolve().parents[1] / "docs/designs/workload-instructions.yaml"
+DEFAULT_INSTRUCTIONS_YAML = (
+    Path(__file__).resolve().parents[1] / "docs/designs/workload-instructions.yaml"
+)
 
 
 @dataclass(frozen=True)
@@ -52,14 +54,24 @@ class ContextAdmissionRule:
     unit_atomic: bool = True
 
     def __post_init__(self) -> None:
-        if self.context_limit <= 0 or self.template_reserve <= 0 or self.template_reserve >= self.context_limit:
+        if (
+            self.context_limit <= 0
+            or self.template_reserve <= 0
+            or self.template_reserve >= self.context_limit
+        ):
             raise ValueError("invalid context_limit or template_reserve")
         if self.max_group_size < 1:
             raise ValueError("max_group_size must be >= 1")
-        if self.max_filter_member_tokens <= 0 or self.max_join_shared_tokens <= 0 or self.max_join_member_tokens <= 0:
+        if (
+            self.max_filter_member_tokens <= 0
+            or self.max_join_shared_tokens <= 0
+            or self.max_join_member_tokens <= 0
+        ):
             raise ValueError("token caps must be positive")
         if self.max_group_size * self.max_filter_member_tokens > self.max_content_tokens:
-            raise ValueError("max_group_size * max_filter_member_tokens exceeds available content budget")
+            raise ValueError(
+                "max_group_size * max_filter_member_tokens exceeds available content budget"
+            )
         if self.max_join_shared_tokens > self.max_content_tokens:
             raise ValueError("max_join_shared_tokens exceeds available content budget")
 
@@ -90,10 +102,14 @@ class ContextAdmissionRule:
         raise ValueError(f"unsupported op {op!r}; expected 'filter' or 'join'")
 
     def admits_lengths(self, op: str, *, member_tokens: int, shared_tokens: int = 0) -> bool:
-        return self.check_lengths(op, member_tokens=member_tokens, shared_tokens=shared_tokens) is None
+        return (
+            self.check_lengths(op, member_tokens=member_tokens, shared_tokens=shared_tokens) is None
+        )
 
     @classmethod
-    def from_instructions_yaml(cls, path: str | Path = DEFAULT_INSTRUCTIONS_YAML) -> ContextAdmissionRule:
+    def from_instructions_yaml(
+        cls, path: str | Path = DEFAULT_INSTRUCTIONS_YAML
+    ) -> ContextAdmissionRule:
         doc = yaml.safe_load(Path(path).read_text())
         cfg = dict((doc.get("inputs") or {}).get("context_admission") or {})
         return cls(**cfg)
@@ -135,7 +151,9 @@ def make_token_counter(model_path: str | Path = DEFAULT_TOKENIZER_PATH) -> Calla
             non_empty_idx = [j for j, s in enumerate(batch) if s]
             lens = [0] * len(batch)
             if non_empty_idx:
-                ids_list = tok([batch[j] for j in non_empty_idx], add_special_tokens=False)["input_ids"]
+                ids_list = tok([batch[j] for j in non_empty_idx], add_special_tokens=False)[
+                    "input_ids"
+                ]
                 for j, ids in zip(non_empty_idx, ids_list, strict=True):
                     lens[j] = len(ids)
             out.extend(lens)
@@ -175,7 +193,9 @@ def _flush_state_batch(
 def _fast_batch_encoder_setup(encoders: Mapping[str, object], root: Path):
     """If all tiers use verified real T-Decision-1 tokenizers with identical BPE & wrapper,
     return (tokenizer, prefix, suffix) for deduplicated batched length checks; else None."""
-    if not encoders or not all(hasattr(e, "tokenizer") and hasattr(e, "ids") for e in encoders.values()):
+    if not encoders or not all(
+        hasattr(e, "tokenizer") and hasattr(e, "ids") for e in encoders.values()
+    ):
         return None
     sentinel = "__V2_CONTEXT_SENTINEL_7f9a2b__"
     wrappers = set()
@@ -202,7 +222,9 @@ def _fast_batch_encoder_setup(encoders: Mapping[str, object], root: Path):
     return first_tok, pre, suf
 
 
-def validate_workload_context(cfg, *, rule=DEFAULT_CONTEXT_ADMISSION, batch_size: int = 256) -> dict:
+def validate_workload_context(
+    cfg, *, rule=DEFAULT_CONTEXT_ADMISSION, batch_size: int = 256
+) -> dict:
     """Check a proposed custom dataset offline, without a store, model calls or outputs."""
     dataset = cfg["dataset"]
     if dataset["name"] != "custom" or "S0" not in cfg["structures"] or not cfg["models"]:
@@ -300,9 +322,13 @@ def validate_workload_context(cfg, *, rule=DEFAULT_CONTEXT_ADMISSION, batch_size
                 tail_len = tail_cache.get(tkey)
                 if tail_len is None:
                     codes = P.NEW256_LABELS[: len(opt_vals)]
-                    opts_block = "\n".join(f"{c}: {v}" for c, v in zip(codes, opt_vals, strict=True))
+                    opts_block = "\n".join(
+                        f"{c}: {v}" for c, v in zip(codes, opt_vals, strict=True)
+                    )
                     tail_txt = f"Question:\n{q_str}\nOptions:\n{opts_block}{suf}"
-                    tail_len = tail_cache[tkey] = len(tok.encode(tail_txt, add_special_tokens=False))
+                    tail_len = tail_cache[tkey] = len(
+                        tok.encode(tail_txt, add_special_tokens=False)
+                    )
 
                 n_opts = len(opt_vals)
                 if n_opts not in verified_opt_counts:
@@ -325,7 +351,9 @@ def validate_workload_context(cfg, *, rule=DEFAULT_CONTEXT_ADMISSION, batch_size
                     if len(lens) != 1:
                         raise ValueError(f"cross-tier token length divergence: {sorted(lens)}")
                     head_txt = f"{pre}{_PROMPT_HEAD}{P._json_canon(st_str)}\n"
-                    st_len = state_cache.setdefault(st_str, len(tok.encode(head_txt, add_special_tokens=False)))
+                    st_len = state_cache.setdefault(
+                        st_str, len(tok.encode(head_txt, add_special_tokens=False))
+                    )
                     if st_len + tail_len != next(iter(lens)):
                         raise ValueError("BPE boundary split mismatch against full prompt encoding")
                     kind_tok_hist[r.kind, next(iter(lens))] += 1
@@ -348,7 +376,9 @@ def validate_workload_context(cfg, *, rule=DEFAULT_CONTEXT_ADMISSION, batch_size
         by_task[tid] = {
             "checked": t_checked,
             "max_prompt_tokens": t_peak,
-            "token_hist": [[k, int(nt), int(cnt)] for (k, nt), cnt in sorted(kind_tok_hist.items())],
+            "token_hist": [
+                [k, int(nt), int(cnt)] for (k, nt), cnt in sorted(kind_tok_hist.items())
+            ],
         }
         checked += t_checked
         peak = max(peak, t_peak)
@@ -365,7 +395,18 @@ def action_inventory_hash(actions) -> str:
     """Offline manifest for custom tables, independent of replay pricing."""
     digest = sha256()
     for a in actions:
-        fields = (a.key, a.kind, a.tier, a.members, a.tokens, a.k, a.bucket, a.group_key, a.entity_key, a.fingerprint)
+        fields = (
+            a.key,
+            a.kind,
+            a.tier,
+            a.members,
+            a.tokens,
+            a.k,
+            a.bucket,
+            a.group_key,
+            a.entity_key,
+            a.fingerprint,
+        )
         digest.update(json.dumps(fields, ensure_ascii=False).encode())
     return digest.hexdigest()
 
@@ -384,7 +425,11 @@ def _guard_field_names(fields: Sequence[str]) -> None:
 
 
 def _join_fields(mapping: Mapping, fields: Sequence[str] | None) -> str:
-    keys = list(fields) if fields is not None else [k for k in ("text", "law", "review_text") if k in mapping]
+    keys = (
+        list(fields)
+        if fields is not None
+        else [k for k in ("text", "law", "review_text") if k in mapping]
+    )
     if not keys or any(k not in mapping for k in keys):
         raise ValueError("missing bound input fields")
     if any(isinstance(mapping[k], (Mapping, list, tuple)) for k in keys):
@@ -407,7 +452,11 @@ def _extract_texts(
     m_alias = member_alias or ("a" if op == "filter" else "b")
     inp = row.get("inputs")
     if inp is None and "inputs_json" in row and row["inputs_json"] is not None:
-        inp = json.loads(row["inputs_json"]) if isinstance(row["inputs_json"], str) else row["inputs_json"]
+        inp = (
+            json.loads(row["inputs_json"])
+            if isinstance(row["inputs_json"], str)
+            else row["inputs_json"]
+        )
     if isinstance(inp, Mapping):
         if member_fields and not isinstance(inp.get(m_alias), Mapping):
             raise ValueError("missing bound member alias")
@@ -415,7 +464,9 @@ def _extract_texts(
             raise ValueError("missing bound shared alias")
         if op == "filter":
             m_obj = inp.get(m_alias, inp)
-            return (_join_fields(m_obj, member_fields) if isinstance(m_obj, Mapping) else str(m_obj)), ""
+            return (
+                _join_fields(m_obj, member_fields) if isinstance(m_obj, Mapping) else str(m_obj)
+            ), ""
         s_obj = inp.get(shared_alias, {})
         m_obj = inp.get(m_alias, {})
         s_txt = _join_fields(s_obj, shared_fields) if isinstance(s_obj, Mapping) else str(s_obj)
@@ -423,13 +474,21 @@ def _extract_texts(
         return m_txt, s_txt
 
     if op == "filter":
-        fields = list(member_fields) if member_fields is not None else (["text"] if "text" in row else None)
+        fields = (
+            list(member_fields)
+            if member_fields is not None
+            else (["text"] if "text" in row else None)
+        )
         if fields is None:
-            raise ValueError("filter candidate needs 'inputs', 'text', 'member_tokens', or explicit member_fields")
+            raise ValueError(
+                "filter candidate needs 'inputs', 'text', 'member_tokens', or explicit member_fields"
+            )
         return _join_fields(row, fields), ""
 
     if shared_fields is None or member_fields is None:
-        raise ValueError("flat join candidate needs 'inputs', token columns, or both shared_fields and member_fields")
+        raise ValueError(
+            "flat join candidate needs 'inputs', token columns, or both shared_fields and member_fields"
+        )
     return _join_fields(row, member_fields), _join_fields(row, shared_fields)
 
 
@@ -515,7 +574,9 @@ def filter_workload_candidates(
 
     for row in rows:
         for key in (id_key, unit_key):
-            if key is not None and (not isinstance(row.get(key), (str, int)) or not str(row[key]).strip()):
+            if key is not None and (
+                not isinstance(row.get(key), (str, int)) or not str(row[key]).strip()
+            ):
                 raise ValueError(f"missing or invalid candidate or split_unit key {key}")
         cid = str(row[id_key])
         if cid in seen:
@@ -605,13 +666,15 @@ def filter_workload_candidates(
             worst = s_tok + rule.max_group_size * m_tok + rule.template_reserve
             max_worst_group = max(max_worst_group, worst)
         else:
-            excluded.append({
-                "candidate_id": cid,
-                "unit_id": uid,
-                "member_tokens": m_tok,
-                "shared_tokens": s_tok,
-                "reason": eff_reason,
-            })
+            excluded.append(
+                {
+                    "candidate_id": cid,
+                    "unit_id": uid,
+                    "member_tokens": m_tok,
+                    "shared_tokens": s_tok,
+                    "reason": eff_reason,
+                }
+            )
 
     summary = {
         "op": op,
@@ -688,7 +751,11 @@ def check_bundle_context_clean(bundle, *, context_limit: int = 32768) -> dict:
         issues.append("duplicate or malformed direct actions")
     over = {"s0": [], "group": [], "other": []}
     for a in actions:
-        if not a.members or len(set(a.members)) != len(a.members) or not domain.issuperset(a.members):
+        if (
+            not a.members
+            or len(set(a.members)) != len(a.members)
+            or not domain.issuperset(a.members)
+        ):
             issues.append(f"invalid members: {a.key}")
         group = a.kind in ("S1", "S2")
         if group and len(a.members) == 1 and a.tokens == 0:
@@ -731,10 +798,19 @@ class BundleCheck:
         return deepcopy(self._report)
 
 
-def check_result_context_clean(doc: Mapping, *, bundle=None, context_limit: int = 32768,
-                               task=None, split=None, check: BundleCheck | None = None) -> dict:
+def check_result_context_clean(
+    doc: Mapping,
+    *,
+    bundle=None,
+    context_limit: int = 32768,
+    task=None,
+    split=None,
+    check: BundleCheck | None = None,
+) -> dict:
     """A clean claim requires the original, complete frozen bundle."""
-    unverified = [c for c, r in (doc.get("unverified") or {}).items() if "overflow" in str(r).lower()]
+    unverified = [
+        c for c, r in (doc.get("unverified") or {}).items() if "overflow" in str(r).lower()
+    ]
     issues = []
     report = None
     if bundle is None:
@@ -746,7 +822,8 @@ def check_result_context_clean(doc: Mapping, *, bundle=None, context_limit: int 
         binding = dict(bundle.provenance)
         for key, expected in (("task", task), ("split", split), ("snapshot", prov.get("snapshot"))):
             if (key == "snapshot" and binding.get(key) != expected) or (
-                expected is not None and any(p.get(key, expected) != expected for p in (prov, binding))
+                expected is not None
+                and any(p.get(key, expected) != expected for p in (prov, binding))
             ):
                 issues.append(f"{key} mismatch")
         domain = check.domain
@@ -759,7 +836,11 @@ def check_result_context_clean(doc: Mapping, *, bundle=None, context_limit: int 
         for wave in doc["waves"]:
             for r in wave.get("requests", ()):
                 a = actions.get(r["key"])
-                if a is None or (a.kind, a.tier, a.members) != (r["kind"], r["tier"], tuple(r["members"])):
+                if a is None or (a.kind, a.tier, a.members) != (
+                    r["kind"],
+                    r["tier"],
+                    tuple(r["members"]),
+                ):
                     issues.append(f"request mismatch: {r['key']}")
     return {
         "clean": not (unverified or issues) and report["clean"],

@@ -1,8 +1,12 @@
 # Main4 实验报告 · Workload A
 
+> [归档说明](../../../archive/README.md)　早期代码与命令以归档版本为准。
+
 2026-12-23 完成 · 12 个来源 · 27 个谓词 · 4 档决策模型 · 6 档预算 · 3 种名额 · 5 个执行种子
 
-**[完整实验报告](final-report.md)** · [12 月 22 日主表证据与案例](primary-evidence.md) · [冻结协议](../../../experiments/main4/configs/protocol.yaml) · [策略矩阵](../../../experiments/main4/configs/arms.yaml) · [自适应批量补充协议](../../../experiments/main4/supplements/adaptive_pointwise.yaml)
+**[完整实验报告](final-report.md)** · [12 月 22 日主表证据与案例](primary-evidence.md) · [冻结协议](../../../experiments/workloads/protocol.yaml) · 策略矩阵（`experiments/main4/configs/arms.yaml`） · 自适应批量补充协议（`experiments/main4/supplements/adaptive_pointwise.yaml`）
+
+[四种效用分表及欠账](by-utility/README.md) · [分来源对照](cohorts/D-vs-B-cohorts.md) · [当时的结果包索引](final/README.md) · [便携包](portable.md)
 
 ## 全额查询下，基线能否自适应选批会改变结论
 

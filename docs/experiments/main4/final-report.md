@@ -1,6 +1,8 @@
 # Main4 · Workload A 最终实验报告
 
-2026-12-23 UTC 完成 · [实验首页](README.md) · [早期主表证据](primary-evidence.md) · [实验实现](../../../experiments/main4/) · [复现与归档](#reproduce)
+> [归档说明](../../../archive/README.md)　早期代码与命令以归档版本为准。
+
+2026-12-23 UTC 完成 · [实验首页](README.md) · [早期主表证据](primary-evidence.md) · 实验实现（`experiments/main4`） · [复现与归档](#reproduce)
 
 **研究问题。** 在相同的候选域、模型、预算上限和返回名额下，在线选择分区、档位、约简与升级，能否提高最终返回集的效用？如果逐项基线也能自适应选批，这个优势还剩多少？
 
@@ -12,7 +14,7 @@
 
 ## 1. 实验设计
 
-[主协议](../../../experiments/main4/configs/protocol.yaml)与[策略矩阵](../../../experiments/main4/configs/arms.yaml)在主表运行前冻结。看过主表后，另行冻结[自适应逐项补充协议](../../../experiments/main4/supplements/adaptive_pointwise.yaml)。两次比较使用相同的测试候选，分别在校准集上选基线，分别校正多重检验。补充实验没有改变原主对照，也没有提供新的独立测试集。
+[主协议](../../../experiments/workloads/protocol.yaml)与策略矩阵（`experiments/main4/configs/arms.yaml`）在主表运行前冻结。看过主表后，另行冻结自适应逐项补充协议（`experiments/main4/supplements/adaptive_pointwise.yaml`）。两次比较使用相同的测试候选，分别在校准集上选基线，分别校正多重检验。补充实验没有改变原主对照，也没有提供新的独立测试集。
 
 | 策略 | 固定批量 32 | 自适应批量 |
 |---|---|---|
@@ -354,11 +356,11 @@ D 的引擎 CPU 开销明显高于 A 和 B。D 与 A 的模拟执行成本中位
 
 | 对应内容 | 仓库入口 | 本地文件或目录 |
 |---|---|---|
-| 采集、冻结、覆盖 | [采集](../../../experiments/main4/collect.py) · [冻结](../../../experiments/main4/freeze.py) · [资源](../../../experiments/main4/resources.py) | `collect-a/{plan,verify_final,freeze,coverage,resources}.json` |
-| 主表与来源聚簇 | [回放](../../../experiments/main4/replay.py) · [汇总](../../../experiments/main4/analyze.py) · [校正](../../../eval/stats.py) | `replay-a-v2/analysis/U_bal/{primary.csv,paired.json,sources.csv,costs.csv}` |
-| 自适应逐项、名额和来源 | [补充 B](../../../experiments/main4/adaptive_pointwise.py) · [配对](../../../experiments/main4/adaptive_pointwise_report.py) | `adaptive-pointwise-v1/analysis/with-core/` 中的 `cells.csv`、`primary.csv`、`batch-differences.csv`、`reference-by-source.csv`、`movie-official-f1.csv` |
-| 机制和事后搜索 | [消融与诊断](../../../experiments/main4/diagnostics.py) · [异构计划](../../../experiments/main4/partition.py) | `replay-a-v2/analysis/U_bal/` 中的 `tiers.json`、`reductions.json`、`partition-audit.json`、`hindsight/search-summary.csv` 及各阶段 `summary.json` |
-| 权重、制度与异常 | [配置展开](../../../experiments/main4/grid.py) · [发证](../../../experiments/main4/certificates.py) · [轨迹审计](../../../system/v2/audit.py) | `final-a-v1/{weights,batch,auxiliary,auxiliary-grid,floors}.csv`、`final-a-v1/summary.json`、`provenance-a-v1/{replay-audit,certificate-summary}.csv` |
+| 采集、冻结、覆盖 | 采集（`experiments/main4/collect.py`） · 冻结（`experiments/main4/freeze.py`） · 资源（`experiments/main4/resources.py`） | `collect-a/{plan,verify_final,freeze,coverage,resources}.json` |
+| 主表与来源聚簇 | 回放（`experiments/main4/replay.py`） · 汇总（`experiments/main4/analyze.py`） · [校正](../../../eval/stats.py) | `replay-a-v2/analysis/U_bal/{primary.csv,paired.json,sources.csv,costs.csv}` |
+| 自适应逐项、名额和来源 | 补充 B（`experiments/main4/adaptive_pointwise.py`） · 配对（`experiments/main4/adaptive_pointwise_report.py`） | `adaptive-pointwise-v1/analysis/with-core/` 中的 `cells.csv`、`primary.csv`、`batch-differences.csv`、`reference-by-source.csv`、`movie-official-f1.csv` |
+| 机制和事后搜索 | 消融与诊断（`experiments/main4/diagnostics.py`） · 异构计划（`experiments/main4/partition.py`） | `replay-a-v2/analysis/U_bal/` 中的 `tiers.json`、`reductions.json`、`partition-audit.json`、`hindsight/search-summary.csv` 及各阶段 `summary.json` |
+| 权重、制度与异常 | 配置展开（`experiments/main4/grid.py`） · 发证（`experiments/main4/certificates.py`） · 轨迹审计（`system/v2/audit.py`） | `final-a-v1/{weights,batch,auxiliary,auxiliary-grid,floors}.csv`、`final-a-v1/summary.json`、`provenance-a-v1/{replay-audit,certificate-summary}.csv` |
 
 有结果包时，进入解压后的 `main4-results-a-v1/` 执行以下只读核对。实验主机也可在 `runs/main4/` 直接执行。
 

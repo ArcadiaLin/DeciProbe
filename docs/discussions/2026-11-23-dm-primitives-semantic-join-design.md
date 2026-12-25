@@ -714,9 +714,9 @@ SemCEB 正式工作负载是单个语义过滤或单个语义连接的基数估�
 ## 材料与证据
 
 1. **DM 接口语义。** [Kev 仓库](https://github.com/jaredpalmer/kev)，本地核对 commit：051142bf849c2c6ad3f23e17a7b5aea2686d9a91。[固定版本接口代码](https://github.com/jaredpalmer/kev/blob/051142bf849c2c6ad3f23e17a7b5aea2686d9a91/kev/api.py)；[固定版本 README](https://github.com/jaredpalmer/kev/blob/051142bf849c2c6ad3f23e17a7b5aea2686d9a91/README.md)。本文使用其公开的接口形态，不把它的实现细节推广为所有 DM 的性质。
-2. **SemCEB 的任务边界与查询。** [论文原文 §3、§5](../../references/papers/2026-SemCEB/source.md)、[本地评测目标概览](../../references/papers/2026-SemCEB/evluation_preview.md)。[SemCEB 仓库](https://github.com/utndatasystems/SemCEB)，本地核对 commit：fec6bde7d1b23fc751f8701872fafda777a63942。[固定版本查询文件](https://github.com/utndatasystems/SemCEB/blob/fec6bde7d1b23fc751f8701872fafda777a63942/benchmark_queries/queries.jsonl)，Q63、Q64 和 Q87 用于解释候选机制，未运行查询实验。
-3. **DPconv 的代价适用范围。** [本地原文 §3.5](../../references/papers/2024-DPconv/source.md)、[arXiv:2409.08013v1 §3.5](https://arxiv.org/html/2409.08013v1#S3.SS5)。这里只使用其关于可分离代价的讨论，不把 DPconv 描述为基数预测或贝叶斯推断方法。
-4. **SemStats 的方法边界。** [作者公开稿提取文本 §5–§6，物理页 8–10](../../references/papers/2026-SemStats/paper.txt)、[作者 PDF](https://dbgroup.cs.tsinghua.edu.cn/ligl/papers/SIGMOD26-SemanticCE.pdf)、[材料来源与版本记录](../../references/papers/2026-SemStats/provenance.json)。对应论文 DOI：10.1145/3802024。此次方法比较依据本地 15 页作者稿，不把其与 ACM 版的内容等同性视为已验证，也不声称完成了作者代码审计或新颖性检索。
+2. **SemCEB 的任务边界与查询。** [论文原文 §3、§5](../../references/README.md)、[本地评测目标概览](../../references/README.md)。[SemCEB 仓库](https://github.com/utndatasystems/SemCEB)，本地核对 commit：fec6bde7d1b23fc751f8701872fafda777a63942。[固定版本查询文件](https://github.com/utndatasystems/SemCEB/blob/fec6bde7d1b23fc751f8701872fafda777a63942/benchmark_queries/queries.jsonl)，Q63、Q64 和 Q87 用于解释候选机制，未运行查询实验。
+3. **DPconv 的代价适用范围。** [本地原文 §3.5](../../references/README.md)、[arXiv:2409.08013v1 §3.5](https://arxiv.org/html/2409.08013v1#S3.SS5)。这里只使用其关于可分离代价的讨论，不把 DPconv 描述为基数预测或贝叶斯推断方法。
+4. **SemStats 的方法边界。** [作者公开稿提取文本 §5–§6，物理页 8–10](../../references/README.md)、[作者 PDF](https://dbgroup.cs.tsinghua.edu.cn/ligl/papers/SIGMOD26-SemanticCE.pdf)、[材料来源与版本记录](../../references/README.md)。对应论文 DOI：10.1145/3802024。此次方法比较依据本地 15 页作者稿，不把其与 ACM 版的内容等同性视为已验证，也不声称完成了作者代码审计或新颖性检索。
 
 5. **残差纠偏与可调系数的统计背景。** [PPI++: Efficient Prediction-Powered Inference](https://arxiv.org/abs/2311.01453)。本文使用控制变量思路解释系统接口；第 4.5 节有限总体、精确已知代理总和下的条件无偏性和方差式由本文抽样设定直接推导，不将 PPI++ 的渐近结果当作本原型小样本性能保证。
 

@@ -1,6 +1,6 @@
 # references/
 
-外部材料的本地副本。**我们自己写的东西不放这里**——对文献的判断和笔记在 [`docs/literature/`](../docs/literature/)。
+这里存放外部材料的本地副本和[文献元数据](refs.bib)。项目讨论见[讨论记录](../docs/discussions/README.md)。精读草稿需经人工审核后才能作为正式文献笔记。
 
 ## 目录
 

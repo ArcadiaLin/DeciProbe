@@ -4,7 +4,7 @@
 
 本文档将 DeciProbe 的**查询契约（Query Contract）**定义与主负载 [27 个谓词清单](workload-matrix.csv)（12 个外部来源、15 个 Filter、10 个普通两表 Join、2 个 Movie 自连接）之间的对应关系确立为主仓单一依据。核心研究目标不是“把 27 道题硬划进 6 个标签”，而是明确：**给定固定候选域与谓词，当用户切换查询契约（覆盖、名额、效用、质量线、风险与起始统计可见度）时，优化器如何在同一套物理接口下演化出差异化的物理执行计划。**
 
-关联文档：[实验工作负载设计](experimental-workloads.md) · [27 个谓词清单](workload-matrix.csv) · [覆盖与标注核查](workload-audit.md) · [优化器系统描述](../../paper/优化器系统描述.md) · [硬件成本曲面 v2](../experiments/calibration/hardware-cost-surface-v2.md)
+关联文档：[实验工作负载设计](experimental-workloads.md) · [27 个谓词清单](workload-matrix.csv) · [覆盖与标注核查](workload-audit.md) · [优化器系统描述](../../archive/method/优化器系统描述.md) · [硬件成本曲面 v2](../experiments/calibration/hardware-cost-surface-v2.md)
 
 ---
 

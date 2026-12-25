@@ -18,7 +18,7 @@
 3. **历史真实采集与实机数据全面一致**：在 Main1 1,416 个真实采集批次上 MAPE 由 `3.22%` 降至 **`2.97%`**；在 Main4 `collect-a` 39,992 个真实采集批次（实耗 257,407.70 卡秒）上总偏差由 `−2.84%` 收敛至 **`−1.99%`**，批级 MAPE 由 `4.04%` 降至 **`3.76%`**；在 Main3 `movie_negative` 实机 A800 对比中，实测 $W=32 \to 64$ 单请求耗时降幅为 **`5.54%`**，`v1` 误报为 **`59.72%`**，`v2` 预测为 **`6.80%`**。
 4. **对 Main4 Workload A 的直接影响**：`v1` 将短文本任务在 $W=32$ 的 0.8B 全扫基准（$1\times$ 预算）虚高了最高 **$2.38\times$**（`v2` 下中位下调 **`−21.3%`**，最短文本任务 `go_grief` / `go_gratitude` 下调 **`−58.0%`**），并赋予短文本任务 **`50%–61%`** 的虚假 $W=64$ 折扣；在 `v2` 下，这批任务的真实 $W=32 \to 64$ 折扣仅为 **`5%–7%`**。
 
-> **冻结纪律说明**：`hardware-cost-surface-v1` 及其校验和保持原样以支持 Main3 / Main4 历史结果复现；[system/hardware_cost.py](../../../system/hardware_cost.py) 及现有冻结协议配置均未静默切换默认路径。`hardware-cost-surface-v2` 与 `HardwareCostSurface.load()` 完全接口兼容，可在明确立项后接入后续重放与实机实验。
+> **冻结纪律说明**：`hardware-cost-surface-v1` 及其校验和保持原样以支持 Main3 / Main4 历史结果复现；[system/hardware_cost.py](../../../system/physical/hardware_cost.py) 及现有冻结协议配置均未静默切换默认路径。`hardware-cost-surface-v2` 与 `HardwareCostSurface.load()` 完全接口兼容，可在明确立项后接入后续重放与实机实验。
 
 ---
 

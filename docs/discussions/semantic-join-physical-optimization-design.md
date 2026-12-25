@@ -1,14 +1,16 @@
 # 语义查询优化：物理算子、执行计划与效用—成本模型
 
+> [归档说明](../../archive/README.md)　早期代码与命令以归档版本为准。本地输入及原始运行文件未随报告发布。
+
 > 更新：2026-11-30。状态：研究探索，包含推导、工作假设和初步观测，不是经过正式评测的系统方案。
 >
-> **当前目标**：围绕用户提出的三个维度建立研究原型：物理算子空间、物理计划空间，以及概率效用与执行成本模型。在相同逻辑语义任务和资源条件下，最大化由不同错误代价定义的最终查询结果期望效用。各模型与 Primitive 的比较服务于这个目标，暂不追求覆盖所有任务的完整查询系统。最新的传统数据库—语义查询对应框架见[三维查询优化框架](../designs/three-dimensional-semantic-query-optimization.md)。
+> **当前目标**：围绕用户提出的三个维度建立研究原型：物理算子空间、物理计划空间，以及概率效用与执行成本模型。在相同逻辑语义任务和资源条件下，最大化由不同错误代价定义的最终查询结果期望效用。各模型与 Primitive 的比较服务于这个目标，暂不追求覆盖所有任务的完整查询系统。最新的传统数据库—语义查询对应框架见[三维查询优化框架](../../archive/method/three-dimensional-semantic-query-optimization.md)。
 >
-> 第一轮主要研究了输入打包。它只覆盖了上述问题的一个成本机制，其推导与实验完整保留在 [E03 归档](../../experiments/e03-physical-cost/FRAMEWORK_NOTES.md)。本文以用户随后明确的语义问题为主线。
+> 第一轮主要研究了输入打包。它只覆盖了上述问题的一个成本机制，其推导与实验完整保留在 [E03 归档](../experiments/history/e03-physical-cost/FRAMEWORK_NOTES.md)。本文以用户随后明确的语义问题为主线。
 
 阅读路线：先读第 0 节的研究框架，再按问题阅读证据。第 1–9 节讨论原语提供的信息、Prompt 结构、置信决策与复用条件；第 10–13 节推导组合、风险状态和 DP/卷积的成立条件；第 14–15 节用 E05 检验其中的受限模型；第 17 节记录 E06 的词汇特征、分桶和执行收益。14.4 的语义因子例子说明“先获得可复用事实，再组合关系”怎样成为一个具体算法出发点。
 
-> **文献对照（2026-11-30）**：以下标有“文献对照”的引用块依据 [Abacus](https://www.vldb.org/pvldb/vol19/p1060-russo.pdf) 与 [CostAccuracy v2](https://arxiv.org/html/2610.08089v2)，分别注明已覆盖的方法、成立条件及待验证问题；不修改本文既有探索的配置或结果。完整核查见 [Abacus 精读](../../references/papers/2026-Abacus/analysis.md)和 [CostAccuracy 精读](../../references/papers/2026-CostAccuracy/analysis.md)。其中 CostAccuracy 的证据包括形式化推导与合成仿真，不能视为真实 DM 上的实验验证。
+> **文献对照（2026-11-30）**：以下标有“文献对照”的引用块依据 [Abacus](https://www.vldb.org/pvldb/vol19/p1060-russo.pdf) 与 [CostAccuracy v2](https://arxiv.org/html/2610.08089v2)，分别注明已覆盖的方法、成立条件及待验证问题；不修改本文既有探索的配置或结果。完整核查见 [Abacus 精读](../../references/README.md)和 [CostAccuracy 精读](../../references/README.md)。其中 CostAccuracy 的证据包括形式化推导与合成仿真，不能视为真实 DM 上的实验验证。
 
 ## 0. 当前研究设计：三个维度，共同决定执行策略
 
@@ -100,7 +102,7 @@ $$
 \qquad \mathcal C(\pi)\le B.
 $$
 
-$\Pi_{\mathrm{adm}}$ 约束输入输出契约和转换条件，B 是声明的期望资源预算。概率模型应保留计算效用所需的边缘、联合与条件信息；同一证据下，错误代价变化影响动作选择，不直接改写真实状态的概率。具体结构见[新框架第 2.3 节](../designs/three-dimensional-semantic-query-optimization.md#23-第三维概率效用与执行成本)。
+$\Pi_{\mathrm{adm}}$ 约束输入输出契约和转换条件，B 是声明的期望资源预算。概率模型应保留计算效用所需的边缘、联合与条件信息；同一证据下，错误代价变化影响动作选择，不直接改写真实状态的概率。具体结构见[新框架第 2.3 节](../../archive/method/three-dimensional-semantic-query-optimization.md#23-第三维概率效用与执行成本)。
 
 资源消耗也可以在统一价值单位下计入净效用：
 
@@ -240,7 +242,7 @@ $\Vert$ 表示包含固定分隔符的序列连接。角色边界、换行、特
 
 这反映物理顺序，不假定所有模型使用相同的特殊 Token。A 中预先放入的 `<answer>` 属于输入；让模型生成相同字符串则属于输出。开启 thinking 后生成的推理也要计入轨迹；只在 Prompt 中写“简短回答”不能替代模型模板和解码设置。关闭 thinking 也不自动确保标签格式，E04 的 576 次短输出截断就是已有反例。
 
-已有 [E04 单标签读出](../../experiments/e04-semantic-capabilities/label_head.py)直接构造了下面这段序列。括号中的 system/user 内容在实际请求中展开，特殊标记和换行由代码写入；具体 Token IDs 由冻结的 tokenizer 决定：
+已有 E04 单标签读出（`experiments/e04-semantic-capabilities/label_head.py`）直接构造了下面这段序列。括号中的 system/user 内容在实际请求中展开，特殊标记和换行由代码写入；具体 Token IDs 由冻结的 tokenizer 决定：
 
 ```text
 <|im_start|>system\n{system}<|im_end|>\n
@@ -262,7 +264,7 @@ TRUE 或 FALSE                       ← 本实验只生成一个标签 Token
 | E04 aligned noul | `input`：Condition → 字段；每个问题的 `instructions`：角色/证据规则 → 判断要求；`criteria`：真事件、假事件 | noul 分数、usage |
 | E05 共享输入多问题 | `input`：同一对左右字段；各问题 `instructions`：规则 → 各自 Condition → 判断要求；`criteria`：对应事件 | 各问题分数、usage |
 
-这些对应关系可从 [E2 Prompt](../../experiments/e02-semceb-oracle/src/prompts.py)、[E04 请求构造](../../experiments/e04-semantic-capabilities/decision.py)和 [E05 共享输入](../../experiments/e05-plan-structure/live.py)核查。Decision 的 JSON 请求字段顺序不等于服务内部 Token 顺序；内部 tokenizer、模板、分支及共享计算未公开到可复现程度时，只记录请求模块和服务返回的 Token 用量，不伪造一条等价的 chat 序列。表中的“分数结果”也不应按响应 JSON 的字符数当作模型生成 Token 计费。
+这些对应关系可从 E2 Prompt（`experiments/e02-semceb-oracle/src/prompts.py`）、E04 请求构造（`experiments/e04-semantic-capabilities/decision.py`）和 E05 共享输入（`experiments/e05-plan-structure/live.py`）核查。Decision 的 JSON 请求字段顺序不等于服务内部 Token 顺序；内部 tokenizer、模板、分支及共享计算未公开到可复现程度时，只记录请求模块和服务返回的 Token 用量，不伪造一条等价的 chat 序列。表中的“分数结果”也不应按响应 JSON 的字符数当作模型生成 Token 计费。
 
 ### 2.5 可组合的 Token 账本：内容、位置与复用分别记录
 
@@ -681,7 +683,7 @@ $$
 
 ## 11. 多谓词、多表：先确定“合取”组合了哪些变量
 
-本节及以后是用户指定 DP、DPconv 与 Setwise 后的第二轮探索。以下状态方程是我们的受限模型；论文结论和新观测另行注明。新代码在 [E05](../../experiments/e05-plan-structure/PROTOCOL.md)，没有改变 E03/E04 的基线。
+本节及以后是用户指定 DP、DPconv 与 Setwise 后的第二轮探索。以下状态方程是我们的受限模型；论文结论和新观测另行注明。新代码在 [E05](../experiments/history/e05-plan-structure/PROTOCOL.md)，没有改变 E03/E04 的基线。
 
 先看三个外表相似、代价却不同的式子：
 
@@ -902,33 +904,33 @@ $$
 
 ## 16. 证据、复现与当前边界
 
-工程与完整命令：[语义能力实验 README](../../experiments/e04-semantic-capabilities/README.md)。主要本地产物是 [主分析](../../runs/semantic-capabilities/v1/analysis.json)、[后续分析](../../runs/semantic-capabilities/v1/followups.json)、[成本与编排重放](../../runs/semantic-capabilities/v1/synthesis.json)、[标尺验证](../../runs/semantic-capabilities/v1/ordering/analysis.json)。原始请求响应、依赖锁、输入哈希、模型及容器信息均保留。
+工程与完整命令：[语义能力实验 README](../experiments/history/e04-semantic-capabilities/README.md)。主要本地产物是 主分析（`runs/semantic-capabilities/v1/analysis.json`）、后续分析（`runs/semantic-capabilities/v1/followups.json`）、成本与编排重放（`runs/semantic-capabilities/v1/synthesis.json`）、标尺验证（`runs/semantic-capabilities/v1/ordering/analysis.json`）。原始请求响应、依赖锁、输入哈希、模型及容器信息均保留。
 
-追加证据：[三组新记录验证](../../runs/semantic-capabilities/v1/ordering-more/analysis.json)、[可排序结构检查](../../runs/semantic-capabilities/v1/ordering-structure.json)。后者列出具体记录身份和反例，便于人工复核；缺失标签没有参与制造反例。
+追加证据：三组新记录验证（`runs/semantic-capabilities/v1/ordering-more/analysis.json`）、可排序结构检查（`runs/semantic-capabilities/v1/ordering-structure.json`）。后者列出具体记录身份和反例，便于人工复核；缺失标签没有参与制造反例。
 
-更强物理基线：[候选筛选的共享规则 noul](../../runs/semantic-capabilities/v1/decision-fanout-control/analysis.json)、[排序连接的共享左侧 noul](../../runs/semantic-capabilities/v1/decision-ordering-fanout/analysis.json)。
+更强物理基线：候选筛选的共享规则 noul（`runs/semantic-capabilities/v1/decision-fanout-control/analysis.json`）、排序连接的共享左侧 noul（`runs/semantic-capabilities/v1/decision-ordering-fanout/analysis.json`）。
 
-E04 共 **3,627 次 HTTP 尝试**，另有本地 reranker 两种 instruction 下的 1,152 项评分。两次连接失败保留记录并显式补测；576 个格式截断的短输出没有当作有效判断。DM 已知输入用量按公开付费标价情境约 **0.14781 美元**，实际账户支付和本地 GPU 美元成本未知。GPU 1 上本实验的模型实例已停止，日志及部署信息已保存。[产物核对](../../runs/semantic-capabilities/v1/audit.json)记录请求完整性、源码版本和本地链接检查。
+E04 共 **3,627 次 HTTP 尝试**，另有本地 reranker 两种 instruction 下的 1,152 项评分。两次连接失败保留记录并显式补测；576 个格式截断的短输出没有当作有效判断。DM 已知输入用量按公开付费标价情境约 **0.14781 美元**，实际账户支付和本地 GPU 美元成本未知。GPU 1 上本实验的模型实例已停止，日志及部署信息已保存。产物核对（`runs/semantic-capabilities/v1/audit.json`）记录请求完整性、源码版本和本地链接检查。
 
 本轮是探索性研究：部分后续假设来自第一轮观测；不是所有比较都使用全新留出数据。主验证留出谓词但共享复用记录，标尺验证则固定谓词并留出记录，二者含义不同。Q30、Q87 的均匀切片没有阳性，不能评估召回率；同源 Qwen 标签也可能有系统偏差。任何后续正式实验都需要重新确认任务族、划分、质量要求、基线和预算。
 
-E05 的 [代码与复现说明](../../experiments/e05-plan-structure/README.md) 对应第 11–15 节。主要证据：[合取实测](../../runs/plan-structure/v1/conjunction/analysis.json)、[计划与卷积重放](../../runs/plan-structure/v1/offline/analysis.json)、[候选成本敏感性](../../runs/plan-structure/v1/tradeoff/analysis.json)、[物化后因子计划](../../runs/plan-structure/v1/factor-planning/analysis.json)、[判断粒度](../../runs/plan-structure/v1/selection/analysis.json)。原文按固定 arXiv 版本核对；没有修改已有精读结论，也没有将本轮推导归为论文贡献。
+E05 的 [代码与复现说明](../experiments/history/e05-plan-structure/README.md) 对应第 11–15 节。主要证据：合取实测（`runs/plan-structure/v1/conjunction/analysis.json`）、计划与卷积重放（`runs/plan-structure/v1/offline/analysis.json`）、候选成本敏感性（`runs/plan-structure/v1/tradeoff/analysis.json`）、物化后因子计划（`runs/plan-structure/v1/factor-planning/analysis.json`）、判断粒度（`runs/plan-structure/v1/selection/analysis.json`）。原文按固定 arXiv 版本核对；没有修改已有精读结论，也没有将本轮推导归为论文贡献。
 
-E05 共 450 个逻辑请求、**455 次 HTTP 尝试**；5 次连接失败保留并显式恢复，没有遗失意图或未完成请求。已知输入共 227,009 Token，按 E04 已记录的每百万输入 0.10 美元情境约 **0.02270 美元**，不是实际账单或新确认的实时价格。六项算法测试通过；[最终核对](../../runs/plan-structure/v1/audit.json)记录源码版本、输入/响应哈希与本地链接。没有占用既有 GPU 标注服务。
+E05 共 450 个逻辑请求、**455 次 HTTP 尝试**；5 次连接失败保留并显式恢复，没有遗失意图或未完成请求。已知输入共 227,009 Token，按 E04 已记录的每百万输入 0.10 美元情境约 **0.02270 美元**，不是实际账单或新确认的实时价格。六项算法测试通过；最终核对（`runs/plan-structure/v1/audit.json`）记录源码版本、输入/响应哈希与本地链接。没有占用既有 GPU 标注服务。
 
 现在值得继续验证的原型结构是：**用带有效域的信息性质表达语义因子；按需判断、部分物化、全量物化作为不同建设动作；稳定关系上的自然连接与计划 DP 负责组合；经验证的条件风险负责约束允许使用的代理。** 本轮实现了这些机制中的受限部分，尚未证明联合规划的全局最优性或真实置信度保证。下一项关键证据应是：不免费读取全标签、计入 profiling/建设成本之后，什么工作负载使信息复用仍然有净收益。
 
 ## 17. 实际检验词汇分层：排序、计数和完成执行是三个目标
 
-用户随后要求直接在完整 Qwen3.8-27B 重标语料上试词汇方法，E06 因而覆盖了 49 道 Filter、226,365 个标签。它扩展到主体锚词、词干、字符 n-gram、短语共现、否定方向、属性解析、少标签分类、相关反馈、主动采样、同字段 embedding、分层/重要性/残差估计及渐进式路由。[完整结果与复现](../../experiments/e06-lexical-strata/RESULTS.md)
+用户随后要求直接在完整 Qwen3.8-27B 重标语料上试词汇方法，E06 因而覆盖了 49 道 Filter、226,365 个标签。它扩展到主体锚词、词干、字符 n-gram、短语共现、否定方向、属性解析、少标签分类、相关反馈、主动采样、同字段 embedding、分层/重要性/残差估计及渐进式路由。[完整结果与复现](../experiments/history/e06-lexical-strata/RESULTS.md)
 
 首先，旧 SemStats 计划换用新真值后，Q000 的 79 条候选只覆盖 231 条阳性中的 71 条；Q058 则把唯一阳性放在候选范围之外。即使样本 judge 完全正确，前置候选域仍会遗漏答案。它支持以完整域的高低优先区域代替未经验证的确定剪枝。
 
 词汇信号并不弱，但方向取决于谓词：Q002“未提尺寸”的阳性全在尺寸主体词零分区，反向排序很有效；Q028 的胶水与木材共现有帮助；Q049“详述优缺点”的长度信号很强；Q034 的标题—正文矛盾则没有被当前词汇、简单情感与少标签方法可靠解决。零分不等于无关，主体相关不等于满足全部约束。
 
-在 40 道具有双类别记录组留出样本的查询上，原 BM25、主体 BM25、字符 TF-IDF、方向修正、32 标签约束增强 LR 的宏平均 AUC 分别为 0.614、0.666、0.691、0.748、0.815。后续方法是受前轮结果启发的探索，沿用留出集；没有将其称为新独立验证。人工锚词与规则工程也不是免费自动能力。[逐题指标](../../runs/lexical-strata/v1/per_query_metrics.csv)
+在 40 道具有双类别记录组留出样本的查询上，原 BM25、主体 BM25、字符 TF-IDF、方向修正、32 标签约束增强 LR 的宏平均 AUC 分别为 0.614、0.666、0.691、0.748、0.815。后续方法是受前轮结果启发的探索，沿用留出集；没有将其称为新独立验证。人工锚词与规则工程也不是免费自动能力。逐题指标（`runs/lexical-strata/v1/per_query_metrics.csv`）
 
-![不同谓词上的召回—候选保留分布](../../runs/lexical-strata/v1/figures/recall_curves.png)
+![不同谓词上的召回—候选保留分布](../experiments/history/e06-lexical-strata/figures/recall_curves.png)
 
 这里曲线描述完整数据上的经验分布，不能用看完真值的截点承诺未来召回。高选择率题还有简单下界：若只淘汰再复核，选择率 p、召回 r 要求至少保留 rp 的人口；对这类题，廉价接受可能比候选缩减更重要。
 
@@ -938,4 +940,4 @@ E05 共 450 个逻辑请求、**455 次 HTTP 尝试**；5 次连接失败保留�
 
 > **文献对照｜与提前停止仿真的对应及差异**：[CostAccuracy v2](https://arxiv.org/html/2610.08089v2) §8.2、E5/E6 用剩余输出贡献上界停止评分，贡献降序和有效摘要在重尾 fan-out 下有益；随机顺序、随机块布局收益很弱。它支持“顺序＋界＋分布共同决定节省”的机制解释，没有推翻 E06 的负结果：E06 的统计区间、数据和控制目标不同，不能直接移植其跳过比例。聚类摘要还需计建设费；后续比较宜固定目标和动作，分别隔离排序质量、界的松紧与审计成本。
 
-因此，当前可落地的起点是：[完整域分层采样接口](../../experiments/e06-lexical-strata/semstats_adapter.py)，与上游 SemStats 加权外推兼容；以及按谓词能力选择词汇、属性、证据量等信号。自动分桶/合桶、质量证据的取得和执行动作仍需联合研究。具体案例、源码版本、请求、成本与实际违例均见 [E06 审计](../../runs/lexical-strata/v1/audit.json)。
+因此，当前可落地的起点是：完整域分层采样接口（`experiments/e06-lexical-strata/semstats_adapter.py`），与上游 SemStats 加权外推兼容；以及按谓词能力选择词汇、属性、证据量等信号。自动分桶/合桶、质量证据的取得和执行动作仍需联合研究。具体案例、源码版本、请求、成本与实际违例均见 E06 审计（`runs/lexical-strata/v1/audit.json`）。

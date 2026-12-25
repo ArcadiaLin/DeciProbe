@@ -1,5 +1,7 @@
 # Main4 论文证据记录 · 均衡主表阶段
 
+> [归档说明](../../../archive/README.md)　早期代码与命令以归档版本为准。
+
 > 本文保留 2026-12-22 的主表分析和当时的实验进度。次日完成的[最终报告](final-report.md)补齐了自适应批量逐项基线 B、消融和制度专题。全额查询下，默认方案相对原主对照 A 的平均参考效用差为 +0.06091，相对 B 为 −0.03538。论文引用请以[最终汇总](README.md)为准。
 
 2026-12-22 · Workload A · 均衡效用 $U_{\mathrm{bal}}$ · 默认 DeciProbe · 冻结观测库上的 CPU 回放
@@ -33,7 +35,7 @@
 
 **主方案开启校准。** `main_optimizer` 从 `cal` 建立的冻结 Platt 映射出发。`calibration=true` 且 `reuse_exec_pairs=true`。同一桶、同一低档至少有 4 个已付费的低档与 9B 逐项配对，且冻结分数覆盖无名额压力下录取线的两侧，才做查询内局部 MAP 更新。零调优预算禁止另买锚点，仍允许复用执行证据。配对由策略选择，不能据此假设样本无偏。
 
-其余默认机制包括单桶、BM25 或关键词重叠分区，自适应初扫档位、方向、S1/S2 分组（组长 4 或 8）、升级、级联、名额影子价格 μ、逐波重估与尾波护栏。结构试探在执行预算内计费，`probe_alpha=0.05`。主表未启用付费 BGE 视图或扩展消融开关。详见[冻结协议](../../../experiments/main4/configs/protocol.yaml)、[策略矩阵](../../../experiments/main4/configs/arms.yaml)和[实现说明](../../../system/v2/README.md)。
+其余默认机制包括单桶、BM25 或关键词重叠分区，自适应初扫档位、方向、S1/S2 分组（组长 4 或 8）、升级、级联、名额影子价格 μ、逐波重估与尾波护栏。结构试探在执行预算内计费，`probe_alpha=0.05`。主表未启用付费 BGE 视图或扩展消融开关。详见[冻结协议](../../../experiments/workloads/protocol.yaml)、策略矩阵（`experiments/main4/configs/arms.yaml`）和[实现说明](../../../archive/method/README.md)。
 
 ### 2.2 15 个策略如何构成主表
 
@@ -230,7 +232,7 @@ SemBench Movie 的指定查询另看外部 F1。Q5（同向，K=10）六档均�
 
 `test` 中默认方案 7 条轨迹共 42 项，三波后冻结 11 条轨迹共 61 项。18 条中 14 条以 `unaffordable_obligations` 停止，4 条以 `no_affordable_action` 停止。预算不够时，未获直接判决支持的见证不能直接返回。全部轨迹按实际冻结结果计分。独立审计检查账本和结果一致性，核验是否全部完成是单独报告的执行结果。
 
-默认方案记录 22,320 项核验义务和 22,277 次专门核验。扣除 42 项未履约后，余下 1 项在 `bank_intent` 全额 0.60×、种子 20261215、第 85 波，由同波独立付费的 9B 直接升级判决覆盖。此例的返回依据是直接证据。参见[审计实现](../../../system/v2/audit.py)。
+默认方案记录 22,320 项核验义务和 22,277 次专门核验。扣除 42 项未履约后，余下 1 项在 `bank_intent` 全额 0.60×、种子 20261215、第 85 波，由同波独立付费的 9B 直接升级判决覆盖。此例的返回依据是直接证据。参见审计实现（`system/v2/audit.py`）。
 
 ## 8. 复核路径与实验边界
 
@@ -250,7 +252,7 @@ SemBench Movie 的指定查询另看外部 F1。Q5（同向，K=10）六档均�
 
 ### 8.2 从论文数字回查轨迹
 
-仓库内的实现入口为[数据构建](../../../experiments/main4/dataset-construction/build_workload_a.py)、[采集](../../../experiments/main4/collect.py)、[回放](../../../experiments/main4/replay.py)、[离线评价](../../../eval/v2_eval.py)、[配对汇总](../../../experiments/main4/analyze.py)、[重采样与校正](../../../eval/stats.py)、[主表](../../../experiments/main4/primary_report.py)、[成本](../../../experiments/main4/cost_diagnostics.py)、[选档](../../../experiments/main4/tier_usage.py)和[约简](../../../experiments/main4/group_usage.py)。
+仓库内的实现入口为[数据构建](../../../experiments/workloads/build_workload_a.py)、采集（`experiments/main4/collect.py`）、回放（`experiments/main4/replay.py`）、离线评价（`eval/v2_eval.py`）、配对汇总（`experiments/main4/analyze.py`）、[重采样与校正](../../../eval/stats.py)、主表（`experiments/main4/primary_report.py`）、成本（`experiments/main4/cost_diagnostics.py`）、选档（`experiments/main4/tier_usage.py`）和约简（`experiments/main4/group_usage.py`）。
 
 下列路径均为本地实验产物，`runs/` 不随 Git 分发。从仓库根目录开始，取 `R=runs/main4/replay-a-v2`，`D=$R/analysis/U_bal`。
 
