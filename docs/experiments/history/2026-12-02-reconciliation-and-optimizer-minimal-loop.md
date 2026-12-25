@@ -37,7 +37,7 @@
 
 ### 2.1 A1：产物盘点与哈希核验总表
 
-**【观测事实】** 本机（原始实验主机）完整保留了全部本地产物；评审文档指出“本机无 `scratch/`、`runs/`”是因为评审代理运行于远端克隆副本。但存在一处重要路径口径差异：各算子文档写明的相对路径 `scratch/opNN_explore/...` 实际位于本机会话制品目录 `/home/lzx/.gemini/antigravity-cli/brain/14251544-d680-4808-9c7b-86bd3f34c4a2/scratch/`，仓库根目录下并无 `scratch/` 目录。
+**【观测事实】** 本机（原始实验主机）完整保留了全部本地产物；评审文档指出“本机无 `scratch/`、`runs/`”是因为评审代理运行于远端克隆副本。但存在一处重要路径口径差异：各算子文档写明的相对路径 `scratch/opNN_explore/...` 实际位于本机会话制品目录 `<原会话目录>/scratch/`，仓库根目录下并无 `scratch/` 目录。
 
 | 产物类别 | 路径 / 范围 | 存在状态 | 哈希核验结果 | 说明与缺口 |
 |---|---|---|---|---|
@@ -327,16 +327,16 @@
 
 ```bash
 # 1. 运行 E09 单元测试（7 项：D-only 隔离、SHA-256 校验、分解效用恒等式、LCB 单调性与确定性、探针记账与预算可行性）
-/home/lzx/projs/textual-view/experiments/e07-operator-zoo/.venv/bin/python \
-  -m unittest discover -s /home/lzx/projs/textual-view/experiments/e09-optimizer-minimal-loop -p "test_*.py" -v
+experiments/e07-operator-zoo/.venv/bin/python \
+  -m unittest discover -s experiments/e09-optimizer-minimal-loop -p "test_*.py" -v
 
 # 2. 运行 E09 离线重放最小闭环（协议 1 + 协议 2 + B3a + B3b + B4 校准迁移，耗时 ~29s，seed=20261202）
-/home/lzx/projs/textual-view/experiments/e07-operator-zoo/.venv/bin/python \
-  /home/lzx/projs/textual-view/experiments/e09-optimizer-minimal-loop/run_e09.py
+experiments/e07-operator-zoo/.venv/bin/python \
+  experiments/e09-optimizer-minimal-loop/run_e09.py
 
 # 3. 生成 C3 人工标签校验盲标抽样清单（纯 D_cal 269 条，seed=20261202）
-/home/lzx/projs/textual-view/experiments/e07-operator-zoo/.venv/bin/python \
-  /home/lzx/projs/textual-view/experiments/e09-optimizer-minimal-loop/build_c3_human_audit_sample.py
+experiments/e07-operator-zoo/.venv/bin/python \
+  experiments/e09-optimizer-minimal-loop/build_c3_human_audit_sample.py
 ```
 
 ### 7.2 关键代码、配置与产物哈希清单

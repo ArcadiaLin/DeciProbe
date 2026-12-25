@@ -4,7 +4,7 @@
 
 日期：2026-11-20。
 
-性质：围绕 Setwise Decision Model 重排序实验（experiments/setwise-decision-rerank/（`docs/experiments/file:/home/lzx/projs/textual-view/experiments/setwise-decision-rerank`））开展的受控单题探测与机理讨论笔记。记录在 STaRK-Prime 生物医学知识库检索任务上，针对 `Google Gemini Decision 1`（`gemini-decision-1`）在 `Choice` 模式下的同序确定性、`criteria` 与 `tagged` 两种模式的底层序列化差异、键名（Key）字典序重排与语义提示注入效应，以及在 `instructions` 中显式声明“随机顺序排列”对抑制位置偏置和帮助正确答案胜出的实证效果。
+性质：围绕 Setwise Decision Model 重排序实验（`experiments/setwise-decision-rerank/`）开展的受控单题探测与机理讨论笔记。记录在 STaRK-Prime 生物医学知识库检索任务上，针对 `Google Gemini Decision 1`（`gemini-decision-1`）在 `Choice` 模式下的同序确定性、`criteria` 与 `tagged` 两种模式的底层序列化差异、键名（Key）字典序重排与语义提示注入效应，以及在 `instructions` 中显式声明“随机顺序排列”对抑制位置偏置和帮助正确答案胜出的实证效果。
 
 ---
 
@@ -12,7 +12,7 @@
 
 ### 1.1 既有评测中的选项顺序设定
 
-在此前完成的 CLERC 法律检索（Top-30 候选，`docs/experiments/file:/home/lzx/projs/textual-view/experiments/setwise-decision-rerank/notebooks/setwise_decision_rerank.ipynb`）与 STaRK-Prime 生物医学检索（Top-20 候选，115 道命中题，`docs/experiments/file:/home/lzx/projs/textual-view/experiments/setwise-decision-rerank/notebooks/stark_prime_setwise_rerank.ipynb`）两轮重排序实验中，所有方法接收的候选列表 `cids` 均固定为 **BM25 初始检索得分从高到低的顺序（Rank 1 → Rank 20/30）**（见 `docs/experiments/file:/home/lzx/projs/textual-view/experiments/setwise-decision-rerank/rerank_lib.py` 与 `docs/experiments/file:/home/lzx/projs/textual-view/experiments/setwise-decision-rerank/stark_rerank_lib.py`）：
+在此前完成的 CLERC 法律检索（Top-30 候选，`experiments/setwise-decision-rerank/notebooks/setwise_decision_rerank.ipynb`）与 STaRK-Prime 生物医学检索（Top-20 候选，115 道命中题，`experiments/setwise-decision-rerank/notebooks/stark_prime_setwise_rerank.ipynb`）两轮重排序实验中，所有方法接收的候选列表 `cids` 均固定为 **BM25 初始检索得分从高到低的顺序（Rank 1 → Rank 20/30）**（见 `experiments/setwise-decision-rerank/rerank_lib.py` 与 `experiments/setwise-decision-rerank/stark_rerank_lib.py`）：
 
 1. **Pointwise (`Noul`)**：每个候选在独立请求或独立 question 分支中打分，理论上对候选输入顺序严格不敏感（仅在得分完全相同时以 `cids.index(c)` 打破平局）。
 2. **One-shot Setwise (`Choice-20` / `Choice-30`)**：将 20 或 30 个候选放入同一个 `choice` 问题中一次性输出归一化概率分布。
@@ -21,7 +21,7 @@
 ### 1.2 三类 Decision Model 对选项顺序敏感的潜在机理
 
 - **`AnyJev (Tacit-9B)`**：将 `criteria` 中的选项按顺序映射为字母标签 `(A), (B), (C), ...` 并读取末尾 token 在 `A..Z` 词表上的 logits。若模型对靠前位置或特定字母标签存在先验偏好（Primacy / Label Bias），固定按 BM25 顺序输入会将位置偏置与 BM25 头部候选本身较高的相关性混杂。
-- **`Kev-9B`**：基于 `Qwen3.5-9B-Base`（含 Gated DeltaNet 线性注意力层的混合架构），各 `<opt> ... </opt>` 片段在序列中按因果顺序编码（kev/model.py（`docs/experiments/file:/home/lzx/projs/textual-view/references/repos/kev/kev/model.py`）），后出现的选项在编码其 `</opt>` 向量时能看到前面的选项。其官方服务端 kev/serve.py（`docs/experiments/file:/home/lzx/projs/textual-view/references/repos/kev/kev/serve.py`） 专门提供了 `/v1/systemone/permute` 接口来评测 `Choice` 在多次随机顺序下的 `argmax_stable` 与概率极差 `spread`。
+- **`Kev-9B`**：基于 `Qwen3.5-9B-Base`（含 Gated DeltaNet 线性注意力层的混合架构），各 `<opt> ... </opt>` 片段在序列中按因果顺序编码（kev/model.py（`references/repos/kev/kev/model.py`）），后出现的选项在编码其 `</opt>` 向量时能看到前面的选项。其官方服务端 kev/serve.py（`references/repos/kev/kev/serve.py`） 专门提供了 `/v1/systemone/permute` 接口来评测 `Choice` 在多次随机顺序下的 `argmax_stable` 与概率极差 `spread`。
 - **`Google Gemini Decision 1`**：黑盒 API（`POST https://generativelanguage.googleapis.com/v1beta/decisions`），在 STaRK-Prime 115 题的 `One-shot Setwise Choice-20 (criteria)` 上取得了 `68.7%` 的 Hit@1。我们需要通过受控实验弄清其内部对选项顺序与键名的真实处理方式。
 
 ### 1.3 本次受控探测的固定样本与五个核心问题
@@ -111,7 +111,7 @@
 > 此前我们在 STaRK-Prime 上用 `criteria` 模式评测 `Gemini Decision 1` 时，使用的是候选节点的真实 `node_id` 作为 Key。由于服务端按 `node_id` 的字符串字典序重排了选项，**模型在实际评测中看到的选项顺序与 BM25 的初始检索排名完全无关**（相当于自带了一次按 ID 字典序的伪随机打乱）。因此，此前 `One-shot Setwise Choice-20 (criteria)` 取得的 `68.7%` Hit@1 **完全没有依赖“BM25 第一名排在最前面”的位置先验红利**。
 
 > **工程缓存注意事项**：
-> 本地缓存类 `DiskCache.make_key`（`docs/experiments/file:/home/lzx/projs/textual-view/experiments/setwise-decision-rerank/rerank_lib.py`）在计算 SHA-256 时使用了 `json.dumps(..., sort_keys=True)`。若开启本地缓存，仅改变 Python `dict` 插入顺序的两次 `criteria` 请求在本地就会命中同一个缓存键。为确保严谨，本文记录的所有探测实验均设置 `cache=None`，每次请求均直接发往 Google 远端 API。
+> 本地缓存类 `DiskCache.make_key`（`experiments/setwise-decision-rerank/rerank_lib.py`）在计算 SHA-256 时使用了 `json.dumps(..., sort_keys=True)`。若开启本地缓存，仅改变 Python `dict` 插入顺序的两次 `criteria` 请求在本地就会命中同一个缓存键。为确保严谨，本文记录的所有探测实验均设置 `cache=None`，每次请求均直接发往 Google 远端 API。
 
 ---
 

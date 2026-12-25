@@ -10,7 +10,7 @@ Strictly **D-only** (`frozen_splits.json["dev_queries"]` & `D` entities) prototy
 ## Reproducible Commands (D-Only, Durable Paths)
 
 ```bash
-PY=/home/lzx/projs/textual-view/experiments/e07-operator-zoo/.venv/bin/python
+PY=experiments/e07-operator-zoo/.venv/bin/python
 
 # Unit tests (D-only & sealed-holdout guards, prompt invariants, paired variance, HT unbiasedness, cost regression)
 $PY -m unittest discover -s experiments/e10-prototype-v2 -p "test_*.py" -v

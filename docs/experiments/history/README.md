@@ -26,3 +26,5 @@
 - [集合重排](setwise-decision-rerank/REPORT.md)、[STaRK-Prime 试跑](stark-prime/README.md)保留检索旁支经验。六个原始 notebook 与独立环境锁见归档，未带入会话或凭据。
 - [Main1 执行记录](main1/README.md)、[Main2 阶段总结](2026-12-13-main2-mechanism-admission.md)、[Main2 操作说明](main2/README.md)、[V2 八题冒烟](v2-smoke/README.md)、[Main4 冻结配置说明](main4/configs/README.md)分别对应当时的程序和目的。
 - [早期研究讨论](../../discussions/README.md)解释一些假设的来源。执行器现状见[系统说明](../../../system/README.md)。
+
+为方便跨主机阅读，早期五篇材料里的原项目绝对目录改为相对归档根目录的路径，原会话目录使用占位符。历史脚本和独立环境以对应版本为准。旧路径和正文可通过[逐篇清单](../../../archive/evidence.csv)中的原始版本恢复。

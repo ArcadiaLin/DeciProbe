@@ -262,7 +262,7 @@
 ### 7.1 复现命令（纯 D 集，全耐久路径）
 
 ```bash
-PY=/home/lzx/projs/textual-view/experiments/e07-operator-zoo/.venv/bin/python
+PY=experiments/e07-operator-zoo/.venv/bin/python
 
 # 1. 单元测试（7 项：D-only/封存守卫、prompt_structure 顺序、HT 无偏、长度回归、配对缩方差、端到端确定性）
 $PY -m unittest discover -s experiments/e10-prototype-v2 -p "test_*.py" -v

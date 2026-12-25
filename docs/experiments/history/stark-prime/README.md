@@ -6,10 +6,10 @@ MCP 只提供 `search` 和 `read_document`；不使用 embedding，不提供图�
 
 ## 启动
 
-在本目录执行。独立 Python 3.11 环境及依赖版本由 `pyproject.toml` 和 `uv.lock` 固定。
+先从[恢复后的项目](../../../../archive/README.md)根目录切换到当时的实验目录。独立 Python 3.11 环境及依赖版本由 `pyproject.toml` 和 `uv.lock` 固定。
 
 ```bash
-cd /home/lzx/projs/textual-view/experiments/stark-prime
+cd experiments/stark-prime
 make setup
 make index  # 只需一次；已有索引时会拒绝覆盖
 make test
@@ -81,7 +81,7 @@ make resume RUN=../../runs/stark-prime/test-10pct
 保留 pi 默认 system prompt，附加指令只约束最终答案格式。只开放两个 MCP 工具。
 
 ```bash
-prime_config_dir=/home/lzx/projs/textual-view/experiments/stark-prime/config/pi
+prime_config_dir="$PWD/config/pi"
 mkdir -p /tmp/stark-prime
 prime_run_dir=$(mktemp -d /tmp/stark-prime/manual.XXXXXX)
 mkdir -p "$prime_run_dir/agent" "$prime_run_dir/work" "$prime_run_dir/sessions"
