@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<title>DeciProbe · 机制机会与统计精度</title>
+<style>
+:root{color-scheme:light;--ink:#192d3b;--soft:#5f707d;--paper:#f4f6f8;--green:#007b6d;--red:#af4031;--blue:#375d9b;--rule:#dce4e8;--wash:#e4f3ed}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:var(--paper);font:15px/1.65 system-ui,"Noto Sans CJK SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1220px;margin:auto;padding:36px 32px 64px}
+header{display:flex;align-items:end;justify-content:space-between;gap:20px;margin-bottom:22px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(25px,3vw,34px);font-weight:670;letter-spacing:-.035em;margin:5px 0}
+h2{font-size:21px;font-weight:650}
+h3{font-weight:620;font-size:16px}
+small,.quiet{color:var(--soft);font-size:13px}
+.label{font-weight:750;font-size:12px;letter-spacing:.12em;color:var(--green)}
+.tag{font-size:12px;border:1px solid #a9c9c1;background:#eef9f4;color:#246451;padding:5px 10px;border-radius:5px;white-space:nowrap}
+nav{display:flex;flex-wrap:wrap;border-bottom:1px solid #cbd7de;gap:8px}
+button,select{font:inherit;color:inherit;background:#fff;cursor:pointer}
+button{border:none}
+button:hover{color:var(--green)}
+nav button{padding:10px 16px;background:transparent;border-bottom:3px solid transparent;font-weight:540}
+nav [aria-selected=true]{color:var(--green);border-color:var(--green);font-weight:680}
+select{border:1px solid #c4d2d9;border-radius:6px;padding:7px 10px;max-width:100%}
+.controls{display:flex;flex-wrap:wrap;gap:10px 20px;margin:18px 0}
+label{display:flex;align-items:center;gap:8px;color:var(--soft);font-size:13px}
+label select{color:var(--ink);font-size:14px}
+section,.stat{background:#fff;border:1px solid var(--rule);border-radius:12px}
+section{padding:21px 24px;margin:14px 0}
+section>p{margin:6px 0 14px}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.stat{padding:16px 22px}
+.stat b{font-size:29px;display:block;font-weight:640;line-height:1.5;letter-spacing:-.03em}
+.stat strong{display:block;font-size:14px;font-weight:590}.stat small{display:block;margin-top:3px}
+div.table{overflow:auto;max-height:640px;padding-bottom:4px}
+table{border-spacing:0;text-align:right;white-space:nowrap;font-size:13px;width:100%}
+th{padding:10px 11px;background:#f1f5f7;position:sticky;top:0;z-index:1;font-weight:590;color:#415b6b}
+th:first-child,td:first-child{text-align:left}
+td{border-bottom:1px solid #edf0f3;padding:9px 11px}
+td:first-child{font-weight:550}
+td button{background:none;padding:0;text-align:left;font:inherit;color:#275783;text-decoration:underline;text-underline-offset:3px;text-decoration-color:#b3c7d5}
+tr:last-child td{border-bottom:0}
+tbody tr:hover{background:#f6f9f9}
+tr.here{background:var(--wash)}
+.pos{color:var(--green);font-weight:640}
+.neg{color:var(--red);font-weight:640}
+.note{background:#f1f6fa;border-radius:6px;padding:11px 14px;margin:12px 0 0;font-size:13px;color:#415b6b}
+.grid{display:grid;grid-template-columns:1.3fr 1fr;gap:25px;align-items:center}
+svg{width:100%;display:block;font:12px system-ui,sans-serif}
+svg circle{cursor:pointer;stroke:#fff;stroke-width:1.5}
+svg circle:hover,svg circle.active{stroke:var(--ink);stroke-width:2.4}
+.legend{display:flex;align-items:center;gap:16px;font-size:12px;color:var(--soft);flex-wrap:wrap;margin:5px 0}
+.dot{display:inline-block;width:.74em;height:.74em;border-radius:50%;background:var(--green);margin-right:6px}
+.info{background:#f5f8f9;border-radius:8px;padding:15px}
+.info h3{margin-bottom:9px;overflow-wrap:anywhere}
+.item{display:flex;gap:12px;justify-content:space-between;padding:6px 0;border-top:1px solid var(--rule);font-size:13px}
+.item>span:first-child{color:var(--soft);white-space:nowrap}
+.item b{text-align:right;overflow-wrap:anywhere;font-weight:570}
+.track{display:flex;align-items:center;gap:8px;min-width:134px}
+.track span{width:53px;display:inline-block}
+.track i{display:block;border-radius:3px;height:8px;background:var(--blue)}
+footer{border-top:1px solid var(--rule);padding:15px 0;color:var(--soft);font-size:12px}
+a{color:#2e6080;text-underline-offset:3px}
+@media(max-width:830px){main{padding:23px 14px}header{align-items:start;flex-direction:column;gap:10px}.grid{grid-template-columns:1fr;gap:10px}section{padding:16px 14px}.stats{gap:7px}.stat{padding:12px}.stat b{font-size:22px}.stat strong,.stat small{font-size:12px}nav{gap:1px}nav button{padding:8px;font-size:14px}.controls{gap:9px}label{flex-wrap:wrap}}
+@media(max-width:530px){.stats{grid-template-columns:1fr}.stat b{float:right;margin-left:6px}.stat small{display:block}div.table{max-height:520px}nav button{font-size:13px;padding:8px 6px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div><div class="label">DECIPROBE &nbsp; / &nbsp; V3 &nbsp; · &nbsp; 27 个谓词</div>
+<h1>机制有多少机会，能兑现多少</h1>
+<p class="quiet">已阅开发集 · 每条程序先取五种子均值 · A800 v2 曲面模拟 · 无新推理</p></div>
+<div class="tag">离线诊断 &nbsp; 2026-12-25</div>
+</header>
+<nav id="nav" aria-label="视图"></nav>
+<div id="controls" class="controls"></div>
+<div id="content" aria-live="polite"></div>
+<footer>契约主目标沿用 9B 参考。金标仅在结果冻结后评分。没有将不同效用单位相加。数据已内嵌。<br>
+同目录可查阅 <a href="README.md">结论</a>　<a href="theory.md">推导与假设</a>　<a href="replication.md">复现与列说明</a>。</footer>
+</main>
+<script>
+"use strict";
+const db=/*PAYLOAD*/;
+const $=id=>document.getElementById(id);
+const titles=["逐题选档","查询内换挡","完整计划","参考信息","覆盖与费用"];
+let page=0;
+const cfg={grades:"T0123",order:"both",weight:"task",mode:"bal",kind:"stripe_vs_singles",cell:"bal-30",task:"esci_exact",radius:"5",contrast:"entity__slots",cost:"direct",save:"50"};
+const modes={bal:"预算均衡",limit:"LIMIT K",transfer:"跨谓词迁移",cold:"冷启动"};
+const tiers=["0.8B","2B","4B","9B"];
+const pools={T0123:"全部四档",T012:"0.8B / 2B / 4B",T01:"0.8B / 2B",T02:"0.8B / 4B",T03:"0.8B / 9B",T13:"2B / 9B"};
+const cases={};for(const k of ["bal","hp","limit"]) for(const n of [15,30,60]) cases[k+"-"+n]=({bal:"均衡",hp:"高精",limit:"LIMIT K"})[k]+" · "+n+"%";
+const comparisons={selected__baseline:"统一选择 对 预选基线",entity__slots:"实体反馈 对 仅名额",group__direct:"允许分组 对 仅逐项",hybrid__entity_or_slots:"混合反馈 对 基础反馈",reuse__static:"复用更新 对 不更新",value__reuse:"允许购买 对 仅复用"};
+const num=(x,d=2)=>x==null?"—":Number(x).toLocaleString("zh-CN",{maximumFractionDigits:d,minimumFractionDigits:d});
+const pct=(x,d=1)=>x==null?"—":num(100*x,d)+"%";
+const s=x=>x==null?"—":'<span class="'+(x>1e-8?'pos':x<-1e-8?'neg':'')+'">'+(x>1e-8?'+':'')+num(x)+'</span>';
+const sum=(a,k)=>a.reduce((m,r)=>m+r[k],0);
+const med=a=>{let b=a.filter(x=>x!=null).sort((x,y)=>x-y);return b.length?(b[(b.length-1)>>1]+b[b.length>>1])/2:null};
+const count=(a,f)=>a.filter(f).length;
+const tbl=(names,rows)=>'<div class="table"><table><thead><tr>'+names.map(x=>'<th>'+x+'</th>').join("")+'</tr></thead><tbody>'+rows.map(x=>'<tr class="'+(x[0]===cfg.task?'here':'')+'">'+x.map(v=>'<td>'+v+'</td>').join("")+'</tr>').join("")+'</tbody></table></div>';
+const stats=rows=>'<div class="stats">'+rows.map(([n,v,d])=>'<div class="stat"><b>'+v+'</b><strong>'+n+'</strong><small>'+d+'</small></div>').join("")+'</div>';
+const note=t=>'<div class="note">'+t+'</div>';
+const info=(name,rows)=>'<div class="info"><h3>'+name+'</h3>'+rows.map(([k,v])=>'<div class="item"><span>'+k+'</span><b>'+v+'</b></div>').join("")+'</div>';
+const bars=(x,m)=>'<div class="track"><span>'+num(x)+'</span><i style="width:'+(Math.max(0,x)/m*89)+'px"></i></div>';
+function dropdown(k,name,opt) {
+ if(!(cfg[k] in opt))cfg[k]=Object.keys(opt)[0];
+ return '<label>'+name+'<select data-key="'+k+'">'+Object.entries(opt).map(([id,n])=>'<option value="'+id+'"'+(cfg[k]===id?' selected':'')+'>'+n+'</option>').join("")+'</select></label>'
+}
+
+function audit(){
+ const available=[...new Set(db.pairs.filter(r=>r.case===cfg.mode).map(r=>r.contrast))];
+ const opts=dropdown("mode","环境与契约",modes)+dropdown("contrast","对比程序",Object.fromEntries(available.map(k=>[k,comparisons[k]])));
+ const a=db.pairs.filter(r=>r.case===cfg.mode&&r.contrast===cfg.contrast).sort((r,q)=>q.d-r.d);
+ const pair=a.filter(r=>r.lower_k!=null);
+ const head=stats([["参考胜 / 平 / 负",[count(a,r=>r.d>0),count(a,r=>r.d===0),count(a,r=>r.d<0)].join(" / "),"左侧相对右侧"],["可构造双向间隔",pair.length+" / "+a.length,"两边至少达到观测差的绝对值"],["四次查询仍不足",count(pair,r=>r.lower_k>4)+" / "+pair.length,"条件最坏错选率要求 5%"]]);
+ const range=(a,b,f)=>a==null?"—":f(a)+" – "+f(b);
+ return [opts,head+'<section><h2>需要多少额外的 9B 参考判决</h2><p class="quiet">双方结果和已读参考位均免费给出。两侧新观测都受同一参考规律约束。下表差值按每查询效用，费用占比以该题总帽为分母。</p>'+
+ tbl(["谓词","预估差","参考差","金标差","未知键","样本区间¹","费用占比¹","任意非零差的充分数²"],a.map(r=>[r.task,s(r.pred_margin),s(r.difference),s(r.gold_diff),r.unknown,range(r.lower_k,r.upper_unique,t=>num(t,0)),range(r.lower_share,r.upper_share,t=>pct(t,2)),num(r.strict_upper_unique,0)]))+
+ note("¹ 事后令间隔等于实际差的绝对值，只区分至少有该间隔的正负两个方向。最少新增键数与卡秒均给必要下界和一项抽样方案的充分上界。无差或无法达到双侧间隔时留空。² 不预知差值，只要求识别任何非零方向。两者都限定在输出已知、未核验位可任意补全的检验中。当前契约没有额外赠送这笔预算。")+'</section>'];
+}
+function cost(){
+ const opts=dropdown("cost","覆盖",{direct:"逐项直接覆盖",logical:"逻辑全覆盖"})+dropdown("save","逐项覆盖目标费用",{90:"9B 的 90%",70:"9B 的 70%",50:"9B 的 50%"});
+ const a=db.cost.slice().sort((x,y)=>x.task.localeCompare(y.task));
+ const q=r=>db.qual.find(t=>t.task===r.task&&t.case===cfg.cost);
+ const j=r=>db.joint.find(t=>t.task===r.task);
+ const room=r=>r[cfg.cost+"_room_vs_ref"];
+ const risk=r=>r["direct_residual_"+cfg.save];
+ const head=stats([["开发集实际达标",count(a,r=>q(r).pick_met)+" / 27","原契约的统一预选"],["最坏保证下省费上界",pct(med(a.map(room)),2),"相对 9B 扫描 · 中位数"],["逐项覆盖的剩余风险限额",num(med(a.map(risk)),4),"未核验项的平均损失 · 中位数"]]);
+ return [opts,head+'<section><h2>预算能容纳多少语义风险</h2><p class="quiet">前两列为原契约实绩，参考损失率上限 2%。省费上界针对无可信关联、所有相容规律都需期望达标的加强保证。逐项风险限额只随右侧目标费用变化。</p>'+
+ tbl(["谓词","预测损失率","实际损失率","9B 卡秒","省费上界","逐项风险限额","高精联合约束"],a.map(r=>[r.task,pct(q(r).pick_predicted/r.n,3),'<span class="'+(q(r).pick_met?'pos':'neg')+'">'+pct(q(r).pick_loss/r.n,3)+'</span>',num(r.full_ref_ns/1e9),pct(room(r),2),num(risk(r),4),j(r).infeasible?'<span class="neg">物理排除</span>':j(r).status==="selected"?"已发且过线":j(r).static_witness?"未决 · 有静态见证":"未决"]))+
+ note("高精联合约束是另一份契约，未与覆盖目标合并计分。物理排除使用已阅参考阳性与逐项最低报价，仅作离线证明。风险限额是必要条件，不能替代用户的损失偏好或分布保证。")+'</section>'];
+}
+document.addEventListener("click",e=>{
+ const el=e.target.closest("[data-page],[data-task]");
+ if(!el)return;
+ if(el.hasAttribute("data-page")){page=Number(el.dataset.page);if(page===3&&!db.pairs.some(r=>r.case===cfg.mode&&r.contrast===cfg.contrast))cfg.contrast="selected__baseline";}
+ else if(el.dataset.task)cfg.task=el.dataset.task;
+ draw();
+ if(el.dataset.task&&el.tagName==="BUTTON"&&$("content").getBoundingClientRect().top<0)$("content").scrollIntoView();
+});
+document.addEventListener("change",e=>{if(e.target.dataset.key){cfg[e.target.dataset.key]=e.target.value;draw()}});
+draw();
+
+function within(){
+ const opts=dropdown("kind","开放的能力",{stripe_vs_singles:"两档奇偶交替 vs 最佳单档",tiers_vs_08:"逐题选单档 vs 0.8B"})+dropdown("cell","契约与预算",cases);
+ const a=db.A.filter(r=>r.cell===cfg.cell&&r.comparison===cfg.kind).sort((r,q)=>q.G-r.G||q.R-r.R);
+ const pos=a.filter(r=>r.G>0);
+ const head=stats([["严格有机会",pos.length+" / 27","双方各自取回放最优"],["严格超过最佳对手",count(pos,r=>r.above_best_baseline>1e-8)+" / "+pos.length,"按原校准集预选"],["单方案误差临界值",num(med(pos.map(r=>r.win_eta)),3),"有机会各题的中位数"]]);
+ return [opts,head+'<section><h2>区分机会大小和选错的代价</h2><p class="quiet">以事后最佳对手为界。G 是新增机会，R 是当前选择落后扩展库最优的量。G − R 为正才算严格胜过最佳对手。</p>'+
+ tbl(["谓词","预选方案","G","R","G − R","相对预选对手","误差临界值","修复边界"],a.map(r=>[r.task,r.selected_program,num(r.G),num(r.R),s(r.above_best_baseline),s(r.net),num(r.win_eta,3),pct(r.win_repair)]))+
+ note("0、1、2、3 对应 0.8B、2B、4B、9B。均衡与高精按每千项，LIMIT 按每查询。完整可行菜单中，独立盒形误差小于 G/2 才能保证所有预测最优解严格获胜。修复边界沿本次估值误差线性逼近实绩，越过它才排除全部坏解，不能换算为增购数据比例。")+'</section>'];
+}
+function chart(a){
+ const max=Math.max(1,...a.flatMap(r=>[r.G,r.R]));
+ const X=x=>48+Math.log1p(x)/Math.log1p(max)*451;
+ const Y=y=>288-Math.log1p(y)/Math.log1p(max)*260;
+ const pairs={};
+ let output='<svg viewBox="0 0 548 337" aria-label="横轴为机会 G，纵轴为预选损失 R，点选查看谓词"><path fill="#e6f4f0" d="M48 288 H499 V28 Z"/><path fill="#fcf1ec" d="M48 288 V28 H499 Z"/>';
+ for(let r of [0,0.25,0.5,0.75,1]){
+  let v=Math.expm1(Math.log1p(max)*r),x=X(v),y=Y(v);
+  output+='<path stroke="#d7e1e6" stroke-width=".8" d="M'+x+' 28 V288 M48 '+y+' H499"/><text x="'+x+'" y="306" fill="#506778" text-anchor="middle">'+num(v,1)+'</text><text x="41" y="'+(y+4)+'" text-anchor="end" fill="#506778">'+num(v,1)+'</text>';
+ }
+ output+='<path stroke="#879ba7" stroke-dasharray="5 4" d="M48 288 L499 28"/><text x="48" y="17">选择损失 R</text><text x="275" y="329" text-anchor="middle">机制机会 G</text>';
+ for(const r of a){
+   let key=r.G+'_'+r.R;
+   (pairs[key]??=[]).push(r);
+ }
+ for(const list of Object.values(pairs)){
+   const r=list.find(t=>t.task===cfg.task)||list[0];
+   const fill=r.G>r.R?"#007b6d":r.G<r.R?"#af4031":"#728694";
+   output+='<circle class="'+(list.some(t=>t.task===cfg.task)?'active':'')+'" data-task="'+r.task+'" cx="'+X(r.G)+'" cy="'+Y(r.R)+'" r="'+(5+Math.sqrt(list.length))+'" fill="'+fill+'"><title>'+list.map(t=>t.task).join(' / ')+' · G '+num(r.G)+' · R '+num(r.R)+'</title></circle>';
+   if(list.length>1)output+='<text x="'+(X(r.G)+9)+'" y="'+(Y(r.R)-6)+'" fill="#435a68">×'+list.length+'</text>';
+ }
+ return output+'</svg><p class="quiet">两轴按 log(1+x) 展开。对角线两侧分别表示能否超过回放最好的基线。重合点可从下表切换。</p>';
+}
+function plans(){
+ const a=db.plans.filter(r=>r.case===cfg.mode).sort((r,q)=>q.G-r.G||q.R-r.R);
+ const opts=dropdown("mode","环境与契约",modes)+dropdown("radius","未核验位扰动",{1:"1 个百分点",5:"5 个百分点",10:"10 个百分点",100:"完全未知"});
+ const law=r=>db.laws.find(t=>t.task===r.task&&t.case===r.case);
+ const lower=r=>law(r)["p"+cfg.radius+"_min_lo"]*(r.case==="limit"?1:1000/r.n);
+ const selected=a.find(r=>r.task===cfg.task)||a[0];
+ const head=stats([["有严格扩展机会",count(a,r=>r.G>0)+" / 27","只比较已测程序"],["实际超过已测最佳基线",count(a,r=>r.G>r.R)+" / 27","只用校准或已声明先验选策"],["扰动后仍有机会",count(a,r=>lower(r)>0)+" / 27","所有程序共享同一组未知位"]]);
+ const detail=info(selected.task,[["已测 / 预审通过",selected.tested+" / "+selected.eligible],["预选",selected.selected_program],["已测最优之一",selected.test_winner],["基线预选损失",num(selected.R_base)],["相对预选基线",s(selected.net)],["相对事后最佳基线",s(selected.G-selected.R)],["扰动后机会下界",num(lower(selected),3)]]);
+ return [opts,head+'<section><h2>新增机会与选错计划可能同时存在</h2><div class="grid"><div>'+chart(a)+'</div>'+detail+'</div>'+note("赠与所有已测路径的直接参考回执。其余位置相对已阅结果允许指定的翻转概率，基线和扩展都可重新取最优。这是条件敏感性分析。百分数没有线上置信含义。")+'</section><section><h3>按题核对</h3><p class="quiet">均衡、冷启动与迁移按每千项，LIMIT 按每查询。相对预选基线的净差等于 G − R + 基线预选损失。</p>'+
+ tbl(["谓词","G","R","基线预选损失","实得差","金标差","扰动后下界"],a.map(r=>['<button data-task="'+r.task+'">'+r.task+'</button>',num(r.G),num(r.R),num(r.R_base),s(r.net),s(r.net_gold),num(lower(r),3)]))+'</section>'];
+}
+function draw(){
+ $("nav").innerHTML=titles.map((t,i)=>'<button aria-selected="'+(i===page)+'" data-page="'+i+'">'+t+'</button>').join("");
+ const [controls,html]=[routing,within,plans,audit,cost][page]();
+ $("controls").innerHTML=controls;
+ $("content").innerHTML=html;
+}
+function routing(){
+ const opts=dropdown("grades","在线模型",pools)+dropdown("order","允许排序",{both:"两种排序",lexical:"只用词法序",random:"只用随机序"})+dropdown("weight","汇总方式",{task:"逐题等权",source:"来源等权",no_biodex:"去除 BioDEX"});
+ const a=db.route.filter(r=>r.grades===cfg.grades&&r.order===cfg.order&&r.weight===cfg.weight).sort((r,q)=>Object.keys(cases).indexOf(r.cell)-Object.keys(cases).indexOf(q.cell));
+ const head=stats([["参考下超过最佳固定档",count(a,r=>r.ref_vs_best>0)+" / 9","固定档可事后逐题挑排序"],["金标下超过校准排序对手",count(a,r=>r.gold_vs_ref_champ>0)+" / 9","对手排序由校准集决定"],["金标下超过最佳固定档",count(a,r=>r.gold_vs_best>0)+" / 9","固定档可按金标事后挑排序"]]);
+ return [opts,head+'<section><h2>把固定档选到最好，逐题选档还有多少余量</h2><p class="quiet">每一行单独选固定档。机会、损失和实得差按 9B 参考算，后两列看同一批输出在金标上怎样变化。蓝条只在同一契约内归一。</p>'+
+ tbl(["契约 · 预算","最佳固定档","逐题最优空间","选档损失","实得差","金标差¹","参考最优的金标上限差¹"],a.map(r=>[cases[r.cell],tiers[r.ref_best_tier],bars(r.ref_room,Math.max(0.01,...a.filter(q=>q.cell.split("-")[0]===r.cell.split("-")[0]).map(q=>q.ref_room))),num(r.ref_regret),s(r.ref_vs_best),s(r.gold_vs_ref_champ),s(r.on_ref_max_vs_locked)]))+
+ note("均衡与高精按每千项效用，LIMIT 按每查询效用。¹ 两个金标差都减去同池、校准集选排序、参考表现最好的固定档的金标值。最右列给予逐题参考最优方案额外的金标破平权限，仅作上限。若仍为负，继续提高参考求解精度不能弥补这一差距。")+'</section>'];
+}
+
+</script>
+</body></html>

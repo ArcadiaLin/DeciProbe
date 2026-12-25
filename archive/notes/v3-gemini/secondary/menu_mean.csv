@@ -1,0 +1,4 @@
+cell,mean,median,win,tie,lose,source_mean,source_win,source_lose,min_leave_one_source,max_leave_one_source,max,max_task,min,min_task,local_room,over_best_9,wo_dblp
+bal-30,7.30519157027,0,4,7,0,11.3081664104,4,0,0.305365166667,13.1928608122,77.324973873,dblp_scholar,0,ag_business,10.3039275905,10.5943907491,0.30321334
+hp-30,3.78495392545,0,5,6,0,4.96259625381,3,0,0.652112904444,5.78969562944,30.82549635,dblp_scholar,0,ag_business,8.19599907,7.35645786091,1.080899683
+limit-60,0,0,0,11,0,0,0,0,0,0,0,ag_business,0,ag_business,7.63636363636,5.23636363636,0

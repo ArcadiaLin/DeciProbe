@@ -1,0 +1,142 @@
+<div id="dg-local-students" lang="zh-Hans">
+  <style>
+    #dg-local-students{container-type:inline-size;color:var(--foreground);font-variant-numeric:tabular-nums}
+    #dg-local-students .dg-heading{margin-bottom:14px;padding-inline-end:72px}
+    #dg-local-students .dg-tag{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:15px 0 9px}
+    #dg-local-students .dg-name{font-weight:500;text-align:left}
+    #dg-local-students .dg-track{height:10px;position:relative;flex:1;min-width:0}
+    #dg-local-students .dg-track:before{position:absolute;left:50%;width:1px;top:-3px;bottom:-3px;background:var(--border);content:""}
+    #dg-local-students .dg-bar{position:absolute;top:0;height:100%}
+    #dg-local-students .dg-main{display:flex;justify-content:flex-end;align-items:center;gap:5px}
+    #dg-local-students .dg-main span{min-width:4.7em;font-weight:500}
+    #dg-local-students .dg-axis{width:35%}
+    #dg-local-students .dg-plans{white-space:nowrap}
+    #dg-local-students .dg-label{display:block;font-size:12px;color:var(--muted-foreground)}
+    #dg-local-students .dg-note{margin-top:8px}
+    #dg-local-students .dg-all{background:var(--secondary);color:var(--secondary-foreground)}
+    #dg-local-students .dg-phone{display:none}
+    @container (max-width:570px){
+      #dg-local-students .dg-plans{display:none}
+      #dg-local-students .dg-phone{display:block}
+      #dg-local-students .dg-axis{width:41%}
+    }
+    @container (max-width:435px){
+      #dg-local-students .dg-part{display:none}
+      #dg-local-students .dg-axis{width:53%}
+      #dg-local-students .dg-fold{display:block}
+    }
+    @container (min-width:436px){
+      #dg-local-students .dg-fold{display:none}
+    }
+  </style>
+  <div class="dg-heading">
+    <h3>更换校准与估值教师后的本地效用变化</h3>
+    <p class="text-small text-muted">11 个谓词 · 每题 256 个配对锚点 · 冻结后外部金标</p>
+  </div>
+  <div class="viz-controls">
+    <label class="form-label">查询契约
+      <select class="form-select" id="dg-contract">
+        <option value="bal-30">均衡 · 30% 预算</option>
+        <option selected value="hp-30">高精 · 30% 预算</option>
+        <option value="limit-60">LIMIT K · 60% 预算</option>
+      </select>
+    </label>
+    <label class="form-label">离线教师
+      <select class="form-select" id="dg-teacher">
+        <option value="G1H">Gemini Decision 1 · 二值</option>
+        <option selected value="G2H">Gemini Decision 2 · 二值</option>
+        <option value="G1S">Gemini Decision 1 · 连续</option>
+        <option value="G2S">Gemini Decision 2 · 连续</option>
+      </select>
+    </label>
+  </div>
+  <div class="viz-controls" role="group" aria-label="9B 对照">
+    <button class="btn" type="button" data-ref="matched" aria-pressed="true">等量 9B</button>
+    <button class="btn" type="button" data-ref="catalog" aria-pressed="false">原 9B Catalog</button>
+  </div>
+  <div class="dg-tag" aria-live="polite">
+    <span id="dg-units"></span><span class="text-small" id="dg-tally"></span>
+  </div>
+  <table class="table table-sm">
+    <thead>
+      <tr>
+        <th scope="col">谓词</th>
+        <th scope="col" class="text-end dg-axis">总增益</th>
+        <th scope="col" class="text-end dg-part">固定计划</th>
+        <th scope="col" class="text-end dg-part">改选</th>
+        <th scope="col" class="text-end dg-plans">执行档位 · B</th>
+      </tr>
+    </thead>
+    <tbody id="dg-list"></tbody>
+  </table>
+  <p class="text-small text-muted dg-note" id="dg-key"></p>
+  <script type="application/json" id="dg-data">{"PENDING":[]}</script>
+  <script>
+    (function(){
+      const root=document.getElementById("dg-local-students");
+      const el=k=>root.querySelector("#dg-"+k);
+      const data=JSON.parse(el("data").textContent);
+      const contract=el("contract"),teacher=el("teacher");
+      const buttons=[...root.querySelectorAll("button[data-ref]")];
+      const tier=["0.8","2","4","9"];
+      const display={movie_negative:"影评 · 负面",movie_opposite:"影评 · 相反",fever_supports:"FEVER · 支持",fever_refutes:"FEVER · 反驳",ag_business:"AG · 商业",esci_exact:"ESCI · 精确",esci_irrelevant:"ESCI · 无关",esci_complement:"ESCI · 互补",dblp_scholar:"DBLP 匹配",amazon_google:"商品匹配",eurlex_100148:"欧盟法规"};
+      let ref="matched";
+      const sign=x=>Math.abs(x)<0.005?"0.00":(x>0?"+":"−")+Math.abs(x).toFixed(2);
+      const prog=x=>tier[Number(x.slice(-1))]+(x[0]==="r"?" 随":" 词");
+      function put(row,tag,cls,text){
+        const a=document.createElement(tag);a.className=cls;
+        if(text!==undefined)a.textContent=text;
+        row.append(a);return a;
+      }
+      function draw(){
+        const c=contract.value,teacherKey=teacher.value;
+        const rows=data[[ref,c,teacherKey].join("/")].slice().sort((a,b)=>b[1]-a[1]);
+        const mean=i=>rows.reduce((v,r)=>v+r[i],0)/rows.length;
+        const max=Math.max(0.01,...rows.map(r=>Math.abs(r[1])));
+        const win=rows.filter(r=>r[1]>0).length,lose=rows.filter(r=>r[1]<0).length;
+        const change=rows.filter(r=>r[3]!==r[4]).length;
+        el("tally").textContent=win+" 胜 · "+(11-win-lose)+" 平 · "+lose+" 负";
+        el("units").textContent=c==="limit-60"?"每查询效用差":"每千个候选的效用差";
+        buttons.forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.ref===ref)));
+        const list=el("list");list.replaceChildren();
+        for(const [id,v,f,p0,p1] of [["mean",mean(1),mean(2),null,null],...rows]){
+          const tr=put(list,"tr",id==="mean"?"dg-all":"");
+          const label=put(tr,"th","dg-name",id==="mean"?"题目均值":display[id]);
+          label.scope="row";
+          const route=p0?(p0===p1?prog(p0):prog(p0)+" → "+prog(p1)):change+" 题改选";
+          put(label,"span","dg-phone dg-label",route);
+          const metric=put(tr,"td","text-end");
+          const group=put(metric,"div","dg-main");
+          const track=put(group,"div","dg-track");
+          track.setAttribute("aria-hidden","true");
+          const bar=put(track,"div","dg-bar");
+          bar.style.background=v>0?"var(--green)":"var(--red)";
+          bar.style.left=(50+Math.min(0,v/max*50))+"%";
+          bar.style.width=Math.abs(v/max*50)+"%";
+          put(group,"span","",sign(v));
+          put(metric,"span","dg-fold dg-label","固定 "+sign(f)+" · 改选 "+sign(v-f));
+          put(tr,"td","text-end dg-part",sign(f));
+          put(tr,"td","text-end dg-part",sign(v-f));
+          put(tr,"td","text-end dg-plans",route);
+        }
+        el("key").textContent=(ref==="matched"?"9B 与 Gemini 共用锚点及监督形式":"原 Catalog 使用完整 9B 二值参考")+" · 词为 BM25，随为随机顺序";
+      }
+      function restore(state){
+        const s=state?.modelContent||state||{};
+        if([...contract.options].some(o=>o.value===s.contract))contract.value=s.contract;
+        if([...teacher.options].some(o=>o.value===s.teacher))teacher.value=s.teacher;
+        if(["matched","catalog"].includes(s.ref))ref=s.ref;
+        draw();
+      }
+      function apply(){
+        draw();
+        window.openai?.setWidgetState?.({modelContent:{contract:contract.value,teacher:teacher.value,ref}})?.catch(()=>{});
+      }
+      contract.addEventListener("change",apply);
+      teacher.addEventListener("change",apply);
+      buttons.forEach(b=>b.addEventListener("click",()=>{ref=b.dataset.ref;apply()}));
+      window.addEventListener("openai:set_globals",evt=>{if(evt.detail?.globals?.widgetState)restore(evt.detail.globals.widgetState)});
+      restore(window.openai?.widgetState);
+    })();
+  </script>
+</div>

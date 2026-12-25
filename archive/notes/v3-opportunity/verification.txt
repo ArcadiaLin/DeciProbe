@@ -1,0 +1,13 @@
+two-world exact tests vs all prior breakpoints 1925
+all bit completions, minimal flips, revealing sets and resolution 450
+all three-arm forecast interpolation tests 7680
+primal and dual LP bounds vs exact arrangements 330
+price bounds vs subset enumeration and scalar DP 5202
+Signed tables 18
+C plan and replay locks a50ade921fd6ba89e0030a89fccb94392c351de192bdc3ddc9f5deccb35f010f
+A aggregates vs raw rows {'cal': 51840, 'test': 51840}
+Best possible gold among 9B-optimal single-tier plans vs fixed 2B, LIMIT-60 -6.007407407407407
+All opportunity, cost, scope and sample checks passed.
+Fresh output comparison / 18 tables and 2 metadata files byte-identical.
+Ruff check / format --check passed.
+Headless Chrome (GPU disabled) five local views loaded. JS view checks passed.

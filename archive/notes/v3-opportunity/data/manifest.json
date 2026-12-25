@@ -1,0 +1,40 @@
+{
+  "A": "runs/v3-unified-A-20261225-r1",
+  "C": "runs/v3-unified-C-20261225-r2",
+  "base": "920b145f25f22a801b1fe35970fca79a9ddff789",
+  "files": {
+    "runs/v3-unified-A-20261225-r1/cal.csv": "5cf109ee73f7bc6d5c5ad30a036c025c9bc7bf7258a059b5e4303707c1c7e2b6",
+    "runs/v3-unified-A-20261225-r1/manifest.json": "8802a1fa0ba10c17f89491f7d505e94dadccf3d7b9ea52e42a4faa28c79026b4",
+    "runs/v3-unified-A-20261225-r1/pools.csv": "65979ee10c54e43716ba3019ff83f9263e15299bdf77a44c46fedf5740646047",
+    "runs/v3-unified-A-20261225-r1/selection.json": "9b19ad14873c71741afbb7337828c3737ebfd1b35f800f4d180e9624137af8fb",
+    "runs/v3-unified-A-20261225-r1/test.csv": "6b6d8f881fbf155b7ea83ccfc9a9b976678ae5b250edef566e8553cc4fb95924",
+    "runs/v3-unified-C-20261225-r2/cal.lock.json": "9762d0ac8f9d1a9eacab05b661782eb5fd835f6c999ef5329439c5a7e68a0bc9",
+    "runs/v3-unified-C-20261225-r2/manifest.json": "2446b43aa56a08162876debbb404ddb3c36b895e5e745fc7fa5c7f6cc088902b",
+    "runs/v3-unified-C-20261225-r2/plan.lock.json": "8b09d5db915f7bd6cacdb0392935aa076fa6a2d528cd74f8eb1e86c999c9e73f",
+    "runs/v3-unified-C-20261225-r2/test.lock.json": "97b4b07cd820f01a7038be4dad656d9cc010e45f53285a75beaa63650995cb10",
+    "runs/v3-unified-report-20261225-r2/arms.csv": "1ffb35ce1db4adca15ef80cfb3ac89fcf6385d6882ce5909873a68f05a31ff17",
+    "runs/v3-unified-report-20261225-r2/cells.csv": "2dae7ef52a3267a7ac36234e9b963df7bfe22b9e09851908cd1fafbdadf8325e",
+    "runs/v3-unified-report-20261225-r2/controls.csv": "d3359b3f2d224d6f407b63f76a24463b178bf170fa173261c3893709c88fe690",
+    "runs/v3-unified-report-20261225-r2/pools.csv": "f51dbd7dd1b47ed90451b921dc593a638c741ad4cb2eaeebe431c277de307429",
+    "runs/v3-unified-report-20261225-r2/report.json": "c11ee95f94f8ed66b502b9cdcca0e493549a78c5498116e8fe9d7d13c2525eac",
+    "runs/v3-unified-report-20261225-r2/summary.csv": "08d98cf9625589814de3e6406bfc479430a3e7339c84177ada7b589fba8fba5c"
+  },
+  "inventory": "5b4dca87992b752d306fd1cb111647b52c65fa5b0dff63b801368bb318738f4c",
+  "report": "runs/v3-unified-report-20261225-r2",
+  "scope": "retrospective on viewed development splits, frozen programs only",
+  "seeds": [
+    20261211,
+    20261212,
+    20261213,
+    20261214,
+    20261215
+  ],
+  "snapshot": "89161660caed0c911d601bfb528ab0c7581c42d3c3561c421708d1da6315ad79",
+  "surface": "d95f0667682313874db27be654c056f407116986b18e5ca3cdd25b79ea756e64",
+  "tiers": [
+    "tdec_0p8b",
+    "tdec_2b",
+    "tdec_4b",
+    "tdec_9b"
+  ]
+}

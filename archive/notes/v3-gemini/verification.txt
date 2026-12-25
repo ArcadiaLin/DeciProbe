@@ -1,0 +1,182 @@
+## final-tests.txt
+
+.......................                                                  [100%]
+23 passed in 4.17s
+
+## audit.log
+
+movie_negative verified
+movie_opposite verified
+fever_supports verified
+fever_refutes verified
+ag_business verified
+esci_exact verified
+esci_irrelevant verified
+esci_complement verified
+dblp_scholar verified
+amazon_google verified
+eurlex_100148 verified
+{'fits': 2794, 'cal_choices': 31614, 'utilities': 41976, 'return_sets': 76956}
+
+## negative-isolated.log
+
+{'rows': 2640, 'calls': 6042121, 'ns': 55906734973655, 'returned': 829759}
+movie_negative maps 53 choices 2838
+movie_opposite maps 53 choices 2838
+fever_supports maps 53 choices 2838
+fever_refutes maps 53 choices 2838
+ag_business maps 53 choices 2838
+esci_exact maps 53 choices 2838
+esci_irrelevant maps 53 choices 2838
+esci_complement maps 53 choices 2838
+dblp_scholar maps 53 choices 2838
+amazon_google maps 53 choices 2838
+eurlex_100148 maps 53 choices 2838
+locked 114a404db3d85eb17195594b02e8abd36d7dff1f2d07a41e7c5a651647f05a8f
+restricted 9a3186a7b687e2352d150e098e687dbe9fc33f15b62a71e6a9f23f1ce0ca0d82
+movie_negative 6996 2276330
+movie_opposite 6996 3375905
+fever_supports 6996 4466280
+fever_refutes 6996 3824860
+ag_business 6996 3631549
+esci_exact 6996 9420601
+esci_irrelevant 6996 4422964
+esci_complement 6996 1677664
+dblp_scholar 6996 1284867
+amazon_google 6996 624357
+eurlex_100148 6996 620589
+frozen 42c7760af1edecf77976c135a4f3c90894715f5944b986f852433e605d34f93e
+movie_negative routing 2838 split overlap 0
+movie_opposite routing 2838 split overlap 0
+fever_supports routing 2838 split overlap 0
+fever_refutes routing 2838 split overlap 0
+ag_business routing 2838 split overlap 0
+esci_exact routing 2838 split overlap 0
+esci_irrelevant routing 2838 split overlap 0
+esci_complement routing 2838 split overlap 0
+dblp_scholar routing 2838 split overlap 0
+amazon_google routing 2838 split overlap 0
+eurlex_100148 routing 2838 split overlap 0
+checked 2376 contrasts 31218 choices 20988 fixed programs 396 restricted
+Verified closure of 792 return-set contrasts
+Negative controls OK 462
+
+## replay-isolated.log
+
+movie_negative cal 5000 132
+movie_opposite cal 5022 132
+fever_supports cal 6666 132
+fever_refutes cal 6666 132
+ag_business cal 5000 132
+esci_exact cal 25001 132
+esci_irrelevant cal 25001 132
+esci_complement cal 25001 132
+dblp_scholar cal 5000 132
+amazon_google cal 2293 132
+eurlex_100148 cal 2000 132
+movie_negative test 5000 132
+movie_opposite test 8128 132
+fever_supports test 6666 132
+fever_refutes test 6666 132
+ag_business test 7600 132
+esci_exact test 25003 132
+esci_irrelevant test 25003 132
+esci_complement test 25003 132
+dblp_scholar test 5742 132
+amazon_google test 2293 132
+eurlex_100148 test 2000 132
+{'rows': 2640, 'calls': 6042121, 'ns': 55906734973655, 'returned': 829759}
+attempts 5632 valid 5632 peak 3607400 held/spent 2037851 input_tokens 2037851 failures {}
+movie_negative maps 53 choices 2838
+movie_opposite maps 53 choices 2838
+fever_supports maps 53 choices 2838
+fever_refutes maps 53 choices 2838
+ag_business maps 53 choices 2838
+esci_exact maps 53 choices 2838
+esci_irrelevant maps 53 choices 2838
+esci_complement maps 53 choices 2838
+dblp_scholar maps 53 choices 2838
+amazon_google maps 53 choices 2838
+eurlex_100148 maps 53 choices 2838
+locked 8f9aaf378055176b5841ad3805386edb068419efd61da805afd2c4f239f8393d
+restricted 8892180c7b607851d91cedfddaeb784bedd97c400d652d1566c1e1f0ef31b5c2
+movie_negative 6996 2275861
+movie_opposite 6996 2765108
+fever_supports 6996 4387486
+fever_refutes 6996 3758814
+ag_business 6996 3755273
+esci_exact 6996 9570036
+esci_irrelevant 6996 4935586
+esci_complement 6996 1595843
+dblp_scholar 6996 1667422
+amazon_google 6996 629923
+eurlex_100148 6996 465018
+frozen b7fb725f71c170813afc70d202feba36781311f673d25fdc9e389d9b0178ad78
+movie_negative routing 2838 split overlap 0
+movie_opposite routing 2838 split overlap 0
+fever_supports routing 2838 split overlap 0
+fever_refutes routing 2838 split overlap 0
+ag_business routing 2838 split overlap 0
+esci_exact routing 2838 split overlap 0
+esci_irrelevant routing 2838 split overlap 0
+esci_complement routing 2838 split overlap 0
+dblp_scholar routing 2838 split overlap 0
+amazon_google routing 2838 split overlap 0
+eurlex_100148 routing 2838 split overlap 0
+checked 2376 contrasts 31218 choices 20988 fixed programs 396 restricted
+Verified closure of 792 return-set contrasts
+Secondary checks OK 9 tables
+Byte replay OK 20 artifacts
+
+## analysis.log
+
+anchors
+attempts 5632 valid 5632 peak 3607400 held/spent 2037851 input_tokens 2037851 failures {}
+select_cal
+movie_negative maps 53 choices 2838
+movie_opposite maps 53 choices 2838
+fever_supports maps 53 choices 2838
+fever_refutes maps 53 choices 2838
+ag_business maps 53 choices 2838
+esci_exact maps 53 choices 2838
+esci_irrelevant maps 53 choices 2838
+esci_complement maps 53 choices 2838
+dblp_scholar maps 53 choices 2838
+amazon_google maps 53 choices 2838
+eurlex_100148 maps 53 choices 2838
+locked 8f9aaf378055176b5841ad3805386edb068419efd61da805afd2c4f239f8393d
+no9
+restricted 8892180c7b607851d91cedfddaeb784bedd97c400d652d1566c1e1f0ef31b5c2
+freeze_outputs
+movie_negative 6996 2275861
+movie_opposite 6996 2765108
+fever_supports 6996 4387486
+fever_refutes 6996 3758814
+ag_business 6996 3755273
+esci_exact 6996 9570036
+esci_irrelevant 6996 4935586
+esci_complement 6996 1595843
+dblp_scholar 6996 1667422
+amazon_google 6996 629923
+eurlex_100148 6996 465018
+frozen b7fb725f71c170813afc70d202feba36781311f673d25fdc9e389d9b0178ad78
+scoring
+movie_negative routing 2838 split overlap 0
+movie_opposite routing 2838 split overlap 0
+fever_supports routing 2838 split overlap 0
+fever_refutes routing 2838 split overlap 0
+ag_business routing 2838 split overlap 0
+esci_exact routing 2838 split overlap 0
+esci_irrelevant routing 2838 split overlap 0
+esci_complement routing 2838 split overlap 0
+dblp_scholar routing 2838 split overlap 0
+amazon_google routing 2838 split overlap 0
+eurlex_100148 routing 2838 split overlap 0
+aggregate
+checked 2376 contrasts 31218 choices 20988 fixed programs 396 restricted
+transfer
+Verified closure of 792 return-set contrasts
+appendix
+matrix
+./tmps/v3-gemini/gemini-local-effect.html 24 23983
+provenance

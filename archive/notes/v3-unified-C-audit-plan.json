@@ -1,0 +1,50 @@
+{
+  "auditor": {
+    "audit_competition.py": "dbbad2698663d263ed12f7984dac339d0750476d5aaebc652bb6c50fe9fff4b4",
+    "audit_surfaces.py": "860759a3d9b8ebbf53608869eda9b74a985a0b68735b8ec3d15464a33895637f"
+  },
+  "manifest": "93efc9849535c7ac8efc41b5973633814126e37f5d687c98f5e2e5fc183cd5f2",
+  "run": "runs/v3-unified-C-20261225-r2",
+  "scope": [
+    "Development CPU replay artifacts. No query was replayed by the auditor.",
+    "Trace aggregates and returns only. Individual reads and ranking are checked by the frozen host.",
+    "Native adaptive B holds bounded. Mixed holds from the lock. Learned effects and fitted bands inherited from source registration.",
+    "Cold estimates independently checked to 1e-10 absolute or 1e-12 relative. Selection uses the exact serialized estimates.",
+    "Delta is selected minus baseline in seed order. A lower cost wins under full coverage. A higher reference utility wins otherwise. Primary wins require two passing forecasts and outcomes.",
+    "Norm divides by the available reference or gold slots. A zero denominator is excluded only for that normalized statistic."
+  ],
+  "seeds": [
+    20261211,
+    20261212,
+    20261213,
+    20261214,
+    20261215
+  ],
+  "stages": {
+    "cal": {
+      "counts": {
+        "cells": 648,
+        "estimated": 27077,
+        "frozen": 135385,
+        "insufficient_completion_reserve": 2080,
+        "programs": 27493
+      },
+      "lock": {
+        "cells": 648,
+        "digest": "6933bb3d114c1d106e0d9dd153ce630303aad4b55e4c4d9fcba13bbd559c2766"
+      }
+    },
+    "plan": {
+      "counts": {
+        "cells": 756,
+        "selected": 654,
+        "test_programs": 7706,
+        "unresolved": 102
+      },
+      "lock": {
+        "cells": 756,
+        "digest": "c2d37b2413dba67525477daa7ed237bbeee8d33bf5901e288f1e7d44787e8e86"
+      }
+    }
+  }
+}

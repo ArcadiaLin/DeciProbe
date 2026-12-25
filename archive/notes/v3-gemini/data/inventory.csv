@@ -1,0 +1,12 @@
+task,source,test,cal,test_units,cal_units,overlap
+movie_negative,movie,5000,5000,5000,5000,0
+movie_opposite,movie,8128,5022,1,23,0
+fever_supports,fever,6666,6666,6666,6666,0
+fever_refutes,fever,6666,6666,6666,6666,0
+ag_business,ag_news,7600,5000,7600,5000,0
+esci_exact,esci,25003,25001,1214,1255,0
+esci_irrelevant,esci,25003,25001,1214,1255,0
+esci_complement,esci,25003,25001,1214,1255,0
+dblp_scholar,dblp_scholar,5742,5000,5742,5000,0
+amazon_google,amazon_google,2293,2293,2293,2293,0
+eurlex_100148,multi_eurlex,2000,2000,2000,2000,0
