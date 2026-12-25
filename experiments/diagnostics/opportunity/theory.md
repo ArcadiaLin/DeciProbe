@@ -2,7 +2,7 @@
 
 > [归档说明](../../../archive/README.md)　早期代码与命令以归档版本为准。理论文件相对 `tmps/deciprobe-theory-20261223/`。
 
-[结论与数据](README.md) · [复现](replication.md) · 交互表（`tmps/v3-opportunity/index.html`）
+[结论与数据](README.md) · [复现](replication.md) · [交互查看页](index.html)
 
 本稿给出一组可独立使用的补充命题。沿用 T147 的差值识别（`round7/statistics/limits.md`）、T149 的筛查与确认（`round7/statistics/screen.md`）、T155 的付费反馈（`round7/control/README.md`）、T159–162 的误差与履约（`round7/guarantees/README.md`）和 T165–166 的物理界（`round7/prices/README.md`）。以下编号仅供本稿引用。
 

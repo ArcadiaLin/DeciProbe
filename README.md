@@ -42,4 +42,6 @@ uv run --locked python -m pytest -q
 | 1 | 1.10 | 1.40 | **1.55** | 扫描 y |
 | 5 | 0.00 | **1.40** | 1.00 | 核验 x |
 
-运行 `uv run --locked python -m system --html > demo.html` 可离线查看全部 12 个小例。实测和回放的输入边界见[实验说明](experiments/README.md)。当前开发入口只有 `system/` 中的一套优化器。报告里的 V1、V2、V3 是相应阶段的名称。旧版系统及早期实验可[在独立目录恢复](archive/README.md)。
+如需查看 12 个离线小例，先创建 `outputs/`，再运行 `uv run --locked python -m system --html > outputs/demo.html`。实测和回放的输入边界见[实验说明](experiments/README.md)。当前开发入口只有 `system/` 中的一套优化器。报告里的 V1、V2、V3 是相应阶段的名称。旧版系统及早期实验可[在独立目录恢复](archive/README.md)。
+
+只检查[报告和数表](docs/experiments/README.md)时可运行 `uv run --locked python -m pytest -q tests/test_evidence.py`。无本地数据时，完整回归会跳过依赖 E17 开发输入和 A800 v2 价表的两项检查。

@@ -2,7 +2,7 @@
 
 **建议先保留本地 9B 的连续分数，把 Gemini Decision 2 作为候选离线教师。** 这次确实找到了跨模型家族的互补性，最有力的正例在 DBLP 学术文献匹配。大部分负载尚缺证据支持统一更换参考模型。高精契约下，保留 9B 连续监督的收益甚至超过把二值 9B 换成二值 Decision 2。名额紧张时，更换教师还可能让系统错过高价值候选。
 
-[完整数表](appendix.md) · [方法和两个命题](method.md) · [事后机会分析](secondary.md) · [复现与数据字典](replication.md) · [采集前方案](protocol.md)
+[离线交互图](local-effect.html) · [完整数表](appendix.md) · [方法和两个命题](method.md) · [事后机会分析](secondary.md) · [复现与数据字典](replication.md) · [采集前方案](protocol.md)
 
 ## 1. 先看等量监督的直接效果
 

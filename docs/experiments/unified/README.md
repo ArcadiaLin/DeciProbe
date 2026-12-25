@@ -20,7 +20,7 @@
 
 ### 复核边界
 
-这批数据按旧 cal 选策、已阅 test 结算，五个种子在题内配对，9B 与来源标签在冻结后分别计分。A 用 r1，C 用 r2，M 用 r1。保留 [C 的 r1 早期说明](../../../archive/field-notes/C-r1.md)供核对差异。归档中的 `tmps/v3-unified-*.html`、`tmps/v3-unified-*-audit*.json` 可直接查看。重走逐项轨迹还依赖本地输入和锁。
+这批数据按旧 cal 选策、已阅 test 结算，五个种子在题内配对，9B 与来源标签在冻结后分别计分。A 用 r1，C 用 r2，M 用 r1。保留 [C 的 r1 早期说明](../../../archive/field-notes/C-r1.md)供核对差异。可以直接打开 [A 曲面](surfaces.html)、[C 对照](competition.html)、[M 选档](model-choice.html)或查下方的原始核查文件。重走逐项轨迹还依赖本地输入和锁。
 
 `.csv.gz` 是压缩后的完整汇总表。例如从仓库根目录执行 `gzip -dc docs/experiments/unified/tables/controls.csv.gz | head`。程序的返回数、统计摘要和耗时留在表里，逐候选原始输入、模型读出与真实标签仍在离线数据侧。
 

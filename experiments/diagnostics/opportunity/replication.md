@@ -2,7 +2,7 @@
 
 > [归档说明](../../../archive/README.md)　早期代码与命令以归档版本为准。
 
-[报告](README.md) · [推导](theory.md) · 查看页（`tmps/v3-opportunity/index.html`）
+[报告](README.md) · [推导](theory.md) · [交互查看页](index.html)
 
 ## 取数范围
 

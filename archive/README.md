@@ -34,7 +34,7 @@ python3 archive/restore.py ../DeciProbe-20261225
 (cd ../DeciProbe-20261225/tmps/deciprobe-theory-20261223 && python3 -B round7/verify.py)
 ~~~
 
-当前 [逐项强基线的回归样本](../tests/optimizer/fixtures/pointwise.json)来自原 V2 的合成轨迹。要重算这些签名，在已激活项目环境的终端中执行以下命令。命令只比较，不写回参考样本。
+当前 [逐项强基线的回归样本](../tests/optimizer/fixtures/pointwise.json)来自原 V2 的合成轨迹。要重算这些签名，在项目根目录已按[安装说明](../README.md)创建 `.venv` 后执行以下命令。命令只比较，不写回参考样本。
 
 ~~~bash
 root="$PWD"

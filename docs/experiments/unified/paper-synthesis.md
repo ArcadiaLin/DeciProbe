@@ -114,8 +114,8 @@ $$
 |---|---|---|
 | [Main1](../main1/external-gold/1.2-noul.md) 与 [Main2](../main2/external-gold/2.2-groups.md) | 为何选择 DM、为何同时考虑分组和逐项。逐项服务对照不能代表整查询对现有系统的胜负 | 引言各一句，详细方法入附录 |
 | [Main3 付费探测对照](../main3/3.4-calibration-cert.md) 和 [A3.2/A3.3](../main3/external-gold/3.3-stage-a3-calibration.md) | 已有买相同锚点、保留直接结果、只改变概率更新的对照。只引用同口径外部任务。IPW-Platt、Beta、当前局部 MAP 须分列 | 信息获取实验设计先例 |
-| [Main4 §5.1](../main4/final-report.md#L159) | 旧控制器默认 D 减去各变体，无名额上限归一化参考均差。强制单桶 +0.05749，首次规划后冻结 +0.06307，关闭局部 MAP +0.00174，关闭额外结构试探 −0.00323。可解释为何要分开测分区、重估、校准和探测 | 历史机制附表 |
-| [Main4 §6.2、§7](../main4/final-report.md#L224) | §6.2 改为变体减 D。排除目标来源 −0.12755，共享调优预留 −0.00530，额外八锚点上限 +0.00703。BGE 仅 11 题有覆盖。冻结后独立审计的 194,400 次试验共享 1,620 份输出 | 用于解释资源制度和验收边界，不能相减估计同预算收益 |
+| [Main4 §5.1](../main4/final-report.md#mechanisms) | 旧控制器默认 D 减去各变体，无名额上限归一化参考均差。强制单桶 +0.05749，首次规划后冻结 +0.06307，关闭局部 MAP +0.00174，关闭额外结构试探 −0.00323。可解释为何要分开测分区、重估、校准和探测 | 历史机制附表 |
+| [Main4 §6.2](../main4/final-report.md#extensions)、[§7](../main4/final-report.md#certificates) | §6.2 改为变体减 D。排除目标来源 −0.12755，共享调优预留 −0.00530，额外八锚点上限 +0.00703。BGE 仅 11 题有覆盖。冻结后独立审计的 194,400 次试验共享 1,620 份输出 | 用于解释资源制度和验收边界，不能相减估计同预算收益 |
 | [Slice 1](../mechanisms/slice1-report.md)、[2](../mechanisms/slice2-report.md)、[3](../mechanisms/slice3-report.md)、[4](../mechanisms/slice4-report.md) | 解释局部机会、完整替代、固定开关、禁用后重选、漂移。S4 与云端双资源结构检查单列 | 2、3 取代表格，其他进附录 |
 | [V3 统一比较](RESULTS.md)、[换档](MODEL_CHOICE.md)、[机会审计](../../../experiments/diagnostics/opportunity/README.md) | 主证据。真实 DM 采集与 v2 硬件费用 CPU 回放分开陈述。五个执行种子不能充当五个新来源 | 统一主表及诊断 |
 | [Gemini 教师对照](../../../experiments/diagnostics/gemini/README.md) | 解释监督、资格、排序三者的差异。11 谓词的等锚点比较及恢复连续排序使用不同基准 | 目标解释与附录 |
