@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline'">
+<title>DeciProbe V3 · 换契约，换档吗？</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#132b33;background:#f5f4ef;font:15px/1.6 system-ui,sans-serif}
+main{max-width:1170px;margin:auto;padding:32px 24px}header{padding:28px 0 18px;border-top:5px solid #073f3d}
+h1{font-size:clamp(28px,4vw,43px);margin:5px 0 10px;line-height:1.2;letter-spacing:-.04em}
+h2{font-size:18px;line-height:1.3;margin:0 0 5px}p{margin:6px 0;max-width:80ch}
+.eyebrow{color:#02695c;text-transform:uppercase;font:bold 12px ui-monospace,monospace;letter-spacing:1.5px}
+small,footer,.note{color:#526470;font-size:13px}nav,label{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+nav{border-block:1px solid #bfcec8;padding:15px 0;gap:17px}button,select{font:inherit;cursor:pointer;border:1px solid #c0cec9;border-radius:6px;padding:6px 11px;background:#fff;color:inherit}
+button.chosen{color:white;background:#06574f;border-color:#06574f}button:focus-visible,select:focus-visible{outline:3px solid #c77312}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:18px 0}
+section{min-width:0;margin-bottom:18px;background:white;padding:21px 21px 14px;border:1px solid #dee2db;border-radius:9px}
+.grid section{margin-bottom:0}svg{width:100%;overflow:visible;font:11px ui-monospace,monospace}
+.tick{fill:#586b70}.gridline{stroke:#dee2df;stroke-dasharray:4 4}.legend{font-size:13px;display:flex;flex-wrap:wrap;gap:16px}
+i{display:inline-block;height:9px;width:9px;border-radius:50%;margin-right:6px}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:8px;border-bottom:1px solid #e0e5e2}th{font-size:13px;color:#4a5c60}
+th:first-child,td:first-child{text-align:left}tr.active{background:#def2ec}tr.pick{cursor:pointer}tr.pick:hover{background:#f0f8f5}
+.bad{color:#9f482c}.accent{color:#07695a;font-weight:bold}
+#overview{padding:15px 0 0;display:flex;gap:26px;flex-wrap:wrap}#overview b{font-size:22px;display:block}
+#budget,#pool{display:inline-flex;flex-wrap:wrap;gap:5px}#chartNote{min-height:1.6em}
+@media(max-width:830px){main{padding:15px}.grid{grid-template-columns:1fr}section{padding:16px}table{font-size:13px}}
+</style></head><body><main>
+<header><div class="eyebrow">DECIPROBE / V3　·　A　·　CPU REPLAY</div>
+<h1>换契约，换档吗？</h1>
+<p>同一批候选，同一张 A800 v2 价表。逐档比较实际批宽下的费用与两套效用，再看把可用模型从四档缩到两档会失去哪些计划。</p>
+<div id="overview"></div></header>
+<nav><label>谓词<select id="task"></select></label><label>契约<select id="q"><option value="bal">均衡</option><option value="hp">高精</option><option value="limit">LIMIT K</option><option value="epsilon">逐项达标省费</option></select></label>
+<label>单档顺序<select id="order"><option value="lexical">BM25 降序</option><option value="random">随机序</option></select></label>
+<label>预算<span id="budget"></span></label></nav>
+<div class="grid"><section><h2>01　同档直接判断</h2><p class="note" id="descriptor"></p>
+<div id="direct"></div><div class="legend" id="legend"></div><p class="note">横轴是实际平均模拟卡秒。实心圆为 9B 参考效用，空心方块为同一输出的金标效用。线仅连接已测预算点，悬停查看数值。</p></section>
+<section><h2>02　成本与参考效用前沿</h2><p class="note">只比较当前预算下完整执行的单档及交替双档队列。</p><div id="front"></div>
+<div class="legend"><span><i style="background:#acb8be"></i>四档全集</span><span><i style="background:#007463"></i>选中模型池</span><span>◇ 校准选择</span></div>
+<p class="note" id="chartNote"></p></section></div>
+<section><h2>03　同一个预算，改变可用模型</h2><p class="note">点选行切换前沿。词序和随机序同时参选。两档表示按队列奇偶位交替派发，首档在前。</p>
+<div class="scroll"><table><thead><tr><th>模型池</th><th>校准选定</th><th>卡秒</th><th>参考效用</th><th>金标效用</th><th>达标次数</th><th>事后最优</th><th>前沿差距</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p id="gapNote" class="note"></p></section>
+<section><h2>04　跨任务检查</h2><p class="note">点选任一题查看细节。各列均由校准集独立选择，沿用相同预算档次。这里只在同一契约内比较效用。</p>
+<div id="pool"></div><div class="scroll"><table><thead><tr><th>谓词</th><th>均衡</th><th>高精</th><th>LIMIT K</th><th>达标省费</th><th>当前参考</th><th>当前金标</th></tr></thead><tbody id="tasks"></tbody></table></div></section>
+<footer>已阅开发集 · 5 个种子均值 · 9B D2_famB_g5 · 逐笔向上取整纳秒 · 选择摘要 __SHA__<br>
+达标线为均衡参考损失 ≤ 0.02n，图中虚线按该题参考阳性数换算。事后前沿仅用于检查有限候选库。未执行的全覆盖方案不作零成本成功。BioDEX 外部监督限于原反应词表。数据不含原始文本、标签或逐项分数。</footer></main>
+<script>
+'use strict';
+const {tasks,pools}=__DATA__;
+const el=id=>document.getElementById(id), tiers=['0.8B','2B','4B','9B'],cols=['#006b5c','#ce570d','#3562b8','#874899'],ns=1e9;
+let pool='2_9', knot=1;
+const opts=Object.keys(tasks).sort();
+el('task').innerHTML=opts.map(t=>'<option>'+t+'</option>').join('');
+el('task').value='dblp_scholar';
+const label=p=>p==='all'?'全四档':pools[p].map(i=>tiers[i]).join(' + '),name=p=>p?(p.startsWith('lex')?'词序 ':'随机 ')+p.split('-')[1].split('').map(i=>tiers[+i]).join('/'):'未选定';
+const f=(x,n=1)=>Number.isFinite(x)?x.toLocaleString('zh-CN',{minimumFractionDigits:0,maximumFractionDigits:n}):'—';
+const knotSet=q=>q==='epsilon'?[60,100,150]:[15,30,60];
+const cell=(t,q,k=knot)=>tasks[t][q+'-'+knotSet(q)[k]];
+function buttons(id,items,current,click){
+ const target=el(id);target.replaceChildren();
+ items.forEach(([key,text])=>{let b=document.createElement('button');b.textContent=text;b.className=current===key?'chosen':'';b.onclick=()=>{click(key);render()};target.append(b)});
+}
+function draw(id,series,line=null){
+ const pts=series.flatMap(s=>s.points);
+ if(!pts.length){el(id).innerHTML='<p>此预算下没有已完成的队列</p>';return}
+ const xs=pts.map(p=>p.x),ys=pts.map(p=>p.y);if(line!==null)ys.push(line);
+ const xmin=id==='front'?Math.min(...xs):0,xmax=Math.max(...xs),ymin=Math.min(...ys),ymax=Math.max(...ys);
+ const padx=(xmax-xmin||1)*.06,pady=(ymax-ymin||1)*.1;
+ const lo=Math.max(0,xmin-padx),hi=xmax+padx,a=ymin-pady,b=ymax+pady;
+ const x=v=>64+(v-lo)/(hi-lo)*404,y=v=>225-(v-a)/(b-a)*202;
+ let h='<svg viewBox="0 0 490 275" role="img" aria-label="横轴模拟卡秒，纵轴终局效用">';
+ const text=(x,y,t,anchor='end')=>'<text class="tick" x="'+x+'" y="'+y+'" text-anchor="'+anchor+'">'+t+'</text>';
+ const segment=(x1,y1,x2,y2)=>'<line class="gridline" x1="'+x1+'" y1="'+y1+'" x2="'+x2+'" y2="'+y2+'"/>';
+ for(let i=0;i<5;i++){
+   const xv=lo+(hi-lo)*i/4,yv=a+(b-a)*i/4;
+   h+=segment(64,y(yv),468,y(yv))+text(57,y(yv)+4,f(yv,1));
+   h+=segment(x(xv),23,x(xv),225)+text(x(xv),244,f(xv,3),'middle');
+ }
+ h+=text(62,13,'效用','start')+text(269,267,'模拟卡秒','middle');
+ if(line!==null)h+='<path d="M64 '+y(line)+' H468" stroke="#a04d32" stroke-dasharray="3 3"/>';
+ for(let {points,color,shape,join,opacity=1} of series){
+   if(join) h+='<polyline points="'+points.map(p=>x(p.x)+','+y(p.y)).join(' ')+'" fill="none" stroke="'+color+'" stroke-width="2" '+(shape==='square'?'stroke-dasharray="4 3"':'')+'/>';
+   for(const p of points){
+     let X=x(p.x),Y=y(p.y),attr='stroke="'+color+'" opacity="'+opacity+'" stroke-width="1.6" fill="'+(shape==='square'?'white':color)+'"';
+     h+='<g><title>'+p.note+' · '+f(p.x,5)+' 卡秒 · U '+f(p.y)+'</title>';
+     if(shape==='square')h+='<rect x="'+(X-3.5)+'" y="'+(Y-3.5)+'" width="7" height="7" '+attr+'/>';
+     else if(shape==='diamond')h+='<path d="M'+X+' '+(Y-7)+' l7 7 -7 7 -7 -7Z" fill="none" stroke="#252835" stroke-width="2"/>';
+     else h+='<circle cx="'+X+'" cy="'+Y+'" r="3.5" '+attr+'/>';
+     h+='</g>';
+   }
+ }
+ el(id).innerHTML=h+'</svg>';
+}
+function pareto(points){
+ let best=-Infinity;
+ return points.slice().sort((a,b)=>a.x-b.x||b.y-a.y).filter(p=>{if(p.y<=best)return false;best=p.y;return true});
+}
+function pickedRow(target,fields,key,fn,active){
+ const row=document.createElement('tr');row.className='pick'+(active?' active':'');row.tabIndex=0;
+ row.onclick=()=>{fn(key);render()};row.onkeydown=e=>{if(e.key==='Enter')row.click()};
+ fields.forEach(x=>{let td=document.createElement('td');td.textContent=x;row.append(td)});target.append(row)
+}
+function render(){
+ const t=el('task').value,q=el('q').value,order=el('order').value,c=cell(t,q),eps=q==='epsilon';
+ buttons('budget',knotSet(q).map((v,i)=>[i,v+'%']),knot,i=>knot=i);
+ buttons('pool',Object.keys(pools).map(p=>[p,label(p)]),pool,p=>pool=p);
+ let swap=opts.filter(k=>new Set(['bal','hp','limit'].map(j=>cell(k,j).compare.all[0].split('-')[1].split('').sort().join(''))).size>1).length;
+ const overview=[['27','开发谓词'],[f(c.n,0),'本题候选'],[f(c.cap/ns,4)+' s','当前卡秒上限'],[swap+' / 27','同档预算下换契约改变用档集合的题数']];
+ el('overview').innerHTML=overview.map(([v,k])=>'<div><b>'+v+'</b><small>'+k+'</small></div>').join('');
+ el('descriptor').textContent='各点按'+(eps?'9B':'0.8B')+' 宽 32 全扫基价设帽'+(c.k?'，K = '+c.k:'')+'。';
+ const curves=[];
+ for(let i=0;i<4;i++) for(let j=1;j<=2;j++){
+   let points=knotSet(q).map((pct,h)=>{let p=cell(t,q,h).plans[order+'-'+i];return p.length?{x:p[0]/ns,y:p[j],note:tiers[i]+' '+pct+'% · '+(j===1?'参考':'金标')}:null}).filter(Boolean);
+   curves.push({points,color:cols[i],shape:j===2?'square':'circle',join:true});
+ }
+ let proof=Object.values(c.plans).find(v=>v.length),threshold=eps&&proof?proof[1]+proof[3]-.02*c.n:null;
+ draw('direct',curves,threshold);el('legend').innerHTML=tiers.map((k,i)=>'<span><i style="background:'+cols[i]+'"></i>'+k+'</span>').join('');
+ let pts=Object.entries(c.plans).filter(([k,v])=>v.length).map(([k,v])=>({x:v[0]/ns,y:v[1],key:k,note:name(k)}));
+ let allowed=pts.filter(p=>p.key.split('-')[1].split('').every(i=>pools[pool].includes(+i)));
+ draw('front',[{points:pts,color:'#a9b7bd',opacity:.55},{points:pareto(pts),color:'#98a7ad',join:true},
+    {points:pareto(allowed),color:'#007463',join:true},{points:allowed.filter(p=>p.key===c.compare[pool][0]),shape:'diamond',color:'#153338'}],threshold);
+ el('chartNote').textContent=label(pool)+' 共有 '+allowed.length+' 个完整程序。点选下表其他模型池可比较。';
+ el('rows').replaceChildren();
+ for(let [p,[s,o]] of Object.entries(c.compare)){
+   let v=c.plans[s]||[],best=c.plans[o],full=c.plans[c.compare.all[1]];
+   let g=best?(eps?'+'+f((best[0]/full[0]-1)*100)+'%':f(full[1]-best[1])):'无见证';
+   pickedRow(el('rows'),[label(p),name(s),f(v[0]/ns,4),f(v[1]),f(v[2]),eps&&v.length?v[5]+'/5':'—',o?name(o):'无见证',g],p,k=>pool=k,p===pool)
+ }
+ el('gapNote').textContent=eps?'前沿差距为相对全池事后达标最低费用的增幅。无见证仅限本表的候选库。':'前沿差距为当前预算下全池事后最佳参考效用减去该池事后最佳值。选定程序仅使用校准集。';
+ el('tasks').replaceChildren();
+ for(let k of opts){
+   let z=cell(k,q),v=z.plans[z.compare[pool][0]]||[];
+   pickedRow(el('tasks'),[k,...['bal','hp','limit','epsilon'].map(j=>name(cell(k,j).compare[pool][0])),f(v[1]),f(v[2])],k,x=>el('task').value=x,t===k)
+ }
+}
+for(let id of ['task','q','order'])el(id).onchange=render;
+render();
+</script></body></html>

@@ -92,6 +92,28 @@ def test_dependency_direction():
         ("system.v3.model", "system.v2.gates"): {"existence", "witness_gate"},
         ("system.v3.examples", "system.layer2.backends.replay"): {"ReplayBackend"},
         ("system.v3.session", "system.layer2.backends.replay"): {"ReplayBackend"},
+        # The unified executor shares the frozen gate, budget and hardware
+        # formulas. The adapter below also reproduces the existing batching
+        # and confidence-band comparators. Keep the V2 engine, policies,
+        # evidence store and data loaders out of the V3 selection loop.
+        ("system.v3.prefix_cost", "system.hardware_cost"): {
+            "HardwareCostSurface",
+            "TierCostTable",
+            "_interp_1d",
+        },
+        ("system.v3.unified.score", "system.hardware_cost"): {"HardwareCostSurface"},
+        ("system.v3.unified.score", "system.v2.contract"): {"Budgets"},
+        ("system.v3.unified.estimation", "system.v2.gates"): {"existence", "witness_gate"},
+        ("system.v3.unified.session", "system.v2.gates"): {"existence", "witness_gate"},
+        ("system.v3.unified.pointwise", "system.v2.batching"): {
+            "BatchParams",
+            "beta_H",
+            "choose_wave_size",
+        },
+        ("system.v3.unified.pointwise", "system.v2.catalog"): {"Catalog"},
+        ("system.v3.unified.pointwise", "system.v2.controller"): {"bucket_uncertainty"},
+        ("system.v3.unified.pointwise", "system.v2.layer1"): {"Bucket"},
+        ("system.v3.unified.pointwise", "system.v2.policies"): {"fit_band"},
     }
     for file in root.rglob("*.py"):
         module = "system." + ".".join(file.relative_to(root).with_suffix("").parts)
@@ -111,6 +133,8 @@ def test_dependency_direction():
                 continue
             for name in names:
                 assert name.split(".")[0] != "eval"
+                if module.startswith("system.v3.unified."):
+                    assert name.split(".")[0] not in {"experiments", "tests"}
                 if (module, name) in shared_interfaces:
                     assert isinstance(node, ast.ImportFrom)
                     assert {n.name for n in node.names} <= shared_interfaces[module, name]

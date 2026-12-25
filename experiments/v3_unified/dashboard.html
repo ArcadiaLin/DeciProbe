@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline'">
+<title>DeciProbe V3 · 统一选择与强基线</title>
+<style>
+:root{--ink:#162e36;--teal:#04665d;--dim:#516874;--line:#d2dfdb;--paper:#f6f5ef}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:var(--paper);font:15px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1380px;margin:auto;padding:30px}
+header{border-top:5px solid var(--teal);padding:24px 0 14px}
+small,.note,footer{color:var(--dim);font-size:13px}
+strong{color:var(--teal)} .kicker{font:bold 12px ui-monospace,monospace;color:var(--teal);letter-spacing:1.5px}
+h1{font-size:clamp(28px,4vw,42px);letter-spacing:-.04em;margin:4px 0 10px;line-height:1.2}
+h2{font-size:19px;margin:0 0 6px}p{margin:5px 0}
+nav,.flex,label{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+nav{gap:20px;border-block:1px solid #bdcec9;padding:14px 0}
+select,button{font:inherit;font-size:14px;cursor:pointer;color:var(--ink);background:white;border:1px solid var(--line);border-radius:6px;padding:6px 10px}
+button[aria-pressed=true]{background:var(--teal);color:white}
+button:focus-visible,select:focus-visible{outline:3px solid #4477cd}
+#cards{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin:20px 0 10px}
+#cards div{background:white;border-radius:10px;padding:13px 18px;border-bottom:2px solid var(--line)}
+#cards b{font-size:26px;display:block;letter-spacing:-.03em}
+.columns{margin:20px 0;display:grid;grid-template-columns:minmax(440px,1fr) minmax(460px,1.2fr);gap:16px;align-items:start}
+section{background:white;border:1px solid var(--line);border-radius:12px;padding:19px 21px;min-width:0}
+#matrix{width:100%;border-spacing:3px;table-layout:fixed}
+#matrix th{font-weight:500;font-size:12px;color:var(--dim);text-align:center}
+#matrix th:first-child{text-align:left;width:36%}
+#matrix td{padding:0}
+#matrix button,.box{width:100%;padding:2px 0;display:block;font-weight:600;line-height:1.26;border-radius:4px;border:2px solid transparent}
+#matrix .active{border-color:var(--ink)}
+#matrix .focus th{font-weight:700;color:var(--ink)}
+.legend{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}
+.legend span{padding:2px 6px;border-radius:4px;font-size:12px}
+.good{background:#bdebdc;color:#005448}
+.bad{background:#f9d3c5;color:#91321d}
+.tie{background:#e6eaf2;color:#344567}
+.kept{background:#eef2ef;color:#6d7b77}
+.other{background:#f7eac3;color:#71501b}
+.none{background:repeating-linear-gradient(135deg,#f6f6f6,#f6f6f6 4px,#ececea 4px,#ececea 6px);color:#57606b}
+.scroll{overflow:auto}
+#detail{position:sticky;top:14px}
+table.values{width:100%;font-size:13px;border-collapse:collapse}
+.values th,.values td{padding:6px 7px;border-block-end:1px solid #e4eae7;text-align:right;white-space:nowrap}
+.values th{text-align:right;font-weight:500;color:var(--dim)}
+.values th:first-child,.values td:first-child{text-align:left}
+.values td:nth-child(2){font-weight:600}
+.program{font-family:ui-monospace,monospace;overflow-wrap:anywhere;font-size:12.5px}
+dt{color:var(--dim);font-size:12px}dd{margin:2px 0 6px}
+dl{margin:8px 0 2px;border-block:1px solid var(--line);padding:9px 0}
+#row{font-size:20px;font-weight:bold;margin:8px 0}
+#armtable tr.picked{background:#e2f5ed}
+#armtable tr.mark{background:#f0f1f7}
+#armtable th:first-child{min-width:170px}
+footer{padding:18px 0}
+@media(max-width:970px){main{padding:15px}#cards{grid-template-columns:repeat(2,minmax(0,1fr))}#cards b{font-size:22px}.columns{grid-template-columns:1fr}#detail{position:static}nav{gap:10px}section{padding:14px}#matrix{min-width:440px}}
+</style>
+</head>
+<body><main>
+<header><div class="kicker">DECIPROBE / V3　·　C　·　CPU REPLAY</div>
+<h1>统一选择在什么契约下胜出？</h1>
+<p>每格都先锁定统一策略和同池强基线，再分别执行。比较 27 个谓词、六种情境和四个模型池。最后一种情境分别测跨谓词迁移与冷启动。</p>
+<p class="note">已阅开发集 · v2 A800 模拟卡秒 · 五个种子 · 不含新模型推理。外部金标只评估同一冻结结果，不能参与选策或改变质量线。</p></header>
+<nav>
+<label>模型池 <select id="pool"><option value="all">四档全开</option><option value="08_9">0.8B / 9B</option><option value="2_9">2B / 9B</option><option value="08_4">0.8B / 4B</option></select></label>
+<label>契约与环境 <select id="case"></select></label>
+<label>均值口径 <select id="scope"><option value="task">逐题</option><option value="source">来源等权</option><option value="task_no_biodex">逐题，去 BioDEX</option><option value="source_no_biodex">来源等权，去 BioDEX</option></select></label></nav>
+<div id="cards"></div><p id="explain" class="note"></p>
+<div class="columns">
+<section><h2>01　锁定后的胜负</h2>
+<div class="flex" id="toggle"></div>
+<div class="legend">
+<span class="good">＋ 改善</span><span class="bad">− 退化</span><span class="kept">＝ 沿用基线</span><span class="tie">○ 换策持平</span>
+<span class="other">! 质量失约</span><span class="none">— 无可比计划</span></div>
+<p class="note" id="caption"></p>
+<div class="scroll"><table id="matrix"></table></div>
+</section>
+<section id="detail"><div class="flex"><h2>02　单题核对</h2><select id="predicate" aria-label="具体谓词"></select></div>
+<p class="note" id="conditions"></p><div id="row"></div>
+<dl id="plans"></dl><div class="scroll"><table class="values" id="audit"></table></div><p id="forecast" class="note"></p>
+<p class="note" id="contrast"></p></section></div>
+<section><h2>03　该格实际执行的程序</h2><p class="note" id="library"></p><div class="scroll"><table class="values" id="armtable"></table></div>
+<p class="note">费用包含调优支出。次数为五种子均值，S1/S2 按原生组请求计。换档只计连续新项扫描档位变化，换向是学习器的方向建议变化。授权缺失时禁用 S4。CPU 选策与程序执行分计，离线拟合、重放验证与硬件时延另计。</p></section>
+<footer id="footer"></footer>
+</main><script>
+const report=__DATA__;
+const $=k=>document.getElementById(k);
+const full={logical:"逻辑覆盖 · 达标省费",direct:"逐项覆盖 · 达标省费",bal:"均衡 · 紧预算",joint:"高精 · 联合约束",limit:"LIMIT K · 紧预算",transfer:"迁移 · 均衡",cold:"冷启动 · 均衡"};
+const short={logical:"逻辑",direct:"逐项",bal:"均衡",joint:"高精",limit:"名额",transfer:"迁移",cold:"冷启"};
+const label={win:"统一策略胜出",loss:"强基线胜出",tie:"两者主目标相同",unresolved:"预测未决",infeasible_direct_cost:"硬成本下界已超预算",no_baseline:"强基线无合格计划",both_failed:"双方实际失约",baseline_only:"仅基线实际达标",selected_only:"仅统一策略实际达标"};
+const kind={queue:"传统队列",mix:"异构混排",probe:"先探后冻",adaptive:"逐波",stripe:"交替",stop:"空计划",conditional:"封顶复核"};
+const fmt=(x,d=2)=>x==null?"—":x.toLocaleString("zh-CN",{maximumFractionDigits:d});
+const sign=(x,d=2)=>x==null?"—":(x>0?"+":"")+fmt(x,d);
+const pct=(x,d=1)=>x==null?"—":fmt(100*x,d)+"%";
+const diff=(a,b)=>a==null||b==null?null:a-b;
+const cells=Object.keys(full);
+let metric="main";
+const modes={main:"契约目标",ref:"9B 效用",gold:"金标效用",fee:"费用节省"};
+const options=(el,items)=>Object.entries(items).forEach(([k,v])=>$(el).add(new Option(v,k)));
+options('case',full);
+$('case').value="bal";
+options('predicate',Object.fromEntries(report.tasks.map(t=>[t,t])));
+const scopeTasks=() => report.tasks.filter(t=>t!=="biodex_reaction"||!$('scope').value.includes("_no_biodex"));
+function symbol(r){
+  if(!r.comparable){
+    if(["both_failed","selected_only","baseline_only"].includes(r.outcome))return ["other",r.outcome==="both_failed"?"!!":r.outcome==="selected_only"?"!+":"!−"];
+    return ["none","—"]
+  }
+  if(r.retained)return ["kept","="];
+  let x=metric==="fee"?r.saved_s:metric==="ref"?r.delta_ref_u:metric==="gold"?r.delta_gold_u:r.outcome==="win"?1:r.outcome==="loss"?-1:0;
+  return x>0?["good","+"]:x<0?["bad","−"]:["tie","○"]
+}
+function render(){
+  const p=$("pool").value,q=$("case").value,scope=$('scope').value;
+  const ts=scopeTasks(),bank=report.data[p];
+  if(!ts.includes($('predicate').value))$('predicate').value=ts[0];
+  for(let o of $('predicate').options)o.disabled=!ts.includes(o.value);
+  const task=$('predicate').value,r=bank[q][task],s=report.summaries[p][q][scope];
+  const stats=[["主目标 胜 / 平 / 负",s.win+" / "+s.tie+" / "+s.loss],["沿用同一基线",s.reuse+" / "+s.tasks],["双方实际达标",s.comparable+" / "+s.tasks],["平均节费率",pct(s.saving)],["参考 / 金标 ΔU*",sign(s.delta_ref_norm,3)+" / "+sign(s.delta_gold_norm,3)]];
+  $('cards').innerHTML=stats.map(([title,n])=>'<div><small>'+title+'</small><b>'+n+'</b></div>').join("");
+  $('explain').textContent="当前列为"+full[q]+"。统一策略实际达标 "+s.selected_met_count+" / "+s.selected_issued+"，基线 "+s.baseline_met_count+" / "+s.baseline_issued+"。胜负和差值只看双方实际达标题。ΔU* 为效用差除以各自口径的理想可满足名额，分母为零时跳过。";
+  $('toggle').innerHTML=Object.entries(modes).map(([k,v])=>'<button data-mode="'+k+'" aria-pressed="'+(k===metric)+'">'+v+'</button>').join("");
+  $('caption').textContent="切换色块指标只改变下表。!+ 或 !− 表示只有统一策略或基线达标，!! 表示双方失约。点格子核对单题。";
+  $('matrix').innerHTML='<thead><tr><th>谓词</th>'+cells.map(k=>'<th>'+short[k]+'</th>').join('')+'</tr></thead><tbody>'+ts.map(t=>'<tr class="'+(t===task?"focus":"")+'"><th>'+t+'</th>'+cells.map(k=>{
+    const row=bank[k][t], [style,icon]=symbol(row);
+    const desc=t+' · '+full[k]+' · '+label[row.outcome]+' · 参考 '+sign(row.delta_ref_u)+' · 金标 '+sign(row.delta_gold_u)+' · 节费 '+sign(row.saved_s,4);
+    return '<td><button class="'+style+(t===task&&k===q?' active':'')+'" title="'+desc+'" aria-label="'+desc+'" data-task="'+t+'" data-q="'+k+'">'+icon+'</button></td>'}).join('')+'</tr>').join('')+'</tbody>';
+
+  $('conditions').textContent=full[q]+' · '+fmt(r.n)+' 项'+(r.k!=null?' · K='+r.k:'')+' · 预算 '+fmt(r.cap_s,4)+' 卡秒'+(r.epsilon!=null?' · 容限 '+fmt(r.epsilon):'')+' · '+(r.prior==='explicit_grid'?'公开六世界假设':'校准来源 '+r.prior);
+  $('row').textContent=label[r.outcome]+(r.retained?'，沿用基线':'')+(r.opposite?'，参考与金标效用反向':'');
+  const rows=r.arms.map(values=>Object.fromEntries(report.fields.map((k,i)=>[k,values[i]])));
+  const main=rows.find(x=>x.program===r.selected),base=rows.find(x=>x.program===r.baseline);
+  $('plans').innerHTML=[["统一选择",main],["同池强基线",base]].map(([l,a])=>'<dt>'+l+'</dt><dd class="program">'+(a?a.program:'无合格程序')+'</dd>').join('');
+  const columns=[["过线次数","paths_met",0],["预测参考损失","predicted_loss",2],["实际参考损失","ref_loss",2],["参考效用","ref_u",2],["金标效用","gold_u",2],["总卡秒","spent_s",5],["其中调优","tune_s",5],["执行 CPU 毫秒","cpu_ms",1],["直接 / 关组","coverage",1],["返回数","returned",1],["锚点 / MAP","info",1],["逐波移出名额","displaced",1],["新项换档路径占比","has_scan_change",2]];
+  function pair(a,b,k,d){
+    if(!a)return "—";
+    const get=(key)=>b?diff(a[key],b[key]):a[key];
+    const num=key=>b?sign(get(key),d):fmt(get(key),d);
+    if(k==="coverage")return num("judged")+" / "+num("closed");
+    if(k==="info")return num("anchor")+" / "+num("maps");
+    if(k==="has_scan_change")return pct(get(k));
+    return num(k)
+  }
+  $('audit').innerHTML='<thead><tr><th>五种子均值</th><th>统一</th><th>基线</th><th>统一 − 基线</th></tr></thead><tbody>'+columns.map(([l,k,d])=>'<tr><td>'+l+'</td><td>'+pair(main,null,k,d)+'</td><td>'+pair(base,null,k,d)+'</td><td>'+(base?pair(main,base,k,d):'—')+'</td></tr>').join('')+'</tbody>';
+  $('forecast').textContent='选策约 '+fmt(r.plan_ms,1)+' 毫秒 CPU。'+(r.epsilon==null?'本格无硬质量线。':'过线次数按 5 条路径计，整格达标按五次参考损失的均值判定。')+(main?' 统一策略的停止原因 '+main.stops+'。':'');
+  $('contrast').textContent=r.best_tested_baseline&&r.best_tested_extension?'已测程序中的事后最佳扩展 '+r.best_tested_extension+'，事后最佳基线 '+r.best_tested_baseline+'。仅诊断机会，不可用于在线选择。':'已测清单中没有同时达标的基线和扩展可作事后比较。';
+  $('library').textContent=task+' · 同池生成 '+r.generated+' 个程序，预审合格 '+r.eligible+' 个。估计缺失 '+r.missing_estimate+'，预留不足 '+r.short_reserve+'，预测失约 '+r.predicted_fail+'。在测试前锁定 '+r.tested+' 个执行程序，包含主比较和诊断对照。';
+  const headers=["程序","角色","过线/5","参考 U","金标 U","卡秒","S1","S2","核验","升级","锚点","MAP","换档","换向","0.8B","2B","4B","9B"];
+  rows.sort((x,y)=>Number(y===main)*2+Number(y===base)-Number(x===main)*2-Number(x===base));
+  $('armtable').innerHTML='<thead><tr>'+headers.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(a=>{
+    const role=(a===main?'选中 · ':'')+(a===base?'基线 · ':'')+kind[a.kind];
+    return '<tr class="'+(a===main?'picked':a===base?'mark':'')+'"><td class="program">'+a.program+'</td><td>'+role+'</td>'+[a.paths_met,a.ref_u,a.gold_u,fmt(a.spent_s,5),a.S1,a.S2,a.verify,a.upgrade,a.anchor,a.maps,pct(a.has_scan_change),pct(a.has_direction_change),a.calls_0,a.calls_1,a.calls_2,a.calls_3].map(x=>'<td>'+(typeof x==="number"?fmt(x):x)+'</td>').join('')+'</tr>'
+  }).join('')+'</tbody>';
+}
+$("toggle").onclick=e=>{if(e.target.dataset.mode){metric=e.target.dataset.mode;render()}};
+$("matrix").onclick=e=>{const b=e.target.dataset;if(!b.task)return;$("predicate").value=b.task;$("case").value=b.q;render();if(innerWidth<=970)$("detail").scrollIntoView({block:"start"})};
+for(const id of ["case","predicate","pool","scope"])$(id).onchange=render;
+$("footer").textContent="DeciProbe · 测试锁 "+report.lock+" · "+fmt(report.paths)+" 条独立开账的测试路径 · BioDEX 限既有反应词表 · 离线查看，无外部请求";
+render();
+</script></body></html>

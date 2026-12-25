@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline'">
+<title>DeciProbe · 何时值得换挡</title>
+<style>
+:root{--paper:#f6f5ef;--ink:#162e36;--muted:#4c626a;--line:#ccdad7;--green:#00675d;--orange:#a33b19;--gold:#e6a246;--blue:#416791}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--paper);font:15px/1.58 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1200px;margin:auto;padding:28px 34px 48px}header{border-top:5px solid var(--green);padding:22px 0 14px}
+small,.note,footer{font-size:13px;color:var(--muted)}b,strong{color:var(--green)}.eyebrow{font:700 12px ui-monospace,monospace;letter-spacing:1.2px;color:var(--green)}
+h1{font-size:clamp(25px,3vw,38px);line-height:1.3;margin:12px 0}h2{font-size:22px;margin:6px 0}p{margin:7px 0}
+section{margin-bottom:18px;border:1px solid var(--line);border-radius:14px;background:white;padding:22px}
+.line{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}.grid{display:grid;gap:20px;grid-template-columns: minmax(0,1.8fr) minmax(230px,1fr);align-items:center}
+select,button{font:inherit;color:inherit;border-radius:7px;border:1px solid #b5c9c5;background:white;min-height:35px;padding:4px 9px}
+button{cursor:pointer}button:hover{background:#e1f3ee}button.active{background:var(--green);color:white}
+label{display:flex;align-items:center;flex-wrap:wrap;gap:7px}input{accent-color:var(--green);flex:1;min-width:100px}
+.controls{display:grid;gap:10px}.hint{background:#e8f3ef;border-radius:9px;padding:10px 13px;margin-top:8px}
+#graph svg{width:100%;display:block}svg text{font-family:system-ui,sans-serif;fill:var(--muted);font-size:13px}
+.swatch{display:inline-block;vertical-align:middle;width:18px;height:4px;background:var(--green);margin:0 4px 0 8px}
+.legend{display:flex;gap:4px;justify-content:center;flex-wrap:wrap;color:var(--muted);font-size:13px}
+.table{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap;margin:8px 0 12px}th,td{padding:7px 10px;border-bottom:1px solid #dfe7e5;text-align:right}th{color:var(--muted);font-size:13px}
+td:first-child,th:first-child{text-align:left}td.win{color:var(--green)}td.loss{color:var(--orange)}td.highlight{color:var(--green);font-weight:bold;background:#e9f4f2}
+.filters{display:flex;flex-wrap:wrap;gap:9px;margin-top:10px}#focus{margin-top:10px;border-top:2px solid var(--line);padding:12px 0 0}
+#stats{display:flex;gap:13px;flex-wrap:wrap;margin:13px 0 8px}#stats span{padding:8px 14px;border:1px solid var(--line);border-radius:8px}#stats b{font-size:18px;margin-left:7px}
+.pill{font-size:13px;font-weight:600;background:#e8f3ef;color:#065951;padding:6px 10px;border-radius:15px}
+@media(max-width:800px){main{padding:15px 12px}.grid{grid-template-columns:1fr;gap:5px}section{padding:15px}h2{font-size:19px}#stats span{padding:6px 9px}select{max-width:100%}}
+</style></head>
+<body><main>
+<header><div class="eyebrow">DECIPROBE / V3　 ·　 MODEL CHOICE</div>
+<h1>何时值得把预算分给两个模型？</h1>
+<p>先看能够证明最优的六项查询，再看 27 道题的校准选择能否兑现。两部分的模型与证据彼此独立。</p></header>
+<section><div class="line"><div><div class="eyebrow">01 / EXACT</div><h2>高档变强，最优解会连续换两次</h2></div><span class="pill">合成示例 · 独立命中 · 无误报</span></div>
+<p>候选阳性率为 90%、80%、40%、20%、15%、5%。低档召回率 50%，每项消耗 1，预算 6。越靠前的候选越值得加强。</p>
+<div class="grid"><div><div id="graph"></div><div class="legend" id="legend"></div></div>
+<div class="controls"><label>高档召回率 <input type="range" min="50" max="100" step="0.5" value="75" id="recall"><b id="recallValue"></b></label>
+<div class="line"><label>高档单价 <select id="cost"><option>2</option><option selected>3</option><option>4</option></select></label>
+<label>最低判断数 <select id="minCover"><option>0</option><option>3</option><option>4</option><option>6</option></select></label></div>
+<label>目标 <select id="objective"><option value="tp">期望真阳数</option><option value="one">至少命中一个的概率</option></select></label>
+<div class="hint" id="winner" aria-live="polite"></div>
+<div><button id="reset">还原示例</button></div></div></div>
+<p class="note">每条线表示固定高档数量，剩余费用尽量用来扫低档。默认条件下，高档召回率落在 61.11% 至 87.5% 的开区间，最优解恰为 1 个高档、3 个低档。两端分别与一种单档并列。改动下拉框后按新约束重算。</p>
+</section>
+<section>
+<div class="line"><div><div class="eyebrow">02 / CALIBRATION</div><h2>分别看六对模型能在哪些契约下超过单档</h2></div><span class="pill">仅 cal · 四档单档冠军作对手</span></div>
+<p>每格数字是严格胜出或新增可行见证的格数。同一题的多对模型可能同时胜出。两边都能选排序、任意停止位置和同档最优批次。</p>
+<div class="filters" id="pairControls"><button data-mode="vs_four" class="active">对全部四个单档</button><button data-mode="vs_pool">对本对中的两个单档</button></div>
+<div class="table" id="matrix"></div>
+<div class="note">每列 27 题 × 3 档预算。达标省费取 9B 全扫标称价的 60%、100%、150%，其他列取 0.8B 标称价的 15%、30%、60%。浅绿标出列最大值。新增见证只指校准上未选出单档的情形。</div>
+</section>
+<section>
+<div class="line"><div><div class="eyebrow">03 / LOCKED CHOICES</div><h2>逐题核对预选与实际执行</h2></div><span class="pill">已阅开发数据 · CPU 回放 · v2 模拟卡秒</span></div>
+<div class="filters"><label>契约 <select id="contract"></select></label><label>预算 <select id="budget"></select></label><label>谓词 <select id="task"></select></label></div>
+<div id="stats"></div><div id="focus"></div>
+<details><summary>展开本契约与预算下全部 27 题</summary><div class="table" id="all"></div></details>
+<p class="note">严格改进才切换。达标格须双方均过线后才比较成本。锁定后只执行获选的程序，未运行的组合不会被计作失败。金标沿用参考输出。这里只比较直接扫描，不能替代 C 的级联、约简和自适应竞争。</p>
+</section>
+<footer>2026-12-25　·　T-Decision-1　·　五个执行种子　·　原 cal 选策与已阅 test 诊断　·　不代表独立留出或 GPU 实测</footer>
+</main><script>
+"use strict";
+const db=__PAYLOAD__, $=id=>document.getElementById(id), num=(x,k=2)=>x==null?'—':Number(x).toLocaleString('en-US',{maximumFractionDigits:k}),
+sg=(x,k=2)=>x==null?'—':(x>1e-9?'+':'')+num(Math.abs(x)<1e-9?0:x,k);
+const colors=['#416791','#007467','#cf641f','#9b4c89'], rates=[.90,.80,.40,.20,.15,.05];
+function exact(r,c,m,k){
+ const res=[];
+ for(let h=0;h*c<=6;h++){
+  const n=6-h*(c-1);
+  if(n<m)break;
+  const a=rates.slice(0,n).map((p,i)=>p*(i<h?r:.5));
+  res.push({h,n,v:k?1-a.reduce((v,x)=>v*(1-x),1):a.reduce((v,x)=>v+x,0)});
+ }
+ return res;
+}
+function graph(){
+ const c=+$('cost').value,m=+$('minCover').value,r=+$('recall').value/100,k=$('objective').value==='one', calc=x=>exact(x,c,m,k);
+ const a=calc(r),best=Math.max(...a.map(p=>p.v)),wins=a.filter(p=>p.v>best-1e-10);
+ const lines=Array.from({length:101},(_,i)=>calc(.5+i*.005)), vals=lines.flat().map(t=>t.v);
+ const low=Math.max(0,Math.min(...vals)-.04),high=Math.max(...vals)+.05;
+ const X=x=>60+540*(x-.5)*2,Y=v=>230-202*(v-low)/(high-low);
+ let svg='<svg viewBox="0 0 632 275" role="img" aria-label="不同高档数量下的目标曲线">';
+ for(let j=0;j<=4;j++){let v=low+(high-low)*j/4,y=Y(v);svg+='<path d="M60 '+y+'H600" stroke="#dfe7e5"/><text x="51" y="'+(y+5)+'" text-anchor="end">'+v.toFixed(2)+'</text>'}
+ for(let j=0;j<=5;j++)svg+='<text x="'+X(.5+j/10)+'" y="254" text-anchor="middle">'+(50+j*10)+'%</text>';
+ svg+='<path d="M'+X(r)+' 17V230" stroke="#7c8984" stroke-dasharray="3 4"/>';
+ for(const t of a){
+  svg+='<polyline fill="none" stroke="'+colors[t.h]+'" stroke-width="3" points="'+lines.map((p,i)=>X(.5+i*.005)+','+Y(p[t.h].v)).join(' ')+'"/>';
+  svg+='<circle r="'+(wins.includes(t)?6:4)+'" fill="'+colors[t.h]+'" stroke="white" stroke-width="1.5" cx="'+X(r)+'" cy="'+Y(t.v)+'"/>';
+ }
+ $('graph').innerHTML=svg+'</svg>';
+ $('legend').innerHTML=a.map(p=>'<span><i class="swatch" style="background:'+colors[p.h]+'"></i>'+p.h+' 高 + '+(p.n-p.h)+' 低</span>').join('');
+ $('recallValue').textContent=num(r*100,1)+'%';
+ let single=a[0].v,h=Math.floor(6/c);
+ if(h>=m)single=Math.max(single,k?1-rates.slice(0,h).reduce((v,p)=>v*(1-p*r),1):rates.slice(0,h).reduce((v,p)=>v+p*r,0));
+ $('winner').innerHTML='<b>'+wins.map(p=>p.h+' 高 + '+(p.n-p.h)+' 低').join(' 或 ')+'</b><br>目标值 '+num(best,5)+'，比最佳单档 '+sg(best-single,5);
+}
+for(const id of ['recall','minCover','objective','cost'])$(id).oninput=graph;
+$('reset').onclick=()=>{for(let [id,v] of Object.entries({recall:75,minCover:0,cost:3,objective:'tp'}))$(id).value=v;graph()};
+graph();
+const labels={bal:'均衡',hp:'高精',limit:'LIMIT K',epsilon:'逐项达标省费'},levels=['0.8B','2B','4B','9B'],pairs=['01','02','03','12','13','23'];
+const order={lexical:'词法序',random:'随机序'},rule={single:'单档',price:'按基价',lex:'按词法分数',parity:'按奇偶位'};
+const name=x=>x.split('').map(i=>levels[i]).join(' / '),cases=Object.keys(labels);
+const table=(titles,lines)=>'<table><thead><tr>'+titles.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+lines.map(z=>'<tr>'+z.map(x=>typeof x==='string'&&x.startsWith('<td')?x:'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+function matrix(mode){
+ const rows=pairs.map(p=>cases.map(c=>db.pairs.filter(r=>r.cell.split('-')[0]===c&&r.pool===p&&['win','only_mix'].includes(r[mode])).length));
+ const high=cases.map((_,i)=>Math.max(...rows.map(r=>r[i])));
+ $('matrix').innerHTML=table(['模型对',...Object.values(labels)],rows.map((r,i)=>[name(pairs[i]),...r.map((v,j)=>'<td class="'+(v===high[j]?'highlight':'')+'">'+v+'</td>')]));
+ for(let b of document.querySelectorAll('[data-mode]'))b.classList.toggle('active',b.dataset.mode===mode);
+}
+for(let b of document.querySelectorAll('[data-mode]'))b.onclick=()=>matrix(b.dataset.mode);
+matrix('vs_four');
+const label={unresolved:'未决',base_only:'仅单档达标',mixed_only:'仅混档达标',both_failed:'双方失约',sole_pass:'仅有混档 · 达标',sole_fail:'仅有混档 · 失约',win:'胜',tie:'平',loss:'负'};
+function describe(p){
+ if(!p)return '无合格计划';
+ let [tiers,o,kind,cut,n]=p.split('-');
+ return name(tiers)+' · '+order[o]+' · '+rule[kind]+' · 上限 '+num(100*cut/n,1)+'%';
+}
+function opts(o){return Object.entries(o).map(([v,k])=>'<option value="'+v+'">'+k+'</option>').join('')}
+$('contract').innerHTML=opts(labels);
+const tasks=[...new Set(db.cells.map(r=>r.task))].sort();
+$('task').innerHTML=opts(Object.fromEntries(tasks.map(t=>[t,t])));$('task').value='biodex_reaction';
+function budget(){
+ const full=$('contract').value==='epsilon',a=full?[60,100,150]:[15,30,60];
+ $('budget').innerHTML=opts(Object.fromEntries(a.map(v=>[v,v+'% '+(full?'9B':'0.8B')])));
+ $('budget').value=a[1];view()
+}
+function view(){
+ const c=$('contract').value,cell=c+'-'+$('budget').value,rows=db.cells.filter(r=>r.cell===cell),x=rows.find(r=>r.task===$('task').value);
+ const full=c==='epsilon',s=rows.filter(r=>r.adopted),n=k=>s.filter(y=>y.outcome===k).length;
+ $('stats').innerHTML='<span>启用混档 <b>'+s.length+'/27</b></span><span>混档对单档 胜 / 平 / 负 <b>'+[n('win'),n('tie'),n('loss')].join(' / ')+'</b></span><span>保留单档 <b>'+rows.filter(r=>!r.adopted&&r.chosen).length+'</b></span><span>未决 <b>'+rows.filter(r=>!r.chosen).length+'</b></span>';
+ let text='<div class="line"><strong>'+x.task+'</strong><span class="pill">'+(!x.chosen?'未决':x.adopted?'混档 · '+label[x.outcome]:'保留单档'+(x.selected_met?'':' · 失约'))+'</span></div>';
+ const picked=x.chosen?(x.adopted?['base','selected']:['base']):[];
+ if(picked.length)text+='<p>总帽 '+num(x.cap,4)+' 卡秒'+(full?'，质量容限 '+num(x.epsilon):'')+'</p><div class="table">'+table(['预选 · 档位按规则假 / 真排列','平均扫描','卡秒','参考效用','金标效用','参考损失','达标'],picked.map(side=>[describe(side==='base'?x.single:x.chosen),...['count','cost','ref_u','gold_u','ref_loss'].map(f=>num(x[side+'_'+f])),x[side+'_met']==null?'—':x[side+'_met']?'是':'否']))+'</div>';
+ if(x.adopted&&x.single){
+  if(full)text+='<div class="hint">'+(x.outcome==='win'?'双方过线，节省 '+num(x.saving,4)+' 卡秒。':'至少一方失约，此格不计节费。')+' 相同返回的金标效用差为 '+sg(x.delta_gold)+'。</div>';
+  else text+='<div class="hint">触及的可满足参考阳性变化贡献 <b>'+sg(x.availability)+'</b>，已读范围内少犯错贡献 <b>'+sg(x.correction)+'</b>。合计参考效用变化 <b>'+sg(x.delta_ref)+'</b>，金标效用变化 <b>'+sg(x.delta_gold)+'</b>。</div>';
+ }else if(!x.chosen)text+='<p>校准没有给出达标计划，尚不能证明物理不可行。</p>';
+ if(x.chosen)text+='<p class="note">规则为真表示排在从 0 开始的奇数位，或词法分数、公开基价严格高于本域中位数。上限为从校准域转入的比例，实际执行仍受总帽约束。</p>';
+ $('focus').innerHTML=text;
+ $('all').innerHTML=table(['谓词','预选','主结果','参考差','金标差','少付卡秒'],rows.map(r=>[r.task,!r.chosen?'—':name(r.chosen.split('-')[0]),!r.chosen?'未决':r.adopted?label[r.outcome]:r.selected_met?'保留单档':'保留单档 · 失约',sg(r.delta_ref),sg(r.delta_gold),r.selected_met&&r.base_met?sg(r.saving,3):'—']));
+}
+$('contract').onchange=budget;$('task').onchange=view;$('budget').onchange=view;budget();
+</script></body></html>
