@@ -10,4 +10,7 @@
 | 研究对象怎么从模型调用扩展到物理优化 | [问题和验证边界](2026-11-24-dm-semantic-query-optimization-framework.md) · [基数估计原型](2026-11-26-cardinality-prototype.md) |
 | 候选机制如何进入计划空间 | [早期算子提案](2026-11-30-physical-operator-zoo.md) · [效用与成本](2026-12-01-utility-cost-plan-selection.md) |
 | 早期方案如何收缩 | [阶段评审](2026-12-02-project-review-and-recommendations.md) · [算子准入与 DAG](2026-12-03-operator-dag-prototype-review-and-recommendations.md) |
+| 如何从模型概率算到一笔复核的价值 | [从概率到查询优化：手算与旧原型](2026-12-14-probability-to-query-planning.md) |
+| 和 UniBays 相比，还有哪些问题需要实验回答 | [UniBays 与 DeciProbe 的早期对比](2026-12-14-unibays-comparison.md) |
+| 能否用查询效用和执行成本来训练模型 | [执行反馈与模型微调的设想](2026-12-18-execution-feedback-training.md) |
 | 收束到统一优化器时有哪些保留意见 | [理论与实证交接](../experiments/grounding/README.md) · [论文讨论中的配对分析](../experiments/unified/paper-synthesis.md) · [两项补充研究](../../experiments/diagnostics/README.md) |
