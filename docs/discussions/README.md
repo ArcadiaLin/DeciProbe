@@ -4,6 +4,8 @@
 
 | 想了解的决策 | 讨论记录 |
 |---|---|
+| 各数据集该问模型什么，哪些判断可以分解或复用 | [Main4 的 12 个数据集与 27 个谓词](2026-12-26-dataset-predicates-and-plans.md) |
+| 同一谓词下，哪些契约条款会改变下一次判断 | [查询契约如何改变 DM 的用法？](2026-12-26-query-contract-and-dm.md) |
 | 原语和访问单位为何需要分开 | [三类 DM 原语](2026-11-23-dm-primitives-semantic-join-design.md) · [候选、计划与执行](semantic-join-physical-optimization-design.md) |
 | 研究对象怎么从模型调用扩展到物理优化 | [问题和验证边界](2026-11-24-dm-semantic-query-optimization-framework.md) · [基数估计原型](2026-11-26-cardinality-prototype.md) |
 | 候选机制如何进入计划空间 | [早期算子提案](2026-11-30-physical-operator-zoo.md) · [效用与成本](2026-12-01-utility-cost-plan-selection.md) |
